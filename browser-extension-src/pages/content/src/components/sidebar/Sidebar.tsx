@@ -20,8 +20,49 @@ import {
   setSidebarDisplayMode,
   type SidebarDisplayMode,
 } from '@src/plugins/sidebar.plugin';
+import {
+  getLiveSessionTelemetry,
+  subscribeLiveTelemetry,
+  type LiveSessionTelemetry,
+} from '@src/services/geTelemetry';
 
 export const FLOATING_ORB_POS_KEY = 'mcp_floating_orb_pos';
+
+interface UsageSummaryEvent {
+  ts: number;
+  model: string;
+  estInTokens: number;
+  estOutTokens: number;
+  toolCalls: number;
+  toolErrors: number;
+  rateLimited: boolean;
+}
+
+interface UsageSummaryPayload {
+  events?: UsageSummaryEvent[];
+}
+
+interface SwarmWorkerSummary {
+  name?: string;
+  status?: string;
+}
+
+interface SwarmStatePayload {
+  workers?: Record<string, SwarmWorkerSummary>;
+}
+
+function formatCompactTokens(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) return '0';
+  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(2)}M`;
+  if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1)}k`;
+  return String(Math.round(tokens));
+}
+
+function formatTtft(ms: number | null): string {
+  if (ms === null || !Number.isFinite(ms)) return '--';
+  if (ms >= 1000) return `${(ms / 1000).toFixed(2)}s`;
+  return `${Math.round(ms)}ms`;
+}
 
 const ORB_SIZE = 44;
 const EDGE_PAD = 12;
@@ -205,13 +246,19 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
   const forceReconnect = communicationMethods?.forceReconnect || (async () => false);
 
   // Local UI state
-  const [activeTab, setActiveTab] = useState<'availableTools' | 'instructions' | 'settings'>('availableTools');
+  const [activeTab, setActiveTab] = useState<'availableTools' | 'instructions' | 'stats' | 'settings'>('availableTools');
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [isReconnectingHeader, setIsReconnectingHeader] = useState(false);
   const [showServerDrawer, setShowServerDrawer] = useState(false);
   const [displayMode, setDisplayModeState] = useState<SidebarDisplayMode>('on-click');
   const [autoLaunchVsCode, setAutoLaunchVsCode] = useState<boolean>(false);
   const lastAutoLaunchAtRef = useRef<number>(0);
+
+  // Live session telemetry + today's usage summary + Swarm worker count
+  const [liveTelemetry, setLiveTelemetry] = useState<LiveSessionTelemetry>(() => getLiveSessionTelemetry());
+  const [usageSummary, setUsageSummary] = useState<UsageSummaryPayload | null>(null);
+  const [activeSwarmWorkers, setActiveSwarmWorkers] = useState<number>(0);
+  const [totalSwarmWorkers, setTotalSwarmWorkers] = useState<number>(0);
 
   // Viewport & Draggable Floating Orb position state
   const [viewport, setViewport] = useState(() => ({
@@ -495,6 +542,97 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [sidebarVisible, setFloatingPanelOpen]);
 
+  // Subscribe to live client-side session telemetry
+  useEffect(() => {
+    setLiveTelemetry(getLiveSessionTelemetry());
+    return subscribeLiveTelemetry(next => {
+      setLiveTelemetry(next);
+    });
+  }, []);
+
+  // Poll today's usage summary & Swarm worker state when Stats tab is open
+  useEffect(() => {
+    if (!sidebarVisible || activeTab !== 'stats') return;
+    let mounted = true;
+
+    const loadStatsData = async () => {
+      if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) return;
+      try {
+        const [usageRes, swarmRes] = await Promise.all([
+          chrome.runtime.sendMessage({ type: 'mcp:usage-get-summary' }).catch(() => null),
+          chrome.runtime.sendMessage({ type: 'mcp:swarm-get-state' }).catch(() => null),
+        ]);
+        if (!mounted) return;
+        if (usageRes?.ok && usageRes.data) {
+          setUsageSummary(usageRes.data as UsageSummaryPayload);
+        }
+        const swarmData = (swarmRes?.data ?? swarmRes) as SwarmStatePayload | null;
+        if (swarmData && swarmData.workers && typeof swarmData.workers === 'object') {
+          const workers = Object.values(swarmData.workers);
+          const active = workers.filter(
+            w => w?.status === 'spawning' || w?.status === 'working' || w?.status === 'waiting',
+          ).length;
+          setActiveSwarmWorkers(active);
+          setTotalSwarmWorkers(workers.length);
+        }
+      } catch {
+        // ignore invalidated context
+      }
+    };
+
+    void loadStatsData();
+    const intervalId = setInterval(() => {
+      void loadStatsData();
+    }, 8000);
+
+    return () => {
+      mounted = false;
+      clearInterval(intervalId);
+    };
+  }, [sidebarVisible, activeTab]);
+
+  const handleOpenDashboard = useCallback(() => {
+    try {
+      if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
+        void chrome.runtime.sendMessage({ type: 'mcp:open-dashboard' });
+      }
+    } catch {
+      // ignore invalidated context
+    }
+  }, []);
+
+  const todayModelStats = useMemo(() => {
+    const events = usageSummary?.events;
+    if (!Array.isArray(events) || events.length === 0) {
+      return { totalTurns: 0, totalTokens: 0, byModel: [] as Array<{ model: string; turns: number; tokens: number }> };
+    }
+    const startOfToday = new Date();
+    startOfToday.setHours(0, 0, 0, 0);
+    const cutoff = startOfToday.getTime();
+    const map = new Map<string, { turns: number; tokens: number }>();
+    let totalTurns = 0;
+    let totalTokens = 0;
+
+    for (const ev of events) {
+      if (!ev || typeof ev.ts !== 'number' || ev.ts < cutoff) continue;
+      const modelName = ev.model || 'Auto';
+      const tokens = Math.max(0, Number(ev.estInTokens || 0)) + Math.max(0, Number(ev.estOutTokens || 0));
+      const cur = map.get(modelName) ?? { turns: 0, tokens: 0 };
+      cur.turns += 1;
+      cur.tokens += tokens;
+      map.set(modelName, cur);
+      totalTurns += 1;
+      totalTokens += tokens;
+    }
+
+    const byModel = Array.from(map.entries())
+      .map(([model, vals]) => ({ model, ...vals }))
+      .sort((a, b) => b.turns - a.turns || b.tokens - a.tokens)
+      .slice(0, 4);
+
+    return { totalTurns, totalTokens, byModel };
+  }, [usageSummary]);
+
   // Persist orb position to chrome.storage.local after a drag
   const persistOrbPos = useCallback((pos: OrbPos) => {
     const pct = orbPosToPct(pos, window.innerWidth, window.innerHeight);
@@ -703,7 +841,7 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
         : 'disconnected';
 
   const panelPosition = useMemo(
-    () => computePanelPosition(orbPos.x, orbPos.y, 348, 540, viewport.vw, viewport.vh),
+    () => computePanelPosition(orbPos.x, orbPos.y, 368, 540, viewport.vw, viewport.vh),
     [orbPos.x, orbPos.y, viewport.vw, viewport.vh],
   );
 
@@ -788,6 +926,30 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
             </div>
 
             <div className="flex shrink-0 items-center gap-0.5">
+              {/* 1-Click Open Powertools Dashboard */}
+              <button
+                type="button"
+                onClick={handleOpenDashboard}
+                className="sidebar-icon-btn dashboard-btn"
+                title="Mở Powertools Dashboard"
+                aria-label="Open Powertools Dashboard">
+                <svg
+                  width="13"
+                  height="13"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true">
+                  <path d="M3 3v18h18" />
+                  <path d="M18 17V9" />
+                  <path d="M13 17V5" />
+                  <path d="M8 17v-3" />
+                </svg>
+              </button>
+
               {/* 1-Click Launch VS Code & Auto-Reconnect */}
               <button
                 type="button"
@@ -948,14 +1110,26 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
                   role="tab"
                   aria-selected={activeTab === 'instructions'}
                   className={cn('sidebar-tab-btn', activeTab === 'instructions' && 'active')}
+                  title={t('sidebar.tabInstructions')}
                   onClick={() => setActiveTab('instructions')}>
-                  {t('sidebar.tabInstructions')}
+                  Rules
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === 'stats'}
+                  className={cn('sidebar-tab-btn', activeTab === 'stats' && 'active')}
+                  title="Thống kê phiên & Powertools Dashboard"
+                  onClick={() => setActiveTab('stats')}>
+                  <span>Stats</span>
+                  {activeSwarmWorkers > 0 && <span className="sidebar-tab-badge">{activeSwarmWorkers}</span>}
                 </button>
                 <button
                   type="button"
                   role="tab"
                   aria-selected={activeTab === 'settings'}
                   className={cn('sidebar-tab-btn', activeTab === 'settings' && 'active')}
+                  title={t('sidebar.tabSettings')}
                   onClick={() => setActiveTab('settings')}>
                   {t('sidebar.tabSettings')}
                 </button>
@@ -975,6 +1149,139 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
 
               <div className={cn('mcp-floating-tab-scroll', { hidden: activeTab !== 'instructions' })}>
                 <InstructionManager adapter={adapter} tools={formattedTools} />
+              </div>
+
+              <div className={cn('mcp-floating-tab-scroll', { hidden: activeTab !== 'stats' })}>
+                <div className="py-1 space-y-2.5">
+                  {/* Live Session Telemetry */}
+                  <div className="sidebar-glass-card space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
+                        Phiên hiện tại
+                      </span>
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        {liveTelemetry.isStreaming && (
+                          <span className="stats-chip streaming">
+                            <span className="sidebar-header-dot connected animate-pulse" />
+                            Live
+                          </span>
+                        )}
+                        <span className="stats-model-badge truncate" title={liveTelemetry.model}>
+                          {liveTelemetry.model || 'Auto'}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-slate-500 dark:text-slate-400">Ngữ cảnh ước lượng</span>
+                        <span
+                          className={cn(
+                            'font-semibold tabular-nums',
+                            liveTelemetry.contextPercent >= 80
+                              ? 'text-rose-500 dark:text-rose-400'
+                              : liveTelemetry.contextPercent >= 60
+                                ? 'text-amber-500 dark:text-amber-400'
+                                : 'text-emerald-600 dark:text-emerald-400',
+                          )}>
+                          {Math.min(100, Math.max(0, Math.round(liveTelemetry.contextPercent)))}%
+                        </span>
+                      </div>
+                      <div className="stats-progress-track">
+                        <div
+                          className={cn(
+                            'stats-progress-fill',
+                            liveTelemetry.contextPercent >= 80
+                              ? 'danger'
+                              : liveTelemetry.contextPercent >= 60
+                                ? 'warn'
+                                : 'ok',
+                          )}
+                          style={{ width: `${Math.min(100, Math.max(0, liveTelemetry.contextPercent))}%` }}
+                        />
+                      </div>
+                      <div className="flex items-center justify-between text-[10.5px] text-slate-500 dark:text-slate-400 tabular-nums">
+                        <span>
+                          ~{formatCompactTokens(liveTelemetry.estContextTokens)} /{' '}
+                          {formatCompactTokens(liveTelemetry.maxContextTokens)} tok
+                        </span>
+                        <span>{liveTelemetry.sessionTurns} lượt</span>
+                      </div>
+                    </div>
+
+                    <div className="stats-metrics-grid">
+                      <div className="stats-metric-box">
+                        <span className="stats-metric-label">TTFT</span>
+                        <span className="stats-metric-value">{formatTtft(liveTelemetry.lastTtftMs)}</span>
+                      </div>
+                      <div className="stats-metric-box">
+                        <span className="stats-metric-label">Tốc độ</span>
+                        <span className="stats-metric-value">
+                          {liveTelemetry.lastTokPerSec !== null ? `${liveTelemetry.lastTokPerSec.toFixed(1)} t/s` : '--'}
+                        </span>
+                      </div>
+                    </div>
+
+                    {liveTelemetry.rateLimitedMessage && (
+                      <div className="stats-alert-banner" role="alert">
+                        <span className="font-semibold">Giới hạn tốc độ:</span>{' '}
+                        <span>{liveTelemetry.rateLimitedMessage}</span>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Today's Per-Model Breakdown & Swarm Workers */}
+                  <div className="sidebar-glass-card space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
+                        Hôm nay · {todayModelStats.totalTurns} lượt
+                      </span>
+                      <span className={cn('stats-chip', activeSwarmWorkers > 0 ? 'streaming' : 'muted')}>
+                        Swarm: {activeSwarmWorkers > 0 ? `${activeSwarmWorkers} đang chạy` : `${totalSwarmWorkers} tab`}
+                      </span>
+                    </div>
+
+                    {todayModelStats.byModel.length > 0 ? (
+                      <div className="space-y-1.5">
+                        {todayModelStats.byModel.map(row => {
+                          const share =
+                            todayModelStats.totalTurns > 0
+                              ? Math.max(8, Math.round((row.turns / todayModelStats.totalTurns) * 100))
+                              : 0;
+                          return (
+                            <div key={row.model} className="space-y-0.5">
+                              <div className="flex items-center justify-between gap-2 text-[11px]">
+                                <span className="truncate font-medium text-slate-700 dark:text-slate-200">
+                                  {row.model}
+                                </span>
+                                <span className="shrink-0 tabular-nums text-slate-500 dark:text-slate-400">
+                                  {row.turns} lượt · ~{formatCompactTokens(row.tokens)}
+                                </span>
+                              </div>
+                              <div className="stats-mini-bar-track">
+                                <div className="stats-mini-bar-fill" style={{ width: `${share}%` }} />
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Chưa có lượt chat nào được ghi hôm nay.
+                      </p>
+                    )}
+
+                    <p className="text-[10px] text-slate-400 dark:text-slate-500">
+                      Đo cục bộ từ phiên làm việc (không có API quota chính thức).
+                    </p>
+                  </div>
+
+                  {/* Primary Powertools Dashboard CTA */}
+                  <button type="button" onClick={handleOpenDashboard} className="sidebar-dashboard-cta">
+                    <span>Mở Powertools Dashboard</span>
+                    <span aria-hidden="true">↗</span>
+                  </button>
+                </div>
               </div>
 
               <div className={cn('mcp-floating-tab-scroll', { hidden: activeTab !== 'settings' })}>

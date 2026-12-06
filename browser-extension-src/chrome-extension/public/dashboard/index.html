@@ -1,0 +1,316 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Supper Assistant GE · Powertools Dashboard</title>
+    <link rel="stylesheet" href="dashboard.css" />
+    <script src="dashboard.js" defer></script>
+  </head>
+  <body>
+    <div class="dashboard-shell">
+      <header class="topbar glass-panel">
+        <div class="brand">
+          <span class="brand-emblem" aria-hidden="true">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+              <defs>
+                <linearGradient id="dash-diamond" x1="3" y1="2" x2="21" y2="22" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stop-color="#f3deb8" />
+                  <stop offset="52%" stop-color="#d4af72" />
+                  <stop offset="100%" stop-color="#34d399" />
+                </linearGradient>
+              </defs>
+              <path
+                d="M12 2.25L15.15 8.85L21.75 12L15.15 15.15L12 21.75L8.85 15.15L2.25 12L8.85 8.85L12 2.25Z"
+                fill="url(#dash-diamond)"
+                fill-opacity="0.18"
+                stroke="url(#dash-diamond)"
+                stroke-width="1.5"
+                stroke-linejoin="round"
+              />
+              <circle cx="12" cy="12" r="2.2" fill="#f3deb8" />
+            </svg>
+          </span>
+          <div class="brand-meta">
+            <div class="brand-row">
+              <h1 class="brand-title">Supper Assistant GE</h1>
+              <span class="brand-tag">Powertools Dashboard</span>
+              <span id="ext-version-badge" class="version-pill">v0.3.0</span>
+            </div>
+            <p class="brand-subtitle">Giám sát hiệu năng cục bộ, nhật ký Tool, VS Code MCP Hub &amp; Multi-Tab Swarm</p>
+          </div>
+        </div>
+
+        <div class="topbar-actions">
+          <div id="global-hub-pill" class="status-pill status-neutral" role="status" aria-live="polite">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span id="global-hub-text">Hub: Đang kiểm tra…</span>
+          </div>
+          <div id="global-swarm-pill" class="status-pill status-neutral">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span id="global-swarm-text">Swarm: 0 / 4</span>
+          </div>
+          <button id="refresh-all-btn" type="button" class="btn btn-ghost">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+              <path d="M21 3v6h-6" />
+            </svg>
+            <span>Làm mới</span>
+          </button>
+        </div>
+      </header>
+
+      <nav class="tab-nav glass-panel" role="tablist" aria-label="Điều hướng Powertools Dashboard">
+        <button id="tab-btn-overview" type="button" class="tab-btn is-active" role="tab" aria-selected="true" aria-controls="panel-overview" data-tab="overview">
+          <span>Tổng quan</span>
+        </button>
+        <button id="tab-btn-logs" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-logs" data-tab="logs">
+          <span>Nhật ký Request &amp; Tool</span>
+          <span id="tab-badge-logs" class="tab-badge">0</span>
+        </button>
+        <button id="tab-btn-servers" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-servers" data-tab="servers">
+          <span>MCP Servers &amp; Connectors</span>
+          <span id="tab-badge-servers" class="tab-badge">--</span>
+        </button>
+        <button id="tab-btn-swarm" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-swarm" data-tab="swarm">
+          <span>Swarm Monitor</span>
+          <span id="tab-badge-swarm" class="tab-badge">0</span>
+        </button>
+      </nav>
+
+      <main class="dashboard-main">
+        <!-- TAB 1: OVERVIEW -->
+        <section id="panel-overview" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-overview">
+          <div class="notice-banner glass-panel" role="note">
+            <svg class="notice-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="10" />
+              <path d="M12 16v-4" />
+              <path d="M12 8h.01" />
+            </svg>
+            <span>Đo cục bộ từ phiên làm việc (Google không cung cấp API quota chính thức cho business.gemini.google).</span>
+          </div>
+
+          <div class="kpi-grid">
+            <article class="kpi-card glass-panel kpi-gold">
+              <span class="kpi-label">Lượt dùng (7 ngày)</span>
+              <strong id="kpi-turns-7d" class="kpi-value">0</strong>
+              <span id="kpi-turns-sub" class="kpi-sub">Hôm nay: 0 · Tổng lưu: 0</span>
+            </article>
+            <article class="kpi-card glass-panel kpi-emerald">
+              <span class="kpi-label">Tổng token ước lượng</span>
+              <strong id="kpi-tokens-total" class="kpi-value">0</strong>
+              <span id="kpi-tokens-sub" class="kpi-sub">In: 0 · Out: 0</span>
+            </article>
+            <article class="kpi-card glass-panel kpi-sky">
+              <span class="kpi-label">Tốc độ trung bình</span>
+              <strong id="kpi-speed-avg" class="kpi-value">--</strong>
+              <span id="kpi-ttft-sub" class="kpi-sub">TTFT TB: --</span>
+            </article>
+            <article class="kpi-card glass-panel kpi-amber">
+              <span class="kpi-label">Tỷ lệ thành công Tool</span>
+              <strong id="kpi-tool-rate" class="kpi-value">--</strong>
+              <span id="kpi-tool-sub" class="kpi-sub">0 lượt gọi · 0 lỗi</span>
+            </article>
+          </div>
+
+          <div class="overview-charts-grid">
+            <article class="glass-panel section-card">
+              <div class="section-header">
+                <div>
+                  <h2 class="section-title">Heatmap hoạt động 12 tuần</h2>
+                  <p class="section-subtitle">84 ngày gần nhất theo múi giờ máy tính (bấm vào từng ngày để xem chi tiết)</p>
+                </div>
+                <div class="heat-legend" aria-label="Thang mật độ hoạt động">
+                  <span>Ít</span>
+                  <span class="heat-swatch heat-0"></span>
+                  <span class="heat-swatch heat-1"></span>
+                  <span class="heat-swatch heat-2"></span>
+                  <span class="heat-swatch heat-3"></span>
+                  <span class="heat-swatch heat-4"></span>
+                  <span>Nhiều</span>
+                </div>
+              </div>
+              <div class="heatmap-wrapper">
+                <div id="heatmap-months" class="heatmap-months" aria-hidden="true"></div>
+                <div class="heatmap-body">
+                  <div class="heatmap-weekdays" aria-hidden="true">
+                    <span>T2</span>
+                    <span>T4</span>
+                    <span>T6</span>
+                  </div>
+                  <div id="heatmap-grid" class="heatmap-grid" role="grid" aria-label="Biểu đồ nhiệt hoạt động 84 ngày"></div>
+                </div>
+              </div>
+              <div id="heatmap-detail" class="heatmap-detail">Chưa có ngày nào được chọn. Di chuột hoặc bấm vào ô ngày để xem chi tiết.</div>
+            </article>
+
+            <article class="glass-panel section-card">
+              <div class="section-header">
+                <div>
+                  <h2 class="section-title">Phân bổ theo Model</h2>
+                  <p class="section-subtitle">Tỷ trọng số lượt phản hồi và ước lượng token từng model</p>
+                </div>
+              </div>
+              <div class="distribution-layout">
+                <div class="donut-box">
+                  <svg id="model-donut-svg" class="donut-svg" viewBox="0 0 160 160" role="img" aria-label="Biểu đồ tròn phân bổ model">
+                    <circle class="donut-track" cx="80" cy="80" r="58" fill="none" stroke-width="18"></circle>
+                    <g id="model-donut-segments"></g>
+                  </svg>
+                  <div class="donut-center">
+                    <strong id="donut-total-turns" class="donut-center-value">0</strong>
+                    <span class="donut-center-label">lượt</span>
+                  </div>
+                </div>
+                <div id="model-distribution-list" class="distribution-list"></div>
+              </div>
+            </article>
+          </div>
+
+          <article class="glass-panel section-card">
+            <div class="section-header">
+              <div>
+                <h2 class="section-title">Sức khỏe Model &amp; Soft Cap cục bộ</h2>
+                <p class="section-subtitle">Theo dõi số lượt theo giờ/ngày, trạng thái Cooldown khi gặp giới hạn và đặt ngưỡng cảnh báo mềm</p>
+              </div>
+            </div>
+
+            <div class="table-scroll">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Model</th>
+                    <th>1 giờ qua / Soft Cap</th>
+                    <th>Hôm nay / Soft Cap</th>
+                    <th>Trạng thái &amp; Cooldown</th>
+                    <th>Chỉnh nhanh Soft Cap (Giờ / Ngày)</th>
+                  </tr>
+                </thead>
+                <tbody id="model-health-tbody"></tbody>
+              </table>
+            </div>
+
+            <form id="add-soft-cap-form" class="add-cap-form">
+              <input id="new-cap-model" type="text" class="field-input" placeholder="Tên model (vd: Gemini 3.1 Pro, Auto)" autocomplete="off" />
+              <input id="new-cap-hourly" type="number" min="1" step="1" class="field-input field-num" placeholder="Cap / giờ" />
+              <input id="new-cap-daily" type="number" min="1" step="1" class="field-input field-num" placeholder="Cap / ngày" />
+              <button type="submit" class="btn btn-gold">Thêm / Lưu Soft Cap</button>
+            </form>
+          </article>
+        </section>
+
+        <!-- TAB 2: REQUEST & TOOL LOGS -->
+        <section id="panel-logs" class="tab-panel is-hidden" role="tabpanel" aria-labelledby="tab-btn-logs">
+          <article class="glass-panel section-card">
+            <div class="section-header">
+              <div>
+                <h2 class="section-title">Nhật ký Request &amp; Tool</h2>
+                <p id="logs-count-label" class="section-subtitle">Đang hiển thị 0 bản ghi</p>
+              </div>
+              <div class="header-btn-group">
+                <button id="export-logs-btn" type="button" class="btn btn-ghost">Export JSON</button>
+                <button id="clear-logs-btn" type="button" class="btn btn-danger-soft">Xoá lịch sử</button>
+              </div>
+            </div>
+
+            <div class="filter-bar">
+              <select id="log-model-filter" class="field-select" aria-label="Lọc theo Model">
+                <option value="">Tất cả Model</option>
+              </select>
+              <label class="checkbox-pill">
+                <input id="log-errors-only" type="checkbox" />
+                <span>Chỉ hiển thị lỗi / Rate limit</span>
+              </label>
+              <input id="log-search-input" type="search" class="field-input filter-search" placeholder="Tìm theo model, tên tool, session hoặc nội dung lỗi…" />
+            </div>
+
+            <div class="table-scroll">
+              <table class="data-table logs-table">
+                <thead>
+                  <tr>
+                    <th>Thời gian</th>
+                    <th>Model</th>
+                    <th>Token (In / Out)</th>
+                    <th>TTFT</th>
+                    <th>Tốc độ</th>
+                    <th>Tools đã gọi</th>
+                    <th>Trạng thái</th>
+                    <th>Thao tác</th>
+                  </tr>
+                </thead>
+                <tbody id="logs-tbody"></tbody>
+              </table>
+            </div>
+
+            <div id="logs-pagination" class="pagination-bar is-hidden">
+              <button id="logs-load-more-btn" type="button" class="btn btn-ghost">Xem thêm bản ghi</button>
+            </div>
+          </article>
+        </section>
+
+        <!-- TAB 3: MCP SERVERS & CONNECTORS -->
+        <section id="panel-servers" class="tab-panel is-hidden" role="tabpanel" aria-labelledby="tab-btn-servers">
+          <article class="glass-panel section-card">
+            <div class="section-header">
+              <div>
+                <h2 class="section-title">VS Code MCP Hub &amp; Extra MCP Connectors</h2>
+                <p id="hub-endpoint-subtitle" class="section-subtitle">Endpoint: http://localhost:3006/health</p>
+              </div>
+              <button id="refresh-servers-btn" type="button" class="btn btn-ghost">Làm mới trạng thái</button>
+            </div>
+
+            <div id="hub-status-grid" class="hub-kpi-grid"></div>
+            <div id="hub-offline-banner" class="empty-callout is-hidden"></div>
+
+            <div class="subsection-header">
+              <h3 class="subsection-title">Extra MCP Servers (.vsix Aggregator)</h3>
+              <span id="extra-servers-count" class="muted-meta">0 server</span>
+            </div>
+            <div id="extra-servers-container" class="servers-grid"></div>
+          </article>
+
+          <article class="glass-panel section-card">
+            <div class="section-header">
+              <div>
+                <h2 class="section-title">Ảnh chụp Tab gần nhất (browser_screenshot_tab)</h2>
+                <p class="section-subtitle">Bộ đệm phiên của công cụ chụp ảnh tab để xem nhanh không làm đầy ngữ cảnh chat</p>
+              </div>
+              <button id="refresh-screenshot-btn" type="button" class="btn btn-ghost">Tải lại ảnh</button>
+            </div>
+            <div id="screenshot-preview-box" class="screenshot-box"></div>
+          </article>
+        </section>
+
+        <!-- TAB 4: SWARM MONITOR -->
+        <section id="panel-swarm" class="tab-panel is-hidden" role="tabpanel" aria-labelledby="tab-btn-swarm">
+          <article class="glass-panel section-card">
+            <div class="section-header">
+              <div>
+                <h2 class="section-title">Multi-Tab Swarm Monitor</h2>
+                <p id="swarm-summary-meta" class="section-subtitle">Đang chạy: 0 / 4 · Hoàn tất: 0 · Lỗi: 0 · Board Seq: #0</p>
+              </div>
+              <div class="header-btn-group">
+                <button id="refresh-swarm-btn" type="button" class="btn btn-ghost">Làm mới</button>
+                <button id="stop-all-swarm-btn" type="button" class="btn btn-danger">Dừng toàn bộ (Stop All)</button>
+              </div>
+            </div>
+
+            <div class="subsection-header">
+              <h3 class="subsection-title">Danh sách Worker Tab</h3>
+              <span class="muted-meta">Tối đa 4 worker đồng thời trên business.gemini.google</span>
+            </div>
+            <div id="swarm-workers-grid" class="workers-grid"></div>
+
+            <div class="subsection-header">
+              <h3 class="subsection-title">Bảng tin Swarm (Live Board)</h3>
+              <span id="swarm-board-count" class="muted-meta">0 tin nhắn</span>
+            </div>
+            <div id="swarm-board-feed" class="board-feed"></div>
+          </article>
+        </section>
+      </main>
+
+      <div id="toast-region" class="toast-region" role="status" aria-live="polite"></div>
+    </div>
+  </body>
+</html>

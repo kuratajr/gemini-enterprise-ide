@@ -2,7 +2,7 @@
     "name":  "gemini-enterprise-ide",
     "displayName":  "Gemini Enterprise IDE Bridge",
     "description":  "All-in-one MCP SSE Hub and multi-repo bridge for Gemini Enterprise (business.gemini.google)",
-    "version":  "0.2.5",
+    "version":  "0.3.0",
     "publisher":  "local",
     "license":  "MIT",
     "repository":  "https://github.com/kuratajr/gemini-enterprise-ide",
@@ -58,7 +58,29 @@
                                                                                                   "minimum":  0.25,
                                                                                                   "maximum":  0.55,
                                                                                                   "description":  "Width fraction of the monitor given to the Gemini Chat window when auto-snapping"
-                                                                                              }
+                                                                                              },
+                                                                 "geminiIde.extraMcpServers":  {
+                                                                                                   "type":  "object",
+                                                                                                   "default":  {
+
+                                                                                                               },
+                                                                                                   "description":  "Additional external MCP servers (stdio or http/sse) aggregated into the embedded MCP Hub and namespaced as \u003cserverName\u003e.\u003ctoolName\u003e."
+                                                                                               },
+                                                                 "geminiIde.extraMcpConfigPath":  {
+                                                                                                      "type":  "string",
+                                                                                                      "default":  "",
+                                                                                                      "description":  "Optional path to an external MCP servers JSON file (default: ~/.gemini-enterprise-ide/mcp-servers.json with {\"mcpServers\": {...}} schema)."
+                                                                                                  },
+                                                                 "geminiIde.enableShellTool":  {
+                                                                                                   "type":  "boolean",
+                                                                                                   "default":  false,
+                                                                                                   "description":  "Opt-in: enable the path-jailed repo_run_command tool in the embedded MCP Hub."
+                                                                                               },
+                                                                 "geminiIde.enableCliWorkers":  {
+                                                                                                    "type":  "boolean",
+                                                                                                    "default":  false,
+                                                                                                    "description":  "Opt-in: enable swarm_dispatch_cli to dispatch headless claude, codex, or agy CLI workers."
+                                                                                                }
                                                              }
                                           },
                         "commands":  [
@@ -83,7 +105,7 @@
     "scripts":  {
                     "type-check":  "tsc --noEmit -p .",
                     "build":  "node scripts/build.mjs",
-                    "package:vsix":  "npm run build \u0026\u0026 npx vsce package --no-dependencies --allow-missing-repository -o ../release/gemini-enterprise-ide-0.2.5.vsix"
+                    "package:vsix":  "npm run build \u0026\u0026 npx vsce package --no-dependencies --allow-missing-repository -o ../release/gemini-enterprise-ide-0.3.0.vsix"
                 },
     "dependencies":  {
                          "@modelcontextprotocol/sdk":  "^1.12.1"

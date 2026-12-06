@@ -2,7 +2,7 @@
 
 Trọn gói **All-in-One** kết nối **VS Code** trực tiếp tới **Gemini Enterprise (`https://business.gemini.google`)** với browser extension **`Supper Assistant GE`** (chỉ chạy duy nhất trên `business.gemini.google`, không ảnh hưởng các trang web khác) — không cần Node.js, không cần `npx`, không cần mở terminal, không cần file `mcp-config.json`.
 
-> **All-in-One VS Code + Browser Bridge for Gemini Enterprise (`business.gemini.google`)** — zero Node.js runtime setup, zero terminal proxy windows, zero manual repo configuration.
+> **All-in-One VS Code + Browser Bridge for Gemini Enterprise (`business.gemini.google`)** — Multi-MCP Aggregator Hub, 11 Browser Tools, Multi-Agent Swarm + Git Worktrees, Business Turn Gate, and Powertools Usage/Context Dashboard.
 
 ---
 
@@ -29,7 +29,7 @@ $env:GEMINI_IDE_UNINSTALL='1'; irm https://raw.githubusercontent.com/kuratajr/ge
 
 | Biến môi trường | Mặc định | Mô tả |
 | --- | --- | --- |
-| `GEMINI_IDE_VERSION` | `latest` | Phiên bản release cần cài (ví dụ `v0.2.5` hoặc `latest`). |
+| `GEMINI_IDE_VERSION` | `latest` | Phiên bản release cần cài (ví dụ `v0.3.0` hoặc `latest`). |
 | `GEMINI_IDE_NO_OPEN_BROWSER` | `0` | Đặt `1` để không tự mở `edge://extensions/` và Explorer sau khi cài. |
 | `GEMINI_IDE_UNINSTALL` | `0` | Đặt `1` để gỡ cài đặt VS Code extension và thư mục dữ liệu cục bộ. |
 | `GEMINI_IDE_DRY_RUN` | `0` | Đặt `1` để tải về, xác thực SHA256 và giải nén kiểm thử mà không thay đổi máy. |
@@ -38,31 +38,25 @@ $env:GEMINI_IDE_UNINSTALL='1'; irm https://raw.githubusercontent.com/kuratajr/ge
 
 ---
 
-## Tính năng nổi bật (Highlights — v0.2.5)
+## Tính năng nổi bật (Highlights — v0.3.0)
 
+- **Multi-MCP Aggregator Hub trong `.vsix`:**
+  Kết nối thêm nhiều MCP Server bên ngoài (`stdio`, `http`, `streamable-http`, `sse`) qua VS Code Setting `geminiIde.extraMcpServers` hoặc file `~/.gemini-enterprise-ide/mcp-servers.json`. Cô lập lỗi từng server (timeout 10s), tự gắn namespace `<server>.<tool>` để gom nhóm gọn trong tab **Tools**, và hiển thị trạng thái trực tiếp qua `/health` & Dashboard.
+- **11 Browser Tools + Mở khoá 1 chạm:**
+  Gồm đầy đủ công cụ đọc/điều khiển tab và chụp ảnh tab (`browser_screenshot_tab`), mở khoá nhanh 1 chạm ngay trong **Settings → Quyền Trình duyệt (11 Browser Tools)**.
+- **Multi-Agent Swarm, Git Worktree & Opt-in Shell/CLI:**
+  - **6 Swarm Virtual Tools** mở tối đa 4 tab worker `business.gemini.google` song song (`swarm_spawn_workers`, `swarm_status`, `swarm_read_board`, `swarm_post`, `swarm_focus_worker`, `swarm_close_worker`) với bảng tin chung & theo dõi live trên Dashboard.
+  - **`repo_worktree_manage`** tạo/liệt kê/xoá Git Worktree an toàn trong `.worktrees/<name>` (strict input validation, zero shell interpolation).
+  - **`repo_run_command`** & **`swarm_dispatch_cli`** (`claude` / `codex` / `agy`) — tắt mặc định, bật opt-in qua `geminiIde.enableShellTool` / `geminiIde.enableCliWorkers`.
+- **Safe Business Turn Gate:**
+  Snapshot toàn bộ thẻ code lịch sử khi tải trang/F5 trên `business.gemini.google`, đảm bảo **Auto Execute** không bao giờ chạy lại các thẻ tool cũ trong lịch sử và chỉ thực thi thẻ sinh ra sau lượt gửi thật của người dùng.
+- **Powertools Usage / Context Dashboard & Live Telemetry:**
+  - **Context Ring + Speed Pill** (`%` ngữ cảnh ước lượng + `tok/s`) ngay cạnh thanh chat.
+  - Tab **Stats** trong Floating Panel + trang **Powertools Dashboard** toàn màn hình: KPI 7 ngày / hôm nay, Heatmap 12 tuần, phân bổ Model, Soft Cap tuỳ chỉnh, Nhật ký Request & Tool (Export JSON / Copy lỗi), trạng thái Extra MCP Servers, và Swarm Monitor (đo cục bộ từ phiên làm việc).
 - **Browser Extension `Supper Assistant GE` — phạm vi độc quyền `business.gemini.google`:**
-  Chỉ cấp quyền và inject duy nhất trên `https://business.gemini.google` (cùng loopback `localhost` / `127.0.0.1` / `[::1]` cho MCP Hub), hoàn toàn không chạy trên GitHub, X, ChatGPT hay các tab khác.
-- **Luxury Collapsible `<function_result>` & System Prompt Pills (`business.gemini.google`):**
-  Tự động thu gọn `<function_result>`, `[SuperAssistant tools ...]` và `[MCP SuperAssistant reminder]` trong tin nhắn người dùng thành pill **Obsidian Glass** gọn sạch kèm tóm tắt kết quả (giữ nguyên câu hỏi của bạn hiển thị rõ ràng, bấm để mở xem đầy đủ JSON/text, hoàn toàn không phá DOM của Lit).
-
-- **Kết nối `localhost:3006` không vướng CORS / Private Network Access:**
-  Embedded MCP SSE Hub lắng nghe dual-stack loopback (`127.0.0.1:3006` + `[::1]:3006`), hỗ trợ đầy đủ CORS preflight (`mcp-protocol-version`, `Access-Control-Allow-Private-Network`), và browser extension cấp sẵn host permission cho `http://localhost/*`, `http://127.0.0.1/*`, `http://[::1]/*` — kết nối ngay không cần Node.js hay proxy ngoài.
-- **Auto-Snap 65/35 song song trên Windows (Multi-Monitor):**
-  Bấm **`Gemini Chat`** trên thanh Status Bar VS Code (hoặc chạy **`Gemini IDE: Snap VS Code & Gemini Side-by-Side`**) để tự động căn VS Code bên trái (**65%**) và cửa sổ Gemini Chat bên phải (**35%**) đúng trên màn hình đang làm việc (tự trừ taskbar). Tuỳ chỉnh qua VS Code Settings:
-  - `geminiIde.autoSnapSideBySide` (`boolean`, mặc định `true`)
-  - `geminiIde.chatSplitRatio` (`number`, mặc định `0.35`, từ `0.25` đến `0.55`)
-- **Zero-Friction First-Turn MCP Auto-Inject:**
-  Tự động chèn hướng dẫn công cụ MCP ở lượt chat đầu tiên trên `business.gemini.google` khi đã kết nối (mặc định bật, cấu hình trong Settings → `Tự chèn MCP ở lượt chat đầu`) — không cần bấm Insert thủ công trước khi hỏi!
-- **Draggable Floating Orb (`44x44px`) & Compact Floating Panel:**
-  Giao diện **Luxury Obsidian Glass** gọn sạch — mặc định thu gọn thành **Icon nổi** kéo thả tự do, ghi nhớ vị trí, bấm để mở bảng điều khiển nổi không che khung chat, và đặt lại vị trí 1 chạm từ Toolbar Popup hoặc Settings.
-- **1-Click `Mở VS Code` & `Tự mở VS Code`:**
-  Bấm **`Mở VS Code`** trực tiếp từ Toolbar Popup, header bảng nổi, hoặc thanh trạng thái khi Disconnected (và tuỳ chọn bật **`Tự mở VS Code`** để tự khởi chạy VS Code + tự kết nối lại khi mở bảng lúc Offline).
-- **10 Multi-Repo MCP Tools & Multi-Window Leader Failover:**
-  - `vscode_list_workspaces`, `vscode_get_active_selection`, `vscode_get_diagnostics`, `vscode_get_open_tabs`, `vscode_open_file`, `vscode_apply_edit` (qua `vscode.WorkspaceEdit`, hỗ trợ **`Ctrl+Z` Undo** ngay trong VS Code).
-  - `repo_list_files`, `repo_read_file`, `repo_search_text`, `repo_write_file`.
-  - Hỗ trợ nhiều cửa sổ VS Code / Multi-root Workspace (`MCP :3006` leader tự chuyển quyền sang `MCP Worker` khi đóng cửa sổ chính) + `geminiIde.autoScanRoots` tự quét Git repo (độ sâu ≤ 2).
+  Chỉ cấp quyền và inject duy nhất trên `https://business.gemini.google` (cùng loopback `localhost` / `127.0.0.1` / `[::1]` cho MCP Hub), kèm Lit-safe collapsible `<function_result>` & system prompt pills, First-Turn MCP Auto-Inject, Draggable Floating Orb (`44x44px`), Auto-Snap 65/35 trên Windows, và 1-click **`Mở VS Code`**.
 - **Bảo mật mặc định (Local-Only Security):**
-  - Chỉ lắng nghe trên loopback (`127.0.0.1` / `::1`), xác thực Bearer token (`crypto.timingSafeEqual`), chặn request có header `Origin` (`403`), khoá đường dẫn trong phạm vi workspace/repo hợp lệ (symlink-safe & case-insensitive Windows path jail), và `install.ps1` bắt buộc xác thực **SHA256** từ `checksums.sha256`.
+  - Dual-stack loopback (`127.0.0.1:3006` + `[::1]:3006`), Bearer token (`crypto.timingSafeEqual`), chặn header `Origin` (`403`), symlink-safe & case-insensitive Windows path jail, strict MV3 CSP trên Popup & Dashboard, và `install.ps1` bắt buộc xác thực **SHA256** từ `checksums.sha256`.
 
 ---
 
@@ -71,7 +65,7 @@ $env:GEMINI_IDE_UNINSTALL='1'; irm https://raw.githubusercontent.com/kuratajr/ge
 ```text
 .
 ├── install.ps1                 # One-line irm installer / updater / uninstaller (SHA256-verified)
-├── vscode-extension/           # All-in-One VS Code Extension + embedded dual-stack MCP SSE Hub (.vsix)
+├── vscode-extension/           # All-in-One VS Code Extension + Multi-MCP Aggregator Hub (.vsix)
 ├── browser-extension-src/      # Supper Assistant GE MV3 Extension (scoped strictly to business.gemini.google)
 ├── packaging/                  # Install.bat, Install.ps1, build-team-bundle.ps1, quick guide
 ├── LICENSE                     # GPL-3.0-or-later

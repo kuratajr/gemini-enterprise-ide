@@ -31,6 +31,7 @@ import {
   type RegistryInstanceEntry,
 } from './helpers';
 import { McpHubLeader, type McpHubStatus } from './mcpHub';
+import type { ExternalMcpServersMap } from './mcpAggregator';
 
 const CONTEXT_SNIPPET_PADDING_LINES = 40;
 const EDITOR_REGISTRY_DEBOUNCE_MS = 250;
@@ -55,6 +56,10 @@ interface ExtensionSettings {
   autoScanRoots: string[];
   autoSnapSideBySide: boolean;
   chatSplitRatio: number;
+  extraMcpServers: ExternalMcpServersMap;
+  extraMcpConfigPath: string;
+  enableShellTool: boolean;
+  enableCliWorkers: boolean;
 }
 
 class BridgeController {
@@ -97,6 +102,10 @@ class BridgeController {
       port: initialSettings.ssePort,
       registryPath: this.registryPath,
       getAutoScanRoots: () => this.getSettings().autoScanRoots,
+      getExtraMcpServers: () => this.getSettings().extraMcpServers,
+      getExtraMcpConfigPath: () => this.getSettings().extraMcpConfigPath,
+      isShellToolEnabled: () => this.getSettings().enableShellTool,
+      isCliWorkersEnabled: () => this.getSettings().enableCliWorkers,
       onStateChange: state => {
         this.hubStatus = state;
         this.updateStatusBar();
@@ -248,6 +257,15 @@ class BridgeController {
       : [];
     const autoSnapSideBySide = cfg.get<boolean>('autoSnapSideBySide', true);
     const chatSplitRatio = clampChatSplitRatio(cfg.get<number>('chatSplitRatio', DEFAULT_CHAT_SPLIT_RATIO));
+    const rawExtraServers = cfg.get<unknown>('extraMcpServers', {});
+    const extraMcpServers: ExternalMcpServersMap =
+      rawExtraServers && typeof rawExtraServers === 'object' && !Array.isArray(rawExtraServers)
+        ? (rawExtraServers as ExternalMcpServersMap)
+        : {};
+    const rawExtraConfigPath = cfg.get<string>('extraMcpConfigPath', '');
+    const extraMcpConfigPath = typeof rawExtraConfigPath === 'string' ? rawExtraConfigPath.trim() : '';
+    const enableShellTool = cfg.get<boolean>('enableShellTool', false);
+    const enableCliWorkers = cfg.get<boolean>('enableCliWorkers', false);
 
     return {
       enableEmbeddedMcpServer,
@@ -256,6 +274,10 @@ class BridgeController {
       autoScanRoots,
       autoSnapSideBySide,
       chatSplitRatio,
+      extraMcpServers,
+      extraMcpConfigPath,
+      enableShellTool,
+      enableCliWorkers,
     };
   }
 
@@ -302,10 +324,22 @@ class BridgeController {
     ) {
       await this.applyHubConfiguration();
     } else if (
+      event.affectsConfiguration('geminiIde.extraMcpServers') ||
+      event.affectsConfiguration('geminiIde.extraMcpConfigPath')
+    ) {
+      await this.enqueueHubOp(async () => {
+        if (this.disposed) return;
+        await this.hub.reloadAggregator();
+        this.hubStatus = this.hub.getStatus();
+        this.updateStatusBar();
+      });
+    } else if (
       event.affectsConfiguration('geminiIde.chatUrl') ||
       event.affectsConfiguration('geminiIde.autoScanRoots') ||
       event.affectsConfiguration('geminiIde.autoSnapSideBySide') ||
-      event.affectsConfiguration('geminiIde.chatSplitRatio')
+      event.affectsConfiguration('geminiIde.chatSplitRatio') ||
+      event.affectsConfiguration('geminiIde.enableShellTool') ||
+      event.affectsConfiguration('geminiIde.enableCliWorkers')
     ) {
       this.updateStatusBar();
     }
@@ -526,6 +560,13 @@ class BridgeController {
       {
         label: `$(folder-opened) Workspace Folders (${folders.length}): ${folderNames}`,
       },
+      ...((this.hubStatus.extraServers?.length ?? 0) > 0
+        ? [
+            {
+              label: `$(extensions) Extra MCP Servers (${this.hubStatus.extraServers!.filter(s => s.status === 'connected').length}/${this.hubStatus.extraServers!.length} connected): ${this.hubStatus.extraServers!.map(s => `${s.name}:${s.status}`).join(', ')}`,
+            },
+          ]
+        : []),
     ];
 
     const picked = await vscode.window.showQuickPick(items, {

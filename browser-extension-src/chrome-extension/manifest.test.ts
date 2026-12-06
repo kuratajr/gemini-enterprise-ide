@@ -86,3 +86,14 @@ test('manifest host_permissions are restricted to business.gemini.google and loc
   assert.ok(!perms.includes('*://*.chatgpt.com/*'));
   assert.ok(!perms.includes('*://*.gemini.google.com/*'));
 });
+
+test('manifest permissions and public assets support Powertools Dashboard and browser_screenshot_tab', () => {
+  for (const perm of ['storage', 'tabs', 'activeTab', 'scripting']) {
+    assert.ok(manifest.permissions.includes(perm), `Missing manifest permission: ${perm}`);
+  }
+  assert.ok(manifest.optional_host_permissions.includes('<all_urls>'));
+
+  for (const relPath of ['dashboard/index.html', 'dashboard/dashboard.css', 'dashboard/dashboard.js']) {
+    assert.equal(existsSync(join(publicDir, relPath)), true, `Missing dashboard asset: ${relPath}`);
+  }
+});

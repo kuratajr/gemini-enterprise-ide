@@ -1,11 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import childProcess from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { McpHubLeader, type McpHubStatus } from './mcpHub.ts';
+import { McpHubLeader, validateGitIdentifier, type McpHubStatus } from './mcpHub.ts';
+import { McpAggregator, loadMergedMcpServerConfigs, sanitizeServerName } from './mcpAggregator.ts';
 import {
   buildWindowsAutoSnapScript,
   clampChatSplitRatio,
@@ -314,8 +316,12 @@ test('SSE MCP Hub serves /health, /sse -> /message, all 10 tools, Bearer bridge,
     assert.equal(healthRes.status, 200);
     const healthJson = (await healthRes.json()) as Record<string, unknown>;
     assert.equal(healthJson.ok, true);
+    assert.equal(healthJson.version, '0.3.0');
     assert.equal(healthJson.role, 'leader');
-    assert.equal(healthJson.tools, 10);
+    assert.equal(healthJson.builtInTools, 13);
+    assert.equal(healthJson.aggregatedTools, 0);
+    assert.equal(healthJson.tools, 13);
+    assert.deepEqual(healthJson.extraServers, []);
 
     // Unknown sessionId returns 404
     const badMsgRes = await fetch(`http://127.0.0.1:${status.port}/message?sessionId=does-not-exist`, {
@@ -342,14 +348,17 @@ test('SSE MCP Hub serves /health, /sse -> /message, all 10 tools, Bearer bridge,
     const resourcesRes = await client.request('resources/list');
     assert.deepEqual(resourcesRes.resources, []);
 
-    // 3. tools/list -> all 10 tools
+    // 3. tools/list -> all 13 built-in tools
     const listRes = await client.request('tools/list');
     const toolNames = (listRes.tools as Array<{ name: string }>).map(t => t.name).sort();
     assert.deepEqual(toolNames, [
       'repo_list_files',
       'repo_read_file',
+      'repo_run_command',
       'repo_search_text',
+      'repo_worktree_manage',
       'repo_write_file',
+      'swarm_dispatch_cli',
       'vscode_apply_edit',
       'vscode_get_active_selection',
       'vscode_get_diagnostics',
@@ -526,7 +535,7 @@ test('multi-window leader election: hub2 starts standby and promotes when hub1 s
     assert.equal(health.ok, true);
     assert.equal(health.role, 'leader');
     assert.equal(health.port, port);
-    assert.equal(health.tools, 10);
+    assert.equal(health.tools, 13);
 
     const localhostHealthRes = await fetch(`http://localhost:${port}/health`);
     assert.equal(localhostHealthRes.status, 200);
@@ -534,7 +543,7 @@ test('multi-window leader election: hub2 starts standby and promotes when hub1 s
     assert.equal(localhostHealth.ok, true);
     assert.equal(localhostHealth.role, 'leader');
     assert.equal(localhostHealth.port, port);
-    assert.equal(localhostHealth.tools, 10);
+    assert.equal(localhostHealth.tools, 13);
   } finally {
     await hub1.stop();
     if (hub2) await hub2.stop();
@@ -561,11 +570,12 @@ test('dual-stack loopback: /health and /sse work on 127.0.0.1, localhost, and [:
     const checkHealth = async (url: string) => {
       const res = await fetch(url);
       assert.equal(res.status, 200, `GET ${url} should return 200`);
-      const body = (await res.json()) as { ok: boolean; role: string; port: number; tools: number };
+      const body = (await res.json()) as { ok: boolean; version: string; role: string; port: number; tools: number };
       assert.equal(body.ok, true);
+      assert.equal(body.version, '0.3.0');
       assert.equal(body.role, 'leader');
       assert.equal(body.port, port);
-      assert.equal(body.tools, 10);
+      assert.equal(body.tools, 13);
     };
 
     await checkHealth(`http://127.0.0.1:${port}/health`);
@@ -583,7 +593,7 @@ test('dual-stack loopback: /health and /sse work on 127.0.0.1, localhost, and [:
       clientInfo: { name: 'dual-stack-localhost-client', version: '1.0.0' },
     });
     assert.equal((localhostInit.serverInfo as { name: string; version: string }).name, 'gemini-enterprise-ide');
-    assert.equal((localhostInit.serverInfo as { name: string; version: string }).version, '0.2.5');
+    assert.equal((localhostInit.serverInfo as { name: string; version: string }).version, '0.3.0');
     localhostClient.close();
     localhostClient = null;
 
@@ -596,7 +606,7 @@ test('dual-stack loopback: /health and /sse work on 127.0.0.1, localhost, and [:
         clientInfo: { name: 'dual-stack-ipv6-client', version: '1.0.0' },
       });
       assert.equal((ipv6Init.serverInfo as { name: string; version: string }).name, 'gemini-enterprise-ide');
-      assert.equal((ipv6Init.serverInfo as { name: string; version: string }).version, '0.2.5');
+      assert.equal((ipv6Init.serverInfo as { name: string; version: string }).version, '0.3.0');
       ipv6Client.close();
       ipv6Client = null;
     }
@@ -710,4 +720,335 @@ test('buildWindowsAutoSnapScript produces pure ASCII PS 5.1, excludes tabbed bro
   // UTF-16LE base64 encoding round-trips cleanly
   const encoded = encodePowerShellCommand(script);
   assert.equal(Buffer.from(encoded, 'base64').toString('utf16le'), script);
+});
+
+test('McpAggregator connects local stdio mock server, namespaces mock.ping, isolates faults, and reports in /health', async () => {
+  const tempDir = makeTempDir('mcp-aggregator-test-');
+  const mockServerScript = path.join(tempDir, 'mock-stdio-mcp.mjs');
+  const configFile = path.join(tempDir, 'mcp-servers.json');
+
+  fs.writeFileSync(
+    mockServerScript,
+    [
+      "import readline from 'node:readline';",
+      'const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });',
+      "const send = msg => process.stdout.write(JSON.stringify(msg) + '\\n');",
+      "rl.on('line', line => {",
+      '  if (!line.trim()) return;',
+      '  const req = JSON.parse(line);',
+      "  if (req.method === 'initialize') {",
+      "    send({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: req.params?.protocolVersion || '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'mock-stdio', version: '1.0.0' } } });",
+      "  } else if (req.method === 'tools/list') {",
+      "    send({ jsonrpc: '2.0', id: req.id, result: { tools: [{ name: 'ping', description: 'Return pong', inputSchema: { type: 'object', properties: { message: { type: 'string' } }, required: ['message'] } }] } });",
+      "  } else if (req.method === 'tools/call') {",
+      "    const message = req.params?.arguments?.message ?? '';",
+      "    send({ jsonrpc: '2.0', id: req.id, result: { content: [{ type: 'text', text: JSON.stringify({ pong: message }) }] } });",
+      '  } else if (req.id !== undefined) {',
+      "    send({ jsonrpc: '2.0', id: req.id, result: {} });",
+      '  }',
+      '});',
+    ].join('\n'),
+    'utf8',
+  );
+
+  // Verify config merge & server name sanitization
+  assert.equal(sanitizeServerName('my-server! 01'), 'my-server_01');
+  fs.writeFileSync(
+    configFile,
+    JSON.stringify({
+      mcpServers: {
+        mock: { command: process.execPath, args: [mockServerScript] },
+        broken_url: { type: 'http', url: 'file:///etc/passwd' },
+      },
+    }),
+    'utf8',
+  );
+  const merged = loadMergedMcpServerConfigs({}, configFile);
+  assert.ok('mock' in merged);
+  assert.ok('broken_url' in merged);
+
+  const hub = new McpHubLeader({
+    port: 0,
+    getAutoScanRoots: () => [],
+    getExtraMcpServers: () => ({}),
+    getExtraMcpConfigPath: () => configFile,
+    retryIntervalMs: 100,
+  });
+
+  let client: SseClient | null = null;
+
+  try {
+    const st = await hub.start();
+    assert.equal(st.role, 'leader');
+
+    // Verify GET /health reports both connected mock server and isolated fault on broken_url
+    const healthRes = await fetch(`http://127.0.0.1:${st.port}/health`);
+    assert.equal(healthRes.status, 200);
+    const health = (await healthRes.json()) as {
+      ok: boolean;
+      version: string;
+      builtInTools: number;
+      aggregatedTools: number;
+      tools: number;
+      extraServers: Array<{ name: string; transport: string; status: string; toolCount: number; lastError: string | null }>;
+    };
+    assert.equal(health.ok, true);
+    assert.equal(health.version, '0.3.0');
+    assert.equal(health.builtInTools, 13);
+    assert.equal(health.aggregatedTools, 1);
+    assert.equal(health.tools, 14);
+
+    const mockStatus = health.extraServers.find(s => s.name === 'mock');
+    assert.ok(mockStatus);
+    assert.equal(mockStatus.transport, 'stdio');
+    assert.equal(mockStatus.status, 'connected');
+    assert.equal(mockStatus.toolCount, 1);
+    assert.equal(mockStatus.lastError, null);
+
+    const brokenStatus = health.extraServers.find(s => s.name === 'broken_url');
+    assert.ok(brokenStatus);
+    assert.equal(brokenStatus.status, 'error');
+    assert.match(brokenStatus.lastError || '', /protocol/i);
+
+    // Connect SSE client -> verify mock.ping in tools/list and routes cleanly in tools/call
+    client = await connectSseClient(st.port);
+    await client.request('initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'agg-test', version: '1.0.0' },
+    });
+    await client.notify('notifications/initialized');
+
+    const toolsRes = await client.request('tools/list');
+    const names = (toolsRes.tools as Array<{ name: string }>).map(t => t.name);
+    assert.ok(names.includes('mock.ping'), 'mock.ping should be listed in aggregated tools/list');
+
+    const pingCall = await client.request('tools/call', {
+      name: 'mock.ping',
+      arguments: { message: 'hello-v030' },
+    });
+    assert.ok(!pingCall.isError);
+    const payload = JSON.parse((pingCall.content as Array<{ text: string }>)[0].text) as { pong: string };
+    assert.equal(payload.pong, 'hello-v030');
+
+    // Regression (#140): errored server retries cleanly on syncConfig even with identical config fingerprint
+    const delayedScript = path.join(tempDir, 'delayed-stdio-mcp.mjs');
+    const retryAgg = new McpAggregator({ connectTimeoutMs: 3000 });
+    try {
+      const retryCfg = { delayed: { command: process.execPath, args: [delayedScript] } };
+      await retryAgg.syncConfig(retryCfg);
+      assert.equal(retryAgg.getServerStatuses()[0]?.status, 'error');
+
+      // Now materialize the script and call syncConfig again with the exact same config
+      fs.copyFileSync(mockServerScript, delayedScript);
+      await retryAgg.syncConfig(retryCfg);
+      const afterRetry = retryAgg.getServerStatuses()[0];
+      assert.equal(afterRetry?.status, 'connected');
+      assert.equal(afterRetry?.toolCount, 1);
+      assert.equal(afterRetry?.lastError, null);
+    } finally {
+      await retryAgg.stopAll();
+    }
+  } finally {
+    if (client) client.close();
+    await hub.stop();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('repo_worktree_manage validates git identifiers and manages isolated .worktrees lifecycle', async () => {
+  // Direct pure validator checks
+  assert.throws(() => validateGitIdentifier('../evil', 'branchName'), /disallowed|only/i);
+  assert.throws(() => validateGitIdentifier('-flag', 'branchName'), /disallowed/i);
+  assert.throws(() => validateGitIdentifier('foo..bar', 'dirName'), /disallowed/i);
+  assert.throws(() => validateGitIdentifier('bad name;rm', 'dirName'), /only/i);
+  assert.equal(validateGitIdentifier('feat/agent-1', 'branchName'), 'feat/agent-1');
+
+  const tempDir = makeTempDir('mcp-worktree-test-');
+  const repoDir = path.join(tempDir, 'sample-repo');
+  fs.mkdirSync(repoDir, { recursive: true });
+  const realRepoDir = fs.realpathSync(repoDir);
+
+  // Initialize tiny real git repo with 1 commit
+  childProcess.execFileSync('git', ['init'], { cwd: realRepoDir, stdio: 'ignore' });
+  childProcess.execFileSync('git', ['config', 'user.email', 'test@example.local'], { cwd: realRepoDir, stdio: 'ignore' });
+  childProcess.execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: realRepoDir, stdio: 'ignore' });
+  fs.writeFileSync(path.join(realRepoDir, 'README.md'), 'hello\n', 'utf8');
+  childProcess.execFileSync('git', ['add', 'README.md'], { cwd: realRepoDir, stdio: 'ignore' });
+  childProcess.execFileSync('git', ['commit', '-m', 'init'], { cwd: realRepoDir, stdio: 'ignore' });
+
+  const hub = new McpHubLeader({
+    port: 0,
+    registryPath: path.join(tempDir, 'empty-registry.json'),
+    getAutoScanRoots: () => [tempDir],
+    retryIntervalMs: 100,
+  });
+
+  let client: SseClient | null = null;
+
+  try {
+    const st = await hub.start();
+    client = await connectSseClient(st.port);
+    await client.request('initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'wt-test', version: '1.0.0' },
+    });
+    await client.notify('notifications/initialized');
+
+    // Reject malicious branchName & dirName via MCP tool
+    const badBranch = await client.request('tools/call', {
+      name: 'repo_worktree_manage',
+      arguments: { action: 'create', repoPath: realRepoDir, branchName: '../escape' },
+    });
+    assert.equal(badBranch.isError, true);
+
+    const badFlag = await client.request('tools/call', {
+      name: 'repo_worktree_manage',
+      arguments: { action: 'create', repoPath: realRepoDir, branchName: '-c' },
+    });
+    assert.equal(badFlag.isError, true);
+
+    const badDir = await client.request('tools/call', {
+      name: 'repo_worktree_manage',
+      arguments: { action: 'remove', repoPath: realRepoDir, dirName: '../outside' },
+    });
+    assert.equal(badDir.isError, true);
+
+    // Create isolated worktree under <repo>/.worktrees/worker-a
+    const createRes = await client.request('tools/call', {
+      name: 'repo_worktree_manage',
+      arguments: {
+        action: 'create',
+        repoPath: realRepoDir,
+        branchName: 'feat/worker-a',
+        dirName: 'worker-a',
+      },
+    });
+    assert.ok(!createRes.isError);
+    const created = JSON.parse((createRes.content as Array<{ text: string }>)[0].text) as {
+      ok: boolean;
+      worktreePath: string;
+    };
+    assert.equal(created.ok, true);
+    assert.ok(fs.existsSync(path.join(realRepoDir, '.worktrees', 'worker-a', 'README.md')));
+
+    // List worktrees -> 2 entries
+    const listRes = await client.request('tools/call', {
+      name: 'repo_worktree_manage',
+      arguments: { action: 'list', repoPath: realRepoDir },
+    });
+    assert.ok(!listRes.isError);
+    const listed = JSON.parse((listRes.content as Array<{ text: string }>)[0].text) as {
+      worktrees: Array<{ branch: string | null }>;
+    };
+    assert.equal(listed.worktrees.length, 2);
+    assert.ok(listed.worktrees.some(w => w.branch === 'feat/worker-a'));
+
+    // Remove worktree cleanly
+    const removeRes = await client.request('tools/call', {
+      name: 'repo_worktree_manage',
+      arguments: { action: 'remove', repoPath: realRepoDir, dirName: 'worker-a' },
+    });
+    assert.ok(!removeRes.isError);
+    assert.equal(fs.existsSync(path.join(realRepoDir, '.worktrees', 'worker-a')), false);
+  } finally {
+    if (client) client.close();
+    await hub.stop();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('opt-in guards: repo_run_command and swarm_dispatch_cli reject when disabled and run safely when enabled', async () => {
+  const tempDir = makeTempDir('mcp-optin-test-');
+  const workspaceDir = path.join(tempDir, 'ws');
+  const outsideDir = path.join(tempDir, 'outside');
+  fs.mkdirSync(path.join(workspaceDir, '.git'), { recursive: true });
+  fs.mkdirSync(outsideDir, { recursive: true });
+  const realWorkspaceDir = fs.realpathSync(workspaceDir);
+  const realOutsideDir = fs.realpathSync(outsideDir);
+
+  let shellEnabled = false;
+  let cliEnabled = false;
+
+  const hub = new McpHubLeader({
+    port: 0,
+    registryPath: path.join(tempDir, 'empty-registry.json'),
+    getAutoScanRoots: () => [realWorkspaceDir],
+    isShellToolEnabled: () => shellEnabled,
+    isCliWorkersEnabled: () => cliEnabled,
+    retryIntervalMs: 100,
+  });
+
+  let client: SseClient | null = null;
+
+  try {
+    const st = await hub.start();
+    client = await connectSseClient(st.port);
+    await client.request('initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'optin-test', version: '1.0.0' },
+    });
+    await client.notify('notifications/initialized');
+
+    // Disabled by default -> both reject with clear settings instructions
+    const disabledShell = await client.request('tools/call', {
+      name: 'repo_run_command',
+      arguments: { command: process.execPath, args: ['-e', 'console.log(1)'], cwd: realWorkspaceDir },
+    });
+    assert.equal(disabledShell.isError, true);
+    assert.match((disabledShell.content as Array<{ text: string }>)[0].text, /geminiIde\.enableShellTool/);
+
+    const disabledCli = await client.request('tools/call', {
+      name: 'swarm_dispatch_cli',
+      arguments: { agent: 'claude', prompt: 'say hi', cwd: realWorkspaceDir },
+    });
+    assert.equal(disabledCli.isError, true);
+    assert.match((disabledCli.content as Array<{ text: string }>)[0].text, /geminiIde\.enableCliWorkers/);
+
+    // Enable shell tool -> executes cleanly inside path-jailed workspace
+    shellEnabled = true;
+    const enabledShell = await client.request('tools/call', {
+      name: 'repo_run_command',
+      arguments: {
+        command: process.execPath,
+        args: ['-e', 'console.log("ok-shell-v030")'],
+        cwd: realWorkspaceDir,
+      },
+    });
+    assert.ok(!enabledShell.isError);
+    const shellOut = JSON.parse((enabledShell.content as Array<{ text: string }>)[0].text) as {
+      ok: boolean;
+      exitCode: number;
+      stdout: string;
+    };
+    assert.equal(shellOut.ok, true);
+    assert.equal(shellOut.exitCode, 0);
+    assert.equal(shellOut.stdout.trim(), 'ok-shell-v030');
+
+    // Path jail still blocks cwd outside allowed roots
+    const jailedShell = await client.request('tools/call', {
+      name: 'repo_run_command',
+      arguments: {
+        command: process.execPath,
+        args: ['-e', 'console.log(1)'],
+        cwd: realOutsideDir,
+      },
+    });
+    assert.equal(jailedShell.isError, true);
+
+    // Enable CLI workers -> invalid agent name is still strictly rejected
+    cliEnabled = true;
+    const badAgent = await client.request('tools/call', {
+      name: 'swarm_dispatch_cli',
+      arguments: { agent: 'bash', prompt: 'whoami', cwd: realWorkspaceDir },
+    });
+    assert.equal(badAgent.isError, true);
+    assert.match((badAgent.content as Array<{ text: string }>)[0].text, /claude.*codex.*agy/i);
+  } finally {
+    if (client) client.close();
+    await hub.stop();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
 });

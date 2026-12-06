@@ -21,11 +21,24 @@ import { telemetry, TELEMETRY_ALARM, HEARTBEAT_EVERY_MINUTES } from '../../utils
 import { failReason, msBucket, proxyVersion, serverCount } from '../../utils/telemetry-core';
 import type { DropCause } from '../../utils/telemetry-core';
 import { telemetryStorage } from '@extension/storage';
-import { getBrowserTools, executeBrowserTool, listTabsRaw, readTabRaw } from './browser-tools';
+import { getBrowserTools, executeBrowserTool, listTabsRaw, readTabRaw, getLastTabScreenshot } from './browser-tools';
 import { browserBridgeStorage } from '@extension/storage';
 import { initCaptureFlow, handleContentReady } from './browser-tools/capture';
 import { handleCustomInstructionsMutation } from './custom-instructions';
 import { CUSTOM_INSTRUCTIONS_MUTATION_MESSAGE } from '@extension/shared/lib/custom-instructions';
+import { getUsageStoreData, recordUsageEvent, setUsageSoftCaps, clearUsageHistory } from './usage-store';
+import {
+  initSwarmTools,
+  getSwarmTools,
+  isSwarmVirtualTool,
+  executeSwarmTool,
+  handleSwarmWorkerReady,
+  handleSwarmWorkerReport,
+  getSwarmDashboardState,
+  stopAllSwarmWorkers,
+  focusSwarmWorkerByName,
+  closeSwarmWorkerByName,
+} from './swarm-tools';
 
 // Import message types for type safety
 import type {
@@ -635,8 +648,9 @@ chrome.alarms.onAlarm.addListener(a => {
 logger.debug('Background script loaded');
 logger.debug("Edit 'chrome-extension/src/background/index.ts' and save to reload.");
 
-// --- Browser Bridge wiring ---
+// --- Browser Bridge & Swarm wiring ---
 initCaptureFlow();
+initSwarmTools();
 
 // When browser-bridge settings change (e.g. tools toggled on/off), re-broadcast the
 // merged tool list so the sidebar reflects the new toggle immediately.
@@ -787,6 +801,119 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
 
+  // Powertools Dashboard, Local Usage Store, and Multi-Tab Swarm direct messages.
+  // Intercepted before the generic `mcp:` ContextBridge router so direct callers receive
+  // compact top-level JSON responses (`{ ok, data }` / `{ assigned, ... }`).
+  if (message.type === 'mcp:usage-record') {
+    const rawEvent = message.event ?? message.payload?.event ?? message.payload;
+    recordUsageEvent(rawEvent)
+      .then(() => sendResponse({ ok: true }))
+      .catch(e => sendResponse({ ok: false, error: e instanceof Error ? e.message : String(e) }));
+    return true;
+  }
+
+  if (message.type === 'mcp:usage-get-summary') {
+    getUsageStoreData()
+      .then(data => sendResponse({ ok: true, data }))
+      .catch(e => sendResponse({ ok: false, error: e instanceof Error ? e.message : String(e) }));
+    return true;
+  }
+
+  if (message.type === 'mcp:usage-set-caps') {
+    const softCaps = message.softCaps ?? message.payload?.softCaps ?? {};
+    setUsageSoftCaps(softCaps)
+      .then(data => sendResponse({ ok: true, data }))
+      .catch(e => sendResponse({ ok: false, error: e instanceof Error ? e.message : String(e) }));
+    return true;
+  }
+
+  if (message.type === 'mcp:usage-clear') {
+    clearUsageHistory()
+      .then(data => sendResponse({ ok: true, data }))
+      .catch(e => sendResponse({ ok: false, error: e instanceof Error ? e.message : String(e) }));
+    return true;
+  }
+
+  if (message.type === 'mcp:open-dashboard') {
+    (async () => {
+      const dashboardUrl = chrome.runtime.getURL('dashboard/index.html');
+      const existingTabs = await chrome.tabs.query({});
+      const match = existingTabs.find(t => typeof t.url === 'string' && t.url.startsWith(dashboardUrl) && t.id != null);
+      if (match && match.id != null) {
+        await chrome.tabs.update(match.id, { active: true });
+        if (match.windowId != null) {
+          await chrome.windows.update(match.windowId, { focused: true });
+        }
+        sendResponse({ ok: true, tabId: match.id, focusedExisting: true });
+        return;
+      }
+      const created = await chrome.tabs.create({ url: dashboardUrl, active: true });
+      sendResponse({ ok: true, tabId: created.id, focusedExisting: false });
+    })().catch(e => sendResponse({ ok: false, error: e instanceof Error ? e.message : String(e) }));
+    return true;
+  }
+
+  if (message.type === 'mcp:browser-get-last-screenshot') {
+    getLastTabScreenshot()
+      .then(screenshot => sendResponse({ ok: true, screenshot }))
+      .catch(e => sendResponse({ ok: false, error: e instanceof Error ? e.message : String(e) }));
+    return true;
+  }
+
+  if (message.type === 'mcp:swarm-worker-ready') {
+    handleSwarmWorkerReady(sender)
+      .then(result => sendResponse(result))
+      .catch(() => sendResponse({ assigned: false }));
+    return true;
+  }
+
+  if (message.type === 'mcp:swarm-worker-report') {
+    const body = message.payload && typeof message.payload === 'object' ? message.payload : message;
+    handleSwarmWorkerReport(
+      {
+        workerName: body.workerName,
+        text: body.text,
+        isDone: body.isDone,
+        error: body.error,
+      },
+      sender,
+    )
+      .then(result => sendResponse(result))
+      .catch(e => sendResponse({ ok: false, error: e instanceof Error ? e.message : String(e) }));
+    return true;
+  }
+
+  if (message.type === 'mcp:swarm-get-state') {
+    getSwarmDashboardState()
+      .then(state => sendResponse(state))
+      .catch(e => sendResponse({ ok: false, error: e instanceof Error ? e.message : String(e) }));
+    return true;
+  }
+
+  if (message.type === 'mcp:swarm-stop-all') {
+    stopAllSwarmWorkers()
+      .then(result => sendResponse(result))
+      .catch(e => sendResponse({ ok: false, error: e instanceof Error ? e.message : String(e) }));
+    return true;
+  }
+
+  if (message.type === 'mcp:swarm-focus-worker') {
+    const workerName = message.name ?? message.payload?.name ?? '';
+    focusSwarmWorkerByName(String(workerName))
+      .then(result => sendResponse(result))
+      .catch(e => sendResponse({ ok: false, error: e instanceof Error ? e.message : String(e) }));
+    return true;
+  }
+
+  if (message.type === 'mcp:swarm-close-worker') {
+    const workerName = message.name ?? message.payload?.name;
+    const closeAll = Boolean(message.all ?? message.payload?.all);
+    closeSwarmWorkerByName(workerName != null ? String(workerName) : undefined, closeAll)
+      .then(result => sendResponse(result))
+      .catch(e => sendResponse({ ok: false, error: e instanceof Error ? e.message : String(e) }));
+    return true;
+  }
+
   /* ------------------------------------------------------------------ */
   /* MCP ContextBridge integration                                       */
   /* ------------------------------------------------------------------ */
@@ -838,8 +965,11 @@ async function handleMcpMessage(
           throw new Error('Tool name is required');
         }
 
-        // Virtual browser tools execute locally in the background, not over MCP.
+        // Virtual browser and swarm tools execute locally in the background, not over MCP.
+        // Note: `swarm_dispatch_cli` is a VS Code Hub tool, so check the exact virtual swarm set.
         const isBrowserTool = toolName.startsWith('browser_');
+        const isSwarmTool = isSwarmVirtualTool(toolName);
+        const isVirtualTool = isBrowserTool || isSwarmTool;
         const where = sender.url ?? sender.tab?.url;
         const callStart = Date.now();
         const callCtx = () => ({ transport: connectionType, proxy_version: lastProxyVersion, duration: msBucket(Date.now() - callStart) });
@@ -847,6 +977,9 @@ async function handleMcpMessage(
           if (isBrowserTool) {
             logger.debug(`Executing local browser tool: ${toolName}`);
             result = await executeBrowserTool(toolName, args || {}, sender);
+          } else if (isSwarmTool) {
+            logger.debug(`Executing local swarm tool: ${toolName}`);
+            result = await executeSwarmTool(toolName, args || {}, sender);
           } else {
             logger.debug(`Calling tool: ${toolName} from adapter: ${adapterName || 'unknown'}`);
             result = await callToolWithBackwardsCompatibility(getServerUrl(), toolName, args || {}, adapterName);
@@ -854,18 +987,18 @@ async function handleMcpMessage(
           logger.debug(`Tool call completed: ${toolName}`);
         } catch (error) {
           const reason = failReason(error instanceof Error ? error.message : String(error));
-          if (!isBrowserTool) void telemetry.conn.toolCall({ ok: false, reason, ms: Date.now() - callStart });
+          if (!isVirtualTool) void telemetry.conn.toolCall({ ok: false, reason, ms: Date.now() - callStart });
           void telemetry
-            .toolRun(isBrowserTool, false, where)
-            .then(() => telemetry.error('tool_failed', where, reason, isBrowserTool ? {} : callCtx()));
+            .toolRun(isVirtualTool, false, where)
+            .then(() => telemetry.error('tool_failed', where, reason, isVirtualTool ? {} : callCtx()));
           throw error;
         }
         const toolOk = result?.isError !== true;
-        if (!isBrowserTool)
+        if (!isVirtualTool)
           void telemetry.conn.toolCall({ ok: toolOk, reason: toolOk ? undefined : 'tool_error', ms: Date.now() - callStart });
         void telemetry
-          .toolRun(isBrowserTool, toolOk, where)
-          .then(() => (toolOk ? undefined : telemetry.error('tool_failed', where, 'tool_error', isBrowserTool ? {} : callCtx())));
+          .toolRun(isVirtualTool, toolOk, where)
+          .then(() => (toolOk ? undefined : telemetry.error('tool_failed', where, 'tool_error', isVirtualTool ? {} : callCtx())));
         break;
       }
 
@@ -901,9 +1034,10 @@ async function handleMcpMessage(
           mcpTools = [];
         }
 
-        // Merge virtual browser tools (gated on browserToolsEnabled) even when MCP is down.
+        // Merge virtual browser tools (gated on browserToolsEnabled) and virtual swarm tools even when MCP is down.
         const browserTools = await getBrowserTools();
-        result = [...mcpTools, ...browserTools];
+        const swarmTools = getSwarmTools();
+        result = [...mcpTools, ...browserTools, ...swarmTools];
         break;
       }
 
@@ -1186,9 +1320,10 @@ async function broadcastToolsUpdateToContentScripts(mcpTools: any[]) {
       servers: serverCount(mcpTools.map(t => String(t?.name ?? ''))),
     });
   }
-  // Always fold in the virtual browser tools (gated internally on settings).
+  // Always fold in virtual browser tools (gated internally on settings) and virtual swarm tools.
   const browserTools = await getBrowserTools();
-  const tools = [...mcpTools, ...browserTools];
+  const swarmTools = getSwarmTools();
+  const tools = [...mcpTools, ...browserTools, ...swarmTools];
   logger.debug(`Broadcasting tools update to content scripts: ${tools.length} tools`);
 
   const broadcastMessage: BaseMessage & { payload: ToolUpdateBroadcast } = {

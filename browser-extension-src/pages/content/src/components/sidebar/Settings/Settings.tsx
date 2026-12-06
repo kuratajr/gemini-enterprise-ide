@@ -1,5 +1,6 @@
 import React from 'react';
 import { useI18n, type LanguagePreference } from '@extension/shared';
+import { browserBridgeStorage, type BrowserBridgeSettings } from '@extension/storage';
 import { useTheme, useUserPreferences, useServerConfig } from '@src/hooks';
 import { useMcpCommunication } from '@src/hooks/useMcpCommunication';
 import { Button } from '../ui';
@@ -42,6 +43,9 @@ const Settings: React.FC = () => {
   const [orbResetFeedback, setOrbResetFeedback] = React.useState(false);
   const [autoInjectFirstTurn, setAutoInjectFirstTurn] = React.useState<boolean>(true);
   const [autoLaunchVsCode, setAutoLaunchVsCode] = React.useState<boolean>(false);
+  const [hasAllUrlsAccess, setHasAllUrlsAccess] = React.useState<boolean | null>(null);
+  const [browserBridgeSettings, setBrowserBridgeSettings] = React.useState<BrowserBridgeSettings | null>(null);
+  const [isUnlockingBrowser, setIsUnlockingBrowser] = React.useState(false);
 
   const [serverUri, setServerUri] = React.useState<string>(serverConfig.uri || 'http://localhost:3006/sse');
   const [connectionType, setConnectionType] = React.useState<ConnectionType>(serverConfig.connectionType || 'sse');
@@ -109,6 +113,86 @@ const Settings: React.FC = () => {
       mounted = false;
     };
   }, []);
+
+  React.useEffect(() => {
+    let mounted = true;
+
+    const refreshBrowserAccess = async () => {
+      try {
+        const cfg = await browserBridgeStorage.get();
+        if (mounted) setBrowserBridgeSettings(cfg);
+      } catch {
+        // ignore storage errors
+      }
+      try {
+        if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
+          const res = await chrome.runtime.sendMessage({ type: 'browser-bridge:list-tabs' });
+          if (mounted && typeof res?.hasAllUrls === 'boolean') {
+            setHasAllUrlsAccess(res.hasAllUrls);
+          }
+        }
+      } catch {
+        // ignore invalidated context
+      }
+    };
+
+    void refreshBrowserAccess();
+    const unsubStorage = browserBridgeStorage.subscribe(() => {
+      void refreshBrowserAccess();
+    });
+    const onWindowFocus = () => {
+      void refreshBrowserAccess();
+    };
+    window.addEventListener('focus', onWindowFocus);
+
+    return () => {
+      mounted = false;
+      unsubStorage();
+      window.removeEventListener('focus', onWindowFocus);
+    };
+  }, []);
+
+  const handleUnlockBrowserTools = async () => {
+    setIsUnlockingBrowser(true);
+    try {
+      if (hasAllUrlsAccess === true) {
+        await browserBridgeStorage.set(s => ({
+          ...s,
+          browserToolsEnabled: true,
+          browserControlEnabled: true,
+        }));
+        if (communication.refreshTools) {
+          await communication.refreshTools(true).catch(() => undefined);
+        }
+      } else if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
+        void chrome.runtime.sendMessage({ type: 'browser-bridge:request-access' });
+      }
+    } catch (error) {
+      logger.error('[Settings] Failed to unlock browser tools:', error);
+    } finally {
+      setIsUnlockingBrowser(false);
+    }
+  };
+
+  const handleToggleBrowserActions = async () => {
+    if (hasAllUrlsAccess !== true) {
+      await handleUnlockBrowserTools();
+      return;
+    }
+    const next = !(browserBridgeSettings?.browserControlEnabled === true);
+    try {
+      await browserBridgeStorage.set(s => ({
+        ...s,
+        browserToolsEnabled: next ? true : s.browserToolsEnabled,
+        browserControlEnabled: next,
+      }));
+      if (communication.refreshTools) {
+        await communication.refreshTools(true).catch(() => undefined);
+      }
+    } catch (error) {
+      logger.error('[Settings] Failed to toggle browserControlEnabled:', error);
+    }
+  };
 
   const handleToggleAutoInjectFirstTurn = () => {
     const next = !autoInjectFirstTurn;
@@ -302,6 +386,83 @@ const Settings: React.FC = () => {
             <span className="sidebar-switch-thumb" aria-hidden="true" />
           </button>
         </div>
+      </div>
+
+      {/* Browser Tools Permissions (11 Browser Tools — 1-click unlock) */}
+      <div className="sidebar-glass-card space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <div className={sectionLabelClass}>Quyền Trình duyệt (11 Browser Tools)</div>
+          <span
+            className={cn(
+              'stats-chip',
+              hasAllUrlsAccess && browserBridgeSettings?.browserToolsEnabled && browserBridgeSettings?.browserControlEnabled
+                ? 'streaming'
+                : 'muted',
+            )}>
+            {hasAllUrlsAccess === null
+              ? 'Đang kiểm tra'
+              : hasAllUrlsAccess &&
+                  browserBridgeSettings?.browserToolsEnabled &&
+                  browserBridgeSettings?.browserControlEnabled
+                ? 'Đã mở khoá 11/11'
+                : hasAllUrlsAccess
+                  ? 'Chỉ đọc'
+                  : 'Chưa cấp quyền'}
+          </span>
+        </div>
+
+        <p className="text-[11px] leading-snug text-slate-500 dark:text-slate-400">
+          Cho phép đọc nội dung tab, chụp ảnh tab (<code>browser_screenshot_tab</code>) và điều khiển tab trình duyệt.
+        </p>
+
+        <div className="sidebar-switch-row">
+          <div className="min-w-0">
+            <div className="text-xs font-medium text-slate-700 dark:text-slate-200">
+              Cho phép thao tác tab (allowActions)
+            </div>
+            <p className="text-[10.5px] leading-snug text-slate-500 dark:text-slate-400">
+              Mở / chuyển / tải lại / đóng tab từ AI.
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={Boolean(hasAllUrlsAccess && browserBridgeSettings?.browserControlEnabled)}
+            aria-label="Cho phép thao tác tab"
+            onClick={() => void handleToggleBrowserActions()}
+            className="sidebar-switch">
+            <span className="sidebar-switch-thumb" aria-hidden="true" />
+          </button>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => void handleUnlockBrowserTools()}
+          disabled={isUnlockingBrowser}
+          className="sidebar-action-btn">
+          <svg
+            width="13"
+            height="13"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true">
+            <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+            <path d="M7 11V7a5 5 0 0 1 9.9-1" />
+          </svg>
+          <span>
+            {hasAllUrlsAccess &&
+            browserBridgeSettings?.browserToolsEnabled &&
+            browserBridgeSettings?.browserControlEnabled
+              ? 'Đã cấp đầy đủ 11 Browser Tools'
+              : hasAllUrlsAccess
+                ? 'Bật toàn bộ 11 Browser Tools'
+                : 'Mở cấp quyền Trình duyệt'}
+          </span>
+        </button>
       </div>
 
       {/* Server Connection / URI */}

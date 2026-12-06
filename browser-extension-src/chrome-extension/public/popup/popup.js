@@ -4,6 +4,7 @@
   const STORAGE_KEY_DISPLAY_MODE = 'mcp_sidebar_display_mode';
   const STORAGE_KEY_FLOATING_ORB_POS = 'mcp_floating_orb_pos';
   const STORAGE_KEY_AUTO_LAUNCH_VSCODE = 'mcp_auto_launch_vscode';
+  const STORAGE_KEY_USAGE = 'mcp_ge_usage_v1';
 
   const els = {
     versionLabel: document.getElementById('version-label'),
@@ -12,6 +13,8 @@
     contextBar: document.getElementById('context-bar'),
     contextText: document.getElementById('context-text'),
     toggleSidebarBtn: document.getElementById('toggle-sidebar-btn'),
+    openDashboardBtn: document.getElementById('open-dashboard-btn'),
+    dashboardUsageBadge: document.getElementById('dashboard-usage-badge'),
     ctaIconOpen: document.getElementById('cta-icon-open'),
     ctaIconCollapse: document.getElementById('cta-icon-collapse'),
     ctaLabel: document.getElementById('cta-label'),
@@ -30,7 +33,7 @@
     openOptionsBtn: document.getElementById('open-options-btn'),
   };
 
-  /** @type {{ supported: boolean, host: string, sidebarVisible: boolean, displayMode: 'always' | 'on-click', autoLaunchVsCode: boolean, serverStatus: string, enabledTools: number, totalTools: number }} */
+  /** @type {{ supported: boolean, host: string, sidebarVisible: boolean, displayMode: 'always' | 'on-click', autoLaunchVsCode: boolean, serverStatus: string, enabledTools: number, totalTools: number, todayTurns: number, activeModel: string }} */
   let state = {
     supported: false,
     host: '',
@@ -40,6 +43,8 @@
     serverStatus: 'standby',
     enabledTools: 0,
     totalTools: 0,
+    todayTurns: 0,
+    activeModel: 'Auto',
   };
 
   /** @type {number | null} */
@@ -54,21 +59,49 @@
     return value === 'always' ? 'always' : 'on-click';
   }
 
+  function summarizeUsageStore(raw) {
+    const events = Array.isArray(raw?.events) ? raw.events : [];
+    const startOfToday = new Date();
+    startOfToday.setHours(0, 0, 0, 0);
+    const cutoff = startOfToday.getTime();
+    let todayTurns = 0;
+    let latestModel = 'Auto';
+    let latestTs = -1;
+
+    for (let i = 0; i < events.length; i++) {
+      const ev = events[i];
+      if (!ev || typeof ev.ts !== 'number') continue;
+      if (ev.ts >= cutoff) {
+        todayTurns++;
+      }
+      if (ev.ts >= latestTs && typeof ev.model === 'string' && ev.model.trim()) {
+        latestTs = ev.ts;
+        latestModel = ev.model.trim();
+      }
+    }
+
+    return { todayTurns, activeModel: latestModel };
+  }
+
   async function readStoredPreferences() {
     try {
       if (!chrome?.storage?.local) {
-        return { displayMode: 'on-click', autoLaunchVsCode: false };
+        return { displayMode: 'on-click', autoLaunchVsCode: false, todayTurns: 0, activeModel: 'Auto' };
       }
       const data = await chrome.storage.local.get([
         STORAGE_KEY_DISPLAY_MODE,
         STORAGE_KEY_AUTO_LAUNCH_VSCODE,
+        STORAGE_KEY_USAGE,
       ]);
+      const usageSummary = summarizeUsageStore(data?.[STORAGE_KEY_USAGE]);
       return {
         displayMode: normalizeDisplayMode(data?.[STORAGE_KEY_DISPLAY_MODE]),
         autoLaunchVsCode: Boolean(data?.[STORAGE_KEY_AUTO_LAUNCH_VSCODE]),
+        todayTurns: usageSummary.todayTurns,
+        activeModel: usageSummary.activeModel,
       };
     } catch {
-      return { displayMode: 'on-click', autoLaunchVsCode: false };
+      return { displayMode: 'on-click', autoLaunchVsCode: false, todayTurns: 0, activeModel: 'Auto' };
     }
   }
 
@@ -210,12 +243,19 @@
     if (els.autoLaunchVsCodeBtn) {
       els.autoLaunchVsCodeBtn.setAttribute('aria-checked', String(state.autoLaunchVsCode));
     }
+
+    // Powertools Dashboard live summary badge
+    if (els.dashboardUsageBadge) {
+      els.dashboardUsageBadge.textContent = `Hôm nay: ${state.todayTurns} lượt \u00b7 ${state.activeModel}`;
+    }
   }
 
   async function refreshState() {
     const prefs = await readStoredPreferences();
     state.displayMode = prefs.displayMode;
     state.autoLaunchVsCode = prefs.autoLaunchVsCode;
+    state.todayTurns = prefs.todayTurns;
+    state.activeModel = prefs.activeModel;
 
     activeTabId = await queryActiveTabId();
     const response = await sendToActiveTab({ type: 'mcp:popup-get-state' });
@@ -223,6 +263,8 @@
       state.displayMode = prefs.displayMode;
     }
     state.autoLaunchVsCode = prefs.autoLaunchVsCode;
+    state.todayTurns = prefs.todayTurns;
+    state.activeModel = prefs.activeModel;
     render();
   }
 
@@ -324,6 +366,26 @@
     }
   }
 
+  async function handleOpenDashboard() {
+    try {
+      const dashboardUrl = chrome?.runtime?.getURL?.('dashboard/index.html');
+      if (!dashboardUrl || !chrome?.tabs) return;
+      const existing = await chrome.tabs.query({ url: dashboardUrl });
+      const targetTab = existing?.[0];
+      if (targetTab && typeof targetTab.id === 'number') {
+        await chrome.tabs.update(targetTab.id, { active: true });
+        if (typeof targetTab.windowId === 'number' && chrome.windows?.update) {
+          await chrome.windows.update(targetTab.windowId, { focused: true }).catch(() => undefined);
+        }
+      } else {
+        await chrome.tabs.create({ url: dashboardUrl });
+      }
+      window.close();
+    } catch {
+      // Ignore if dashboard tab cannot be opened.
+    }
+  }
+
   function handleOpenOptions() {
     try {
       if (chrome?.runtime?.openOptionsPage) {
@@ -348,6 +410,7 @@
 
   // Wire listeners (zero inline handlers for strict MV3 CSP)
   els.toggleSidebarBtn?.addEventListener('click', handleToggleSidebar);
+  els.openDashboardBtn?.addEventListener('click', handleOpenDashboard);
   els.modeOnClickBtn?.addEventListener('click', () => handleSetDisplayMode('on-click'));
   els.modeAlwaysBtn?.addEventListener('click', () => handleSetDisplayMode('always'));
   els.openVsCodeLink?.addEventListener('click', handleOpenVsCodeFeedback);
@@ -365,6 +428,12 @@
       }
       if (changes[STORAGE_KEY_AUTO_LAUNCH_VSCODE]) {
         state.autoLaunchVsCode = Boolean(changes[STORAGE_KEY_AUTO_LAUNCH_VSCODE].newValue);
+        changed = true;
+      }
+      if (changes[STORAGE_KEY_USAGE]) {
+        const usageSummary = summarizeUsageStore(changes[STORAGE_KEY_USAGE].newValue);
+        state.todayTurns = usageSummary.todayTurns;
+        state.activeModel = usageSummary.activeModel;
         changed = true;
       }
       if (changed) {

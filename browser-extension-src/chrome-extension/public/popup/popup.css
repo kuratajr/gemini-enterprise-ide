@@ -232,9 +232,85 @@ body {
   white-space: nowrap;
 }
 
-/* Primary Tactile CTA */
+/* Primary Tactile CTA + Powertools Dashboard */
 .cta-section {
-  display: block;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.dashboard-btn {
+  width: 100%;
+  padding: 7px 11px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border-radius: 10px;
+  border: 1px solid var(--accent-gold-border);
+  background: linear-gradient(135deg, rgba(217, 185, 130, 0.13), rgba(52, 211, 153, 0.08));
+  color: var(--text-primary);
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  transition:
+    background 160ms var(--ease-luxury),
+    border-color 160ms var(--ease-luxury),
+    transform 120ms var(--ease-luxury);
+}
+
+.dashboard-btn:hover {
+  border-color: rgba(217, 185, 130, 0.58);
+  background: linear-gradient(135deg, rgba(217, 185, 130, 0.2), rgba(52, 211, 153, 0.13));
+  transform: translateY(-0.5px);
+}
+
+.dashboard-btn:active {
+  transform: translateY(0);
+}
+
+.dashboard-btn-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--accent-gold);
+}
+
+.dashboard-btn-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.dashboard-btn-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #f6e7cb;
+  line-height: 1.2;
+}
+
+.dashboard-usage-badge {
+  font-size: 10px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+
+.dashboard-btn-tag {
+  padding: 2px 6px;
+  border-radius: 999px;
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: #f3deb8;
+  background: var(--accent-gold-soft);
+  border: 1px solid var(--accent-gold-border);
+  flex-shrink: 0;
 }
 
 .cta-btn {

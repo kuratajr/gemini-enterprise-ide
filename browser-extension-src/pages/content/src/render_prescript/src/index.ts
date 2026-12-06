@@ -24,6 +24,7 @@ import { runStorageCleanup } from './mcpexecute/storage';
 import { initializeAistudioTurnGate } from './provenance/aistudioTurnGate';
 import { initializeAistudioAppsTurnGate } from './provenance/aistudioAppsTurnGate';
 import { initializeGeminiTurnGate } from './provenance/geminiTurnGate';
+import { initializeGeminiBusinessTurnGate } from './provenance/geminiBusinessTurnGate';
 import { initializeChatGptTurnGate } from './provenance/chatgptTurnGate';
 import { createLogger } from '@extension/shared/lib/logger';
 // Import the website-specific components
@@ -243,6 +244,7 @@ const initializeRenderer = () => {
   initializeAistudioTurnGate();
   initializeAistudioAppsTurnGate();
   initializeGeminiTurnGate();
+  initializeGeminiBusinessTurnGate();
   // ChatGPT rewrites `/` to `/c/<id>` while a manual run is pending; the gate keeps that
   // assignment attributed to the same conversation exactly once.
   initializeChatGptTurnGate();

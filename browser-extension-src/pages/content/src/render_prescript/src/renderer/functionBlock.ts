@@ -49,8 +49,13 @@ import {
   claimAistudioAppsAutoExecution,
   isAistudioAppsHost,
 } from '../provenance/aistudioAppsTurnGate';
+import {
+  canGeminiBusinessAutoExecute,
+  observeGeminiBusinessBlock,
+} from '../provenance/geminiBusinessTurnGate';
 import { ensureRendererStylesInRoot } from './styles';
 import {
+  isGeminiBusinessHost,
   isInsideGeminiBusinessUserMessage,
   querySelectorAllSiteAware,
   querySelectorInNodeRootOrDeep,
@@ -361,6 +366,7 @@ const canAutoExecuteNow = (
     }
     return true;
   }
+  if (isGeminiBusinessHost()) return canGeminiBusinessAutoExecute(block);
   if (isAistudioAppsHost()) return canAistudioAppsAutoExecute(block, details.functionName);
   if (!isAistudioHost()) return true;
   if (!isAistudioAutomaticActionEnabled(details.functionName)) return false;
@@ -1523,6 +1529,12 @@ const AutoExecutionUtils = {
           logger.debug(`Auto-execute: Found replacement block for Gemini turn, attempting execution.`);
           return block;
         }
+        if (isGeminiBusinessHost()) {
+          if (block.getAttribute('data-mcp-manual-executed') === '1') continue;
+          if (!canGeminiBusinessAutoExecute(block)) continue;
+          logger.debug(`Auto-execute: Found replacement block for Gemini Business turn, attempting execution.`);
+          return block;
+        }
 
         const alreadyExecuted =
           isAistudioHost() || isAistudioAppsHost()
@@ -1899,6 +1911,7 @@ const renderCard = (
   }
 
   observeGeminiBlock(block, isComplete, isPreExistingIncomplete);
+  observeGeminiBusinessBlock(block, isComplete, isPreExistingIncomplete);
 
   if (isComplete) {
     if (!blockDiv.querySelector('.raw-toggle')) {
@@ -1965,6 +1978,10 @@ const renderCard = (
         }
         if (isAistudioAppsHost() && !claimAistudioAppsAutoExecution(block, functionName, callId, contentSignature)) {
           logger.debug(`Auto-execution blocked for historical AI Studio Apps turn ${cardId} (${functionName})`);
+          return;
+        }
+        if (isGeminiBusinessHost() && !canGeminiBusinessAutoExecute(block)) {
+          logger.debug(`Auto-execution blocked for historical Gemini Business turn ${cardId} (${functionName})`);
           return;
         }
         if (executionTracker.isBlockExecuted(cardId) === true) {
@@ -2391,6 +2408,7 @@ export const renderFunctionCall = (block: HTMLPreElement, isProcessingRef: { cur
   }
 
   observeGeminiBlock(block, functionInfo.isComplete, isPreExistingIncomplete);
+  observeGeminiBusinessBlock(block, functionInfo.isComplete, isPreExistingIncomplete);
 
   // Add buttons for complete functions
   if (functionInfo.isComplete) {
@@ -2465,6 +2483,10 @@ export const renderFunctionCall = (block: HTMLPreElement, isProcessingRef: { cur
         }
         if (isAistudioAppsHost() && !claimAistudioAppsAutoExecution(block, functionName, callId, contentSignature)) {
           logger.debug(`Auto-execution blocked for historical AI Studio Apps turn ${blockId} (${functionName})`);
+          return true;
+        }
+        if (isGeminiBusinessHost() && !canGeminiBusinessAutoExecute(block)) {
+          logger.debug(`Auto-execution blocked for historical Gemini Business turn ${blockId} (${functionName})`);
           return true;
         }
 

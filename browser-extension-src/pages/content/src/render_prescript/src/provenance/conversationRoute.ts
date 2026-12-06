@@ -30,6 +30,13 @@ import {
   isChatGptNewChatPath,
   isSameChatGptConversationPath,
 } from './chatgptTurnGate';
+import {
+  getGeminiBusinessTurnSessionId,
+  isGeminiBusinessFirstTurnMigrationAllowed,
+  isGeminiBusinessNewChatPath,
+  isGeminiBusinessSessionPath,
+} from './geminiBusinessTurnGate';
+import { GEMINI_BUSINESS_HOST, isGeminiBusinessHost } from '../../../utils/shadowDomTraversal';
 
 const GEMINI_HOST_RE = /(?:^|\.)gemini\.google\.com$/i;
 const AISTUDIO_HOST_RE = /(?:^|\.)aistudio\.google\.com$/i;
@@ -54,6 +61,12 @@ export function isFirstTurnIdMigration(fromHref: string, toHref: string): boolea
   const fromUrl = parseHref(fromHref);
   const toUrl = parseHref(toHref);
   if (!fromUrl || !toUrl || fromUrl.origin !== toUrl.origin) return false;
+  if (fromUrl.hostname.toLowerCase() === GEMINI_BUSINESS_HOST) {
+    if (isGeminiBusinessNewChatPath(fromUrl.pathname) && isGeminiBusinessSessionPath(toUrl.pathname)) {
+      return isGeminiBusinessFirstTurnMigrationAllowed(fromUrl.pathname, toUrl.pathname);
+    }
+    return false;
+  }
   if (GEMINI_HOST_RE.test(fromUrl.hostname)) {
     if (
       getGeminiUserPrefix(fromUrl.pathname) !== getGeminiUserPrefix(toUrl.pathname) ||
@@ -103,6 +116,7 @@ export function isSameConversationHref(fromHref: string, toHref: string): boolea
 }
 
 export function getCurrentConversationSessionId(): number | null {
+  if (isGeminiBusinessHost()) return getGeminiBusinessTurnSessionId();
   if (isGeminiHost()) return getGeminiTurnSessionId();
   if (isAistudioRawHost() && isAistudioAppsHost()) return getAistudioAppsTurnSessionId();
   if (isAistudioRawHost() && isAistudioHost()) return getAistudioPlaygroundTurnSessionId();

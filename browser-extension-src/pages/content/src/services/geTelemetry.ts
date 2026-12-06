@@ -1,0 +1,597 @@
+import {
+  isGeminiBusinessHost,
+  isInsideGeminiBusinessUserMessage,
+  querySelectorAllDeep,
+  querySelectorDeep,
+} from '../utils/shadowDomTraversal';
+
+export interface LiveSessionTelemetry {
+  model: string;
+  contextPercent: number;       // 0..100 (local estimate)
+  estContextTokens: number;
+  maxContextTokens: number;
+  lastTokPerSec: number | null;
+  lastTtftMs: number | null;
+  isStreaming: boolean;
+  rateLimitedMessage: string | null;
+  sessionTurns: number;
+}
+
+export interface UsageEventRecord {
+  id: string;
+  ts: number;
+  model: string;
+  sessionId: string;
+  estInTokens: number;
+  estOutTokens: number;
+  ttftMs: number | null;
+  durationMs: number;
+  tokPerSec: number | null;
+  toolCalls: number;
+  toolErrors: number;
+  toolNames: string[];
+  rateLimited: boolean;
+  errorSnippet?: string;
+}
+
+interface ActiveTurnTracker {
+  id: string;
+  submittedAt: number;
+  model: string;
+  sessionId: string;
+  estInTokens: number;
+  baselineSummaryCount: number;
+  baselineLastSummaryChars: number;
+  firstTokenAt: number | null;
+  lastGrowthAt: number;
+  peakNewChars: number;
+  sawStopButton: boolean;
+  stopClearedAt: number | null;
+  toolCalls: number;
+  toolErrors: number;
+  toolNames: string[];
+  rateLimited: boolean;
+  errorSnippet?: string;
+}
+
+const CHARS_PER_TOKEN = 3.5;
+const DEFAULT_MAX_CONTEXT_TOKENS = 1_000_000;
+const ACTIVE_POLL_INTERVAL_MS = 250;
+const IDLE_POLL_INTERVAL_MS = 2000;
+const STOP_SETTLE_MS = 250;
+const NO_STOP_IDLE_COMPLETE_MS = 1800;
+const MAX_TURN_TIMEOUT_MS = 180_000;
+const RATE_LIMIT_RE = /limit|quota|too many requests|try again later|giới hạn|hạn mức/i;
+const RATE_LIMIT_SELECTOR = 'mwc-snackbar, .error-banner, [role="alert"]';
+const MODEL_LABEL_SELECTOR = 'md-text-button#model-selector-menu-anchor .model-selector-label';
+const MODEL_BUTTON_SELECTOR = 'md-text-button#model-selector-menu-anchor';
+const STOP_BUTTON_SELECTOR = '.send-button.stop';
+const COMPOSER_SELECTOR = 'div.ProseMirror[contenteditable="true"], div.ProseMirror';
+
+const MODEL_CONTEXT_LIMITS: Array<{ pattern: RegExp; maxTokens: number }> = [
+  { pattern: /gemini\s*4\s*(?:neon|hydrogen)/i, maxTokens: 1_000_000 },
+  { pattern: /gemini\s*3(?:\.\d+)?\s*(?:pro|flash)/i, maxTokens: 1_000_000 },
+  { pattern: /gemini\s*2\.5\s*(?:pro|flash)/i, maxTokens: 1_000_000 },
+  { pattern: /flash|pro|auto/i, maxTokens: 1_000_000 },
+];
+
+const listeners = new Set<(state: LiveSessionTelemetry) => void>();
+
+let running = false;
+let activePollTimer: ReturnType<typeof setInterval> | null = null;
+let idlePollTimer: ReturnType<typeof setInterval> | null = null;
+let activeTurn: ActiveTurnTracker | null = null;
+let lastConcreteSessionId: string | null = null;
+let pendingToolEvents: Array<{ toolName: string; ok: boolean }> = [];
+
+let state: LiveSessionTelemetry = {
+  model: 'Auto',
+  contextPercent: 0,
+  estContextTokens: 0,
+  maxContextTokens: DEFAULT_MAX_CONTEXT_TOKENS,
+  lastTokPerSec: null,
+  lastTtftMs: null,
+  isStreaming: false,
+  rateLimitedMessage: null,
+  sessionTurns: 0,
+};
+
+function isBrowser(): boolean {
+  return typeof window !== 'undefined' && typeof document !== 'undefined' && typeof location !== 'undefined';
+}
+
+function estimateTokens(charCount: number): number {
+  if (charCount <= 0) return 0;
+  return Math.ceil(charCount / CHARS_PER_TOKEN);
+}
+
+function resolveMaxContextTokens(model: string): number {
+  for (const entry of MODEL_CONTEXT_LIMITS) {
+    if (entry.pattern.test(model)) {
+      return entry.maxTokens;
+    }
+  }
+  return DEFAULT_MAX_CONTEXT_TOKENS;
+}
+
+function computeContextPercent(estTokens: number, maxTokens: number): number {
+  if (estTokens <= 0 || maxTokens <= 0) return 0;
+  const raw = (estTokens / maxTokens) * 100;
+  return Math.min(100, Math.max(0, Math.round(raw * 10) / 10));
+}
+
+function extractSessionIdFromLocation(): { sessionId: string; isConcrete: boolean } {
+  if (!isBrowser()) return { sessionId: 'unknown', isConcrete: false };
+  const pathname = location.pathname || '';
+  const sessionMatch = /\/r\/session\/([^/?#]+)/i.exec(pathname);
+  if (sessionMatch?.[1]) {
+    return { sessionId: sessionMatch[1], isConcrete: true };
+  }
+  const cidMatch = /\/home\/cid\/([^/?#]+)/i.exec(pathname);
+  if (cidMatch?.[1]) {
+    return { sessionId: `cid:${cidMatch[1]}`, isConcrete: false };
+  }
+  return { sessionId: 'landing', isConcrete: false };
+}
+
+function detectActiveModel(): string {
+  if (!isBrowser()) return 'Auto';
+  const labelEl = querySelectorDeep<HTMLElement>(MODEL_LABEL_SELECTOR);
+  const labelText = labelEl?.textContent?.replace(/\s+/g, ' ').trim();
+  if (labelText) return labelText;
+
+  const btnEl = querySelectorDeep<HTMLElement>(MODEL_BUTTON_SELECTOR);
+  if (btnEl) {
+    const innerLabel = btnEl.shadowRoot?.querySelector<HTMLElement>('.model-selector-label, .label');
+    const innerText = innerLabel?.textContent?.replace(/\s+/g, ' ').trim();
+    if (innerText) return innerText;
+    const raw = btnEl.textContent?.replace(/arrow_drop_down|expand_more|keyboard_arrow_down/gi, '').replace(/\s+/g, ' ').trim();
+    if (raw) return raw;
+  }
+  return state.model || 'Auto';
+}
+
+function readFastMarkdownText(el: Element): string {
+  // Prefer Lit's native div.markdown-document inside ShadowRoot so we exclude any
+  // extension-injected .mcp-result-mount pills from token counting.
+  const sr = (el as HTMLElement).shadowRoot;
+  if (sr) {
+    const docEl = sr.querySelector('div.markdown-document');
+    if (docEl) return docEl.textContent ?? '';
+  }
+  const lightDoc = el.querySelector('div.markdown-document');
+  if (lightDoc) return lightDoc.textContent ?? '';
+  return el.textContent ?? '';
+}
+
+function measureConversationContext(): { estContextTokens: number; turnCount: number } {
+  if (!isBrowser()) return { estContextTokens: 0, turnCount: 0 };
+  const conversation = querySelectorDeep<HTMLElement>('ucs-conversation');
+  if (!conversation) {
+    return { estContextTokens: 0, turnCount: 0 };
+  }
+  const root: ParentNode = conversation.shadowRoot ?? conversation;
+  const markdownBlocks = querySelectorAllDeep('ucs-fast-markdown', root);
+  let totalChars = 0;
+  for (const block of markdownBlocks) {
+    totalChars += readFastMarkdownText(block).length;
+  }
+  const turnCount = querySelectorAllDeep('.question-block', root).length;
+  return {
+    estContextTokens: estimateTokens(totalChars),
+    turnCount,
+  };
+}
+
+function measureDraftInputTokens(): number {
+  if (!isBrowser()) return 0;
+  const editor = querySelectorDeep<HTMLElement>(COMPOSER_SELECTOR);
+  if (!editor) return 0;
+  const raw = typeof editor.innerText === 'string' ? editor.innerText : (editor.textContent ?? '');
+  const trimmed = raw.replace(/\u200B/g, '').trim();
+  return estimateTokens(trimmed.length);
+}
+
+function getLatestAssistantSummarySnapshot(): { count: number; lastChars: number } {
+  if (!isBrowser()) return { count: 0, lastChars: 0 };
+  const summaries = querySelectorAllDeep<HTMLElement>('ucs-summary');
+  if (summaries.length > 0) {
+    const last = summaries[summaries.length - 1];
+    const root: ParentNode = last.shadowRoot ?? last;
+    const mdBlocks = querySelectorAllDeep('ucs-fast-markdown', root);
+    let chars = 0;
+    if (mdBlocks.length > 0) {
+      for (const md of mdBlocks) {
+        chars += readFastMarkdownText(md).length;
+      }
+    } else {
+      chars = (last.textContent ?? '').trim().length;
+    }
+    return { count: summaries.length, lastChars: chars };
+  }
+
+  // Fallback: assistant-side ucs-fast-markdown blocks inside ucs-conversation
+  const conversation = querySelectorDeep<HTMLElement>('ucs-conversation');
+  if (!conversation) return { count: 0, lastChars: 0 };
+  const root: ParentNode = conversation.shadowRoot ?? conversation;
+  const assistantBlocks = querySelectorAllDeep('ucs-fast-markdown', root).filter(
+    el => !isInsideGeminiBusinessUserMessage(el),
+  );
+  if (assistantBlocks.length === 0) return { count: 0, lastChars: 0 };
+  const lastBlock = assistantBlocks[assistantBlocks.length - 1];
+  return {
+    count: assistantBlocks.length,
+    lastChars: readFastMarkdownText(lastBlock).length,
+  };
+}
+
+function isStopButtonPresent(): boolean {
+  if (!isBrowser()) return false;
+  return Boolean(querySelectorDeep(STOP_BUTTON_SELECTOR));
+}
+
+function scanRateLimitBanner(): string | null {
+  if (!isBrowser()) return null;
+  const candidates = querySelectorAllDeep<HTMLElement>(RATE_LIMIT_SELECTOR);
+  for (const el of candidates) {
+    if (!el.isConnected) continue;
+    const text = (el.textContent ?? '').replace(/\s+/g, ' ').trim();
+    if (!text || text.length < 4) continue;
+    if (RATE_LIMIT_RE.test(text)) {
+      return text.slice(0, 240);
+    }
+  }
+  return null;
+}
+
+function notifySubscribers(): void {
+  const snapshot: LiveSessionTelemetry = { ...state };
+  for (const cb of listeners) {
+    try {
+      cb(snapshot);
+    } catch {
+      // isolate subscriber errors
+    }
+  }
+}
+
+function updateState(patch: Partial<LiveSessionTelemetry>): void {
+  let changed = false;
+  for (const key of Object.keys(patch) as Array<keyof LiveSessionTelemetry>) {
+    if (state[key] !== patch[key]) {
+      changed = true;
+      break;
+    }
+  }
+  if (!changed) return;
+  state = { ...state, ...patch };
+  notifySubscribers();
+}
+
+function checkSessionSwitch(): void {
+  const { sessionId, isConcrete } = extractSessionIdFromLocation();
+  if (isConcrete) {
+    if (lastConcreteSessionId && lastConcreteSessionId !== sessionId) {
+      // Switched to a different concrete conversation session; clear transient turn metrics
+      activeTurn = null;
+      stopActivePoll();
+      pendingToolEvents = [];
+      updateState({
+        lastTokPerSec: null,
+        lastTtftMs: null,
+        isStreaming: false,
+        rateLimitedMessage: null,
+      });
+    }
+    lastConcreteSessionId = sessionId;
+  } else if (lastConcreteSessionId) {
+    // Returned to new-chat landing from an existing concrete session
+    lastConcreteSessionId = null;
+    activeTurn = null;
+    stopActivePoll();
+    pendingToolEvents = [];
+    updateState({
+      contextPercent: 0,
+      estContextTokens: 0,
+      lastTokPerSec: null,
+      lastTtftMs: null,
+      isStreaming: false,
+      rateLimitedMessage: null,
+      sessionTurns: 0,
+    });
+  }
+}
+
+function refreshIdleSnapshot(): void {
+  if (!isBrowser() || !isGeminiBusinessHost()) return;
+  checkSessionSwitch();
+
+  const model = detectActiveModel();
+  const maxContextTokens = resolveMaxContextTokens(model);
+  const { estContextTokens, turnCount } = measureConversationContext();
+  const contextPercent = computeContextPercent(estContextTokens, maxContextTokens);
+  const stopVisible = isStopButtonPresent();
+  const rateLimitBanner = scanRateLimitBanner();
+
+  updateState({
+    model,
+    estContextTokens,
+    maxContextTokens,
+    contextPercent,
+    isStreaming: Boolean(activeTurn) || stopVisible,
+    sessionTurns: turnCount,
+    ...(rateLimitBanner ? { rateLimitedMessage: rateLimitBanner } : {}),
+  });
+}
+
+function sendUsageEvent(event: UsageEventRecord): void {
+  try {
+    if (typeof chrome !== 'undefined' && chrome.runtime?.id && chrome.runtime?.sendMessage) {
+      const maybePromise = chrome.runtime.sendMessage({ type: 'mcp:usage-record', event });
+      if (maybePromise && typeof (maybePromise as Promise<unknown>).catch === 'function') {
+        (maybePromise as Promise<unknown>).catch(() => undefined);
+      }
+    }
+  } catch {
+    // ignore invalidated extension context
+  }
+}
+
+function stopActivePoll(): void {
+  if (activePollTimer) {
+    clearInterval(activePollTimer);
+    activePollTimer = null;
+  }
+}
+
+function finalizeActiveTurn(completedAt: number): void {
+  const turn = activeTurn;
+  if (!turn) return;
+  activeTurn = null;
+  stopActivePoll();
+
+  const durationMs = Math.max(1, completedAt - turn.submittedAt);
+  const estOutTokens = estimateTokens(turn.peakNewChars);
+  const ttftMs = turn.firstTokenAt !== null ? Math.max(1, turn.firstTokenAt - turn.submittedAt) : null;
+
+  let tokPerSec: number | null = null;
+  if (estOutTokens > 0) {
+    const genMs = turn.firstTokenAt !== null ? Math.max(100, completedAt - turn.firstTokenAt) : durationMs;
+    tokPerSec = Math.round((estOutTokens / (genMs / 1000)) * 10) / 10;
+  }
+
+  const latestModel = detectActiveModel() || turn.model;
+  const maxContextTokens = resolveMaxContextTokens(latestModel);
+  const { estContextTokens, turnCount } = measureConversationContext();
+  const contextPercent = computeContextPercent(estContextTokens, maxContextTokens);
+  const { sessionId } = extractSessionIdFromLocation();
+
+  const record: UsageEventRecord = {
+    id: turn.id,
+    ts: completedAt,
+    model: latestModel,
+    sessionId: sessionId !== 'landing' ? sessionId : turn.sessionId,
+    estInTokens: turn.estInTokens,
+    estOutTokens,
+    ttftMs,
+    durationMs,
+    tokPerSec,
+    toolCalls: turn.toolCalls,
+    toolErrors: turn.toolErrors,
+    toolNames: turn.toolNames,
+    rateLimited: turn.rateLimited,
+    ...(turn.errorSnippet ? { errorSnippet: turn.errorSnippet } : {}),
+  };
+
+  sendUsageEvent(record);
+
+  updateState({
+    model: latestModel,
+    estContextTokens,
+    maxContextTokens,
+    contextPercent,
+    lastTokPerSec: tokPerSec ?? state.lastTokPerSec,
+    lastTtftMs: ttftMs ?? state.lastTtftMs,
+    isStreaming: false,
+    rateLimitedMessage: turn.rateLimited ? (turn.errorSnippet ?? state.rateLimitedMessage) : null,
+    sessionTurns: Math.max(turnCount, state.sessionTurns + (estOutTokens > 0 || turn.rateLimited ? 1 : 0)),
+  });
+}
+
+function pollActiveTurn(): void {
+  if (!activeTurn || !isBrowser() || !isGeminiBusinessHost()) {
+    stopActivePoll();
+    return;
+  }
+
+  const now = Date.now();
+  const stopVisible = isStopButtonPresent();
+  if (stopVisible) {
+    activeTurn.sawStopButton = true;
+    activeTurn.stopClearedAt = null;
+  } else if (activeTurn.sawStopButton && activeTurn.stopClearedAt === null) {
+    activeTurn.stopClearedAt = now;
+  }
+
+  const summary = getLatestAssistantSummarySnapshot();
+  const newChars =
+    summary.count > activeTurn.baselineSummaryCount
+      ? summary.lastChars
+      : Math.max(0, summary.lastChars - activeTurn.baselineLastSummaryChars);
+
+  if (newChars > activeTurn.peakNewChars) {
+    if (activeTurn.firstTokenAt === null) {
+      activeTurn.firstTokenAt = now;
+    }
+    activeTurn.peakNewChars = newChars;
+    activeTurn.lastGrowthAt = now;
+  }
+
+  const banner = scanRateLimitBanner();
+  if (banner) {
+    activeTurn.rateLimited = true;
+    activeTurn.errorSnippet = banner;
+  }
+
+  // Update live streaming preview metrics
+  const liveEstOut = estimateTokens(activeTurn.peakNewChars);
+  const liveTtftMs =
+    activeTurn.firstTokenAt !== null ? Math.max(1, activeTurn.firstTokenAt - activeTurn.submittedAt) : state.lastTtftMs;
+  let liveTokPerSec = state.lastTokPerSec;
+  if (liveEstOut > 0 && activeTurn.firstTokenAt !== null) {
+    const genSec = Math.max(0.15, (now - activeTurn.firstTokenAt) / 1000);
+    liveTokPerSec = Math.round((liveEstOut / genSec) * 10) / 10;
+  }
+
+  const model = detectActiveModel() || activeTurn.model;
+  const maxContextTokens = resolveMaxContextTokens(model);
+  const { estContextTokens, turnCount } = measureConversationContext();
+  const contextPercent = computeContextPercent(estContextTokens, maxContextTokens);
+
+  updateState({
+    model,
+    estContextTokens,
+    maxContextTokens,
+    contextPercent,
+    lastTtftMs: liveTtftMs,
+    lastTokPerSec: liveTokPerSec,
+    isStreaming: true,
+    sessionTurns: Math.max(turnCount, state.sessionTurns),
+    ...(banner ? { rateLimitedMessage: banner } : {}),
+  });
+
+  // Determine completion
+  const stopSettled =
+    !stopVisible &&
+    activeTurn.sawStopButton &&
+    activeTurn.stopClearedAt !== null &&
+    now - activeTurn.stopClearedAt >= STOP_SETTLE_MS;
+  const grewWithoutStop =
+    !stopVisible &&
+    !activeTurn.sawStopButton &&
+    activeTurn.firstTokenAt !== null &&
+    now - activeTurn.lastGrowthAt >= NO_STOP_IDLE_COMPLETE_MS;
+  const rateLimitSettled = !stopVisible && activeTurn.rateLimited && now - activeTurn.submittedAt >= 600;
+  const timedOut = now - activeTurn.submittedAt >= MAX_TURN_TIMEOUT_MS;
+
+  if (stopSettled || grewWithoutStop || rateLimitSettled || timedOut) {
+    finalizeActiveTurn(now);
+  }
+}
+
+export function getLiveSessionTelemetry(): LiveSessionTelemetry {
+  return { ...state };
+}
+
+export function subscribeLiveTelemetry(cb: (telemetry: LiveSessionTelemetry) => void): () => void {
+  listeners.add(cb);
+  try {
+    cb({ ...state });
+  } catch {
+    // ignore subscriber init error
+  }
+  return () => {
+    listeners.delete(cb);
+  };
+}
+
+export function startGeTelemetry(): void {
+  if (!isBrowser() || !isGeminiBusinessHost()) return;
+  if (running) return;
+  running = true;
+
+  const { sessionId, isConcrete } = extractSessionIdFromLocation();
+  lastConcreteSessionId = isConcrete ? sessionId : null;
+
+  refreshIdleSnapshot();
+  idlePollTimer = setInterval(refreshIdleSnapshot, IDLE_POLL_INTERVAL_MS);
+}
+
+export function stopGeTelemetry(): void {
+  running = false;
+  stopActivePoll();
+  if (idlePollTimer) {
+    clearInterval(idlePollTimer);
+    idlePollTimer = null;
+  }
+  activeTurn = null;
+  pendingToolEvents = [];
+}
+
+export function noteGeTurnSubmitted(): void {
+  if (!isBrowser() || !isGeminiBusinessHost()) return;
+  if (!running) {
+    startGeTelemetry();
+  }
+
+  // If a prior turn tracker never finished, finalize it before starting the new turn
+  if (activeTurn) {
+    finalizeActiveTurn(Date.now());
+  }
+
+  const now = Date.now();
+  const model = detectActiveModel();
+  const { sessionId } = extractSessionIdFromLocation();
+  const estInTokens = measureDraftInputTokens();
+  const summary = getLatestAssistantSummarySnapshot();
+
+  const drainedTools = pendingToolEvents.splice(0);
+  const toolNames: string[] = [];
+  let toolErrors = 0;
+  for (const item of drainedTools) {
+    if (item.toolName && !toolNames.includes(item.toolName) && toolNames.length < 30) {
+      toolNames.push(item.toolName);
+    }
+    if (!item.ok) toolErrors++;
+  }
+
+  activeTurn = {
+    id: `ge-${now}-${Math.random().toString(36).slice(2, 8)}`,
+    submittedAt: now,
+    model,
+    sessionId,
+    estInTokens,
+    baselineSummaryCount: summary.count,
+    baselineLastSummaryChars: summary.lastChars,
+    firstTokenAt: null,
+    lastGrowthAt: now,
+    peakNewChars: 0,
+    sawStopButton: isStopButtonPresent(),
+    stopClearedAt: null,
+    toolCalls: drainedTools.length,
+    toolErrors,
+    toolNames,
+    rateLimited: false,
+  };
+
+  updateState({
+    model,
+    maxContextTokens: resolveMaxContextTokens(model),
+    isStreaming: true,
+    rateLimitedMessage: null,
+  });
+
+  stopActivePoll();
+  activePollTimer = setInterval(pollActiveTurn, ACTIVE_POLL_INTERVAL_MS);
+}
+
+export function noteGeToolResult(toolName: string, ok: boolean): void {
+  if (!isBrowser() || !isGeminiBusinessHost()) return;
+  const cleanName = (toolName || '').trim();
+  if (!cleanName) return;
+
+  if (activeTurn) {
+    activeTurn.toolCalls += 1;
+    if (!ok) activeTurn.toolErrors += 1;
+    if (!activeTurn.toolNames.includes(cleanName) && activeTurn.toolNames.length < 30) {
+      activeTurn.toolNames.push(cleanName);
+    }
+    return;
+  }
+
+  // Between assistant response end and follow-up result submission: queue for the next turn
+  pendingToolEvents.push({ toolName: cleanName, ok });
+  if (pendingToolEvents.length > 50) {
+    pendingToolEvents.shift();
+  }
+}

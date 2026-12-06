@@ -1,3 +1,4 @@
+import childProcess from 'node:child_process';
 import fs from 'node:fs';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import os from 'node:os';
@@ -9,11 +10,21 @@ import {
   ListResourcesRequestSchema,
   ListToolsRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
+import {
+  McpAggregator,
+  loadMergedMcpServerConfigs,
+  type AggregatedServerStatus,
+  type ExternalMcpServersMap,
+} from './mcpAggregator.ts';
 
 export interface McpHubOptions {
   port: number;
   registryPath?: string;
   getAutoScanRoots: () => string[];
+  getExtraMcpServers?: () => ExternalMcpServersMap;
+  getExtraMcpConfigPath?: () => string;
+  isShellToolEnabled?: () => boolean;
+  isCliWorkersEnabled?: () => boolean;
   onStateChange?: (state: McpHubStatus) => void;
   log?: (msg: string) => void;
   retryIntervalMs?: number;
@@ -24,6 +35,7 @@ export interface McpHubStatus {
   port: number;
   activeSessions: number;
   lastError: string | null;
+  extraServers?: AggregatedServerStatus[];
 }
 
 export interface WorkspaceFolderEntry {
@@ -66,7 +78,7 @@ interface ToolResult {
 }
 
 const HUB_SERVER_NAME = 'gemini-enterprise-ide';
-const HUB_SERVER_VERSION = '0.2.5';
+const HUB_SERVER_VERSION = '0.3.0';
 const DEFAULT_CORS_ALLOW_HEADERS =
   'Content-Type, Authorization, Accept, Cache-Control, Last-Event-ID, mcp-protocol-version, mcp-session-id';
 
@@ -81,6 +93,171 @@ const MAX_SEARCH_MATCHES = 100;
 const MAX_LIST_ENTRIES = 500;
 const MAX_EDIT_TEXT_CHARS = 1_500_000;
 const MAX_SNIPPET_CHARS = 20_000;
+const MAX_CMD_OUTPUT_BYTES = 24 * 1024;
+const DEFAULT_SHELL_TIMEOUT_MS = 30_000;
+const MAX_SHELL_TIMEOUT_MS = 120_000;
+const DEFAULT_CLI_TIMEOUT_MS = 120_000;
+const MAX_CLI_TIMEOUT_MS = 240_000;
+const ALLOWED_CLI_AGENTS = new Set(['claude', 'codex', 'agy']);
+const SAFE_GIT_IDENT_RE = /^[a-zA-Z0-9._/-]+$/;
+
+export function validateGitIdentifier(raw: unknown, label: string): string {
+  if (typeof raw !== 'string') {
+    throw new Error(`Invalid ${label}: must be a non-empty string.`);
+  }
+  const value = raw.trim();
+  if (value.length === 0 || value.length > 120) {
+    throw new Error(`Invalid ${label}: length must be between 1 and 120 characters.`);
+  }
+  if (!SAFE_GIT_IDENT_RE.test(value)) {
+    throw new Error(`Invalid ${label} "${value}": only [a-zA-Z0-9._/-] characters are allowed.`);
+  }
+  if (
+    value.startsWith('-') ||
+    value.startsWith('/') ||
+    value.endsWith('/') ||
+    value.includes('..') ||
+    value.includes('//') ||
+    value.endsWith('.lock') ||
+    value === '.'
+  ) {
+    throw new Error(`Invalid ${label} "${value}": contains disallowed path/flag pattern.`);
+  }
+  return value;
+}
+
+function truncateUtf8Bytes(input: string, maxBytes: number): { text: string; truncated: boolean } {
+  if (Buffer.byteLength(input, 'utf8') <= maxBytes) {
+    return { text: input, truncated: false };
+  }
+  const suffix = '\n... [output truncated at 24 KB]';
+  const budget = Math.max(64, maxBytes - Buffer.byteLength(suffix, 'utf8'));
+  const sliceBuf = Buffer.from(input, 'utf8').subarray(0, budget);
+  return { text: sliceBuf.toString('utf8') + suffix, truncated: true };
+}
+
+interface ExecFileCapture {
+  exitCode: number | null;
+  timedOut: boolean;
+  stdout: string;
+  stderr: string;
+  truncated: boolean;
+  spawnError: string | null;
+}
+
+function execFileSafe(
+  command: string,
+  args: string[],
+  options: { cwd: string; timeoutMs: number; maxOutputBytes?: number },
+): Promise<ExecFileCapture> {
+  const maxBytes = options.maxOutputBytes ?? MAX_CMD_OUTPUT_BYTES;
+  return new Promise<ExecFileCapture>(resolve => {
+    childProcess.execFile(
+      command,
+      args,
+      {
+        cwd: options.cwd,
+        timeout: options.timeoutMs,
+        maxBuffer: 4 * 1024 * 1024,
+        windowsHide: true,
+        encoding: 'utf8',
+      },
+      (err, stdoutRaw, stderrRaw) => {
+        const stdoutRes = truncateUtf8Bytes(typeof stdoutRaw === 'string' ? stdoutRaw : '', maxBytes);
+        const stderrRes = truncateUtf8Bytes(typeof stderrRaw === 'string' ? stderrRaw : '', maxBytes);
+        if (!err) {
+          resolve({
+            exitCode: 0,
+            timedOut: false,
+            stdout: stdoutRes.text,
+            stderr: stderrRes.text,
+            truncated: stdoutRes.truncated || stderrRes.truncated,
+            spawnError: null,
+          });
+          return;
+        }
+        const execErr = err as NodeJS.ErrnoException & { killed?: boolean; signal?: string | null; code?: number | string };
+        const timedOut = Boolean(execErr.killed && execErr.signal === 'SIGTERM');
+        const exitCode = typeof execErr.code === 'number' ? execErr.code : null;
+        const spawnError =
+          exitCode === null && !timedOut ? execErr.message || String(err) : null;
+        resolve({
+          exitCode,
+          timedOut,
+          stdout: stdoutRes.text,
+          stderr: stderrRes.text || (spawnError ?? ''),
+          truncated: stdoutRes.truncated || stderrRes.truncated,
+          spawnError,
+        });
+      },
+    );
+  });
+}
+
+function parseGitWorktreePorcelain(stdout: string): Array<{
+  path: string;
+  head: string | null;
+  branch: string | null;
+  bare: boolean;
+  detached: boolean;
+}> {
+  const blocks = stdout
+    .split(/\r?\n\r?\n/)
+    .map(b => b.trim())
+    .filter(Boolean);
+  const items: Array<{
+    path: string;
+    head: string | null;
+    branch: string | null;
+    bare: boolean;
+    detached: boolean;
+  }> = [];
+
+  for (const block of blocks) {
+    let wtPath = '';
+    let head: string | null = null;
+    let branch: string | null = null;
+    let bare = false;
+    let detached = false;
+    for (const line of block.split(/\r?\n/)) {
+      if (line.startsWith('worktree ')) {
+        wtPath = line.slice('worktree '.length).trim();
+      } else if (line.startsWith('HEAD ')) {
+        head = line.slice('HEAD '.length).trim();
+      } else if (line.startsWith('branch ')) {
+        branch = line.slice('branch '.length).trim().replace(/^refs\/heads\//, '');
+      } else if (line === 'bare') {
+        bare = true;
+      } else if (line === 'detached') {
+        detached = true;
+      }
+    }
+    if (wtPath) {
+      items.push({ path: wtPath, head, branch, bare, detached });
+    }
+  }
+  return items;
+}
+
+function resolveCliAgentCommand(
+  agent: 'claude' | 'codex' | 'agy',
+  prompt: string,
+): { command: string; args: string[] } {
+  if (agent === 'claude') {
+    const localClaude = path.join(
+      os.homedir(),
+      '.local',
+      'bin',
+      process.platform === 'win32' ? 'claude.exe' : 'claude',
+    );
+    const command = fs.existsSync(localClaude) ? localClaude : 'claude';
+    return { command, args: ['-p', prompt, '--output-format', 'text'] };
+  }
+  if (agent === 'codex') {
+    return { command: 'codex', args: ['exec', '--full-auto', prompt] };
+  }
+  return { command: 'agy', args: ['-p', prompt] };
+}
 
 export const SKIP_DIR_NAMES = new Set([
   'node_modules',
@@ -983,11 +1160,119 @@ export const HUB_TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'repo_worktree_manage',
+    description:
+      'List, create, or remove isolated Git worktrees inside <repo>/.worktrees/<dirName> for parallel agent tasks (strictly path-jailed, zero shell injection).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['list', 'create', 'remove'],
+          description: 'Worktree operation: list, create, or remove.',
+        },
+        repoPath: {
+          type: 'string',
+          description: 'Optional repository directory path inside an allowed workspace.',
+        },
+        branchName: {
+          type: 'string',
+          description: 'Git branch name for create (strictly [a-zA-Z0-9._/-]+, no .. or leading -).',
+        },
+        dirName: {
+          type: 'string',
+          description: 'Worktree folder name under <repo>/.worktrees/ (defaults to sanitized branchName on create; required on remove).',
+        },
+        baseRef: {
+          type: 'string',
+          description: 'Optional base git ref (commit/branch/tag) when creating a new branch.',
+        },
+        workspaceId: {
+          type: 'string',
+          description: 'Optional VS Code instance ID, workspace folder name, or repo name.',
+        },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'repo_run_command',
+    description:
+      'Opt-in only (requires geminiIde.enableShellTool = true): execute a binary command directly via execFile inside a path-jailed workspace directory (max timeout 120s, output capped at 24 KB).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        command: {
+          type: 'string',
+          description: 'Executable name or path to run directly via execFile (no shell interpolation).',
+        },
+        args: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional argument array passed directly to the executable.',
+        },
+        cwd: {
+          type: 'string',
+          description: 'Optional working directory inside an allowed workspace root.',
+        },
+        timeoutMs: {
+          type: 'integer',
+          minimum: 1000,
+          maximum: MAX_SHELL_TIMEOUT_MS,
+          description: 'Execution timeout in milliseconds (default: 30000, max: 120000).',
+        },
+        workspaceId: {
+          type: 'string',
+          description: 'Optional VS Code instance ID, workspace folder name, or repo name.',
+        },
+      },
+      required: ['command'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'swarm_dispatch_cli',
+    description:
+      'Opt-in only (requires geminiIde.enableCliWorkers = true): dispatch a non-interactive task to a local CLI worker (claude, codex, or agy) inside a path-jailed directory and return stdout/stderr + git diff --stat.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        agent: {
+          type: 'string',
+          enum: ['claude', 'codex', 'agy'],
+          description: 'Allowlisted CLI worker agent: claude, codex, or agy.',
+        },
+        prompt: {
+          type: 'string',
+          description: 'Self-contained task prompt passed to the CLI worker.',
+        },
+        cwd: {
+          type: 'string',
+          description: 'Optional working directory inside an allowed workspace root (e.g. a worktree path).',
+        },
+        timeoutMs: {
+          type: 'integer',
+          minimum: 5000,
+          maximum: MAX_CLI_TIMEOUT_MS,
+          description: 'Worker timeout in milliseconds (default: 120000, max: 240000).',
+        },
+        workspaceId: {
+          type: 'string',
+          description: 'Optional VS Code instance ID, workspace folder name, or repo name.',
+        },
+      },
+      required: ['agent', 'prompt'],
+      additionalProperties: false,
+    },
+  },
 ] as const;
 
 export class McpHubLeader {
   private readonly options: McpHubOptions;
   private readonly retryIntervalMs: number;
+  private readonly aggregator: McpAggregator;
   private port: number;
   private boundPort: number;
   private role: 'leader' | 'standby' | 'stopped' = 'stopped';
@@ -1004,6 +1289,10 @@ export class McpHubLeader {
     this.port = options.port;
     this.boundPort = options.port;
     this.retryIntervalMs = options.retryIntervalMs ?? DEFAULT_RETRY_INTERVAL_MS;
+    this.aggregator = new McpAggregator({
+      log: msg => this.logMsg(msg),
+      onChange: () => this.emitState(),
+    });
   }
 
   public getStatus(): McpHubStatus {
@@ -1012,7 +1301,40 @@ export class McpHubLeader {
       port: this.boundPort,
       activeSessions: this.sessions.size,
       lastError: this.lastError,
+      extraServers: this.aggregator.getServerStatuses(),
     };
+  }
+
+  public getExtraServerStatuses(): AggregatedServerStatus[] {
+    return this.aggregator.getServerStatuses();
+  }
+
+  public async reloadAggregator(): Promise<void> {
+    if (this.stopped || this.role !== 'leader') return;
+    if (!this.options.getExtraMcpServers && !this.options.getExtraMcpConfigPath) {
+      return;
+    }
+
+    let settingsMap: ExternalMcpServersMap | null = null;
+    if (this.options.getExtraMcpServers) {
+      try {
+        settingsMap = this.options.getExtraMcpServers();
+      } catch (err: unknown) {
+        this.logMsg(`Failed reading extraMcpServers setting: ${(err as Error)?.message || err}`);
+      }
+    }
+
+    let configPath: string | null = null;
+    if (this.options.getExtraMcpConfigPath) {
+      try {
+        configPath = this.options.getExtraMcpConfigPath();
+      } catch (err: unknown) {
+        this.logMsg(`Failed reading extraMcpConfigPath setting: ${(err as Error)?.message || err}`);
+      }
+    }
+
+    const merged = loadMergedMcpServerConfigs(settingsMap, configPath, msg => this.logMsg(msg));
+    await this.aggregator.syncConfig(merged);
   }
 
   public async start(): Promise<McpHubStatus> {
@@ -1047,6 +1369,8 @@ export class McpHubLeader {
         }
       }),
     );
+
+    await this.aggregator.stopAll();
 
     const srvV6 = this.httpServerV6;
     const srvV4 = this.httpServerV4;
@@ -1223,6 +1547,10 @@ export class McpHubLeader {
           : `MCP Hub promoted to leader on http://127.0.0.1:${this.boundPort} (IPv4 only)`,
       );
       this.emitState();
+      await this.reloadAggregator();
+      if (this.stopped) {
+        await this.aggregator.stopAll();
+      }
     } catch (err: unknown) {
       const code = (err as NodeJS.ErrnoException)?.code;
       await this.closeHttpServer(srvV4);
@@ -1283,14 +1611,20 @@ export class McpHubLeader {
     const url = new URL(req.url || '/', `http://127.0.0.1:${this.boundPort || this.port || 3006}`);
 
     if (method === 'GET' && url.pathname === '/health') {
+      const builtInTools = HUB_TOOLS.length;
+      const aggregatedTools = this.aggregator.listAggregatedTools().length;
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(
         JSON.stringify({
           ok: true,
+          version: HUB_SERVER_VERSION,
           role: this.role,
           port: this.boundPort,
           activeSessions: this.sessions.size,
-          tools: HUB_TOOLS.length,
+          builtInTools,
+          aggregatedTools,
+          tools: builtInTools + aggregatedTools,
+          extraServers: this.aggregator.getServerStatuses(),
         }),
       );
       return;
@@ -1365,7 +1699,10 @@ export class McpHubLeader {
     }));
 
     server.setRequestHandler(ListToolsRequestSchema, async () => ({
-      tools: HUB_TOOLS as unknown as Array<Record<string, unknown>>,
+      tools: [
+        ...(HUB_TOOLS as unknown as Array<Record<string, unknown>>),
+        ...(this.aggregator.listAggregatedTools() as unknown as Array<Record<string, unknown>>),
+      ],
     }));
 
     server.setRequestHandler(CallToolRequestSchema, async request => {
@@ -1431,7 +1768,16 @@ export class McpHubLeader {
         return this.handleRepoSearchText(args);
       case 'repo_write_file':
         return this.handleRepoWriteFile(args);
+      case 'repo_worktree_manage':
+        return this.handleRepoWorktreeManage(args);
+      case 'repo_run_command':
+        return this.handleRepoRunCommand(args);
+      case 'swarm_dispatch_cli':
+        return this.handleSwarmDispatchCli(args);
       default:
+        if (this.aggregator.hasAggregatedTool(name)) {
+          return this.aggregator.callAggregatedTool(name, args);
+        }
         return errorResult(`Unknown tool: "${name}"`);
     }
   }
@@ -2017,6 +2363,276 @@ export class McpHubLeader {
       path: verifiedPath,
       bytesWritten: byteLength,
       lines: lineCount,
+    });
+  }
+
+  private async handleRepoWorktreeManage(args: Record<string, unknown>): Promise<ToolResult> {
+    const action = typeof args.action === 'string' ? args.action.trim() : '';
+    if (action !== 'list' && action !== 'create' && action !== 'remove') {
+      return errorResult('Parameter "action" must be one of "list", "create", or "remove".');
+    }
+
+    const workspaceId = typeof args.workspaceId === 'string' ? args.workspaceId : undefined;
+    const ctx = await this.getWorkspaceContext(false);
+    const repoDir =
+      typeof args.repoPath === 'string' && args.repoPath.trim().length > 0
+        ? resolveSafePath(args.repoPath, ctx.allowedRoots, workspaceId, ctx)
+        : resolveWorkspaceBaseDir(ctx.allowedRoots, workspaceId, ctx);
+
+    let repoStat: fs.Stats;
+    try {
+      repoStat = fs.statSync(repoDir);
+    } catch {
+      return errorResult(`Repository directory not found: "${repoDir}"`);
+    }
+    if (!repoStat.isDirectory()) {
+      return errorResult(`Path is not a directory: "${repoDir}"`);
+    }
+
+    if (action === 'list') {
+      const res = await execFileSafe('git', ['worktree', 'list', '--porcelain'], {
+        cwd: repoDir,
+        timeoutMs: 15_000,
+      });
+      if (res.exitCode !== 0) {
+        return errorResult(`git worktree list failed: ${res.stderr || res.stdout || 'unknown error'}`);
+      }
+      return okResult({
+        ok: true,
+        action: 'list',
+        repoDir,
+        worktrees: parseGitWorktreePorcelain(res.stdout),
+      });
+    }
+
+    const worktreesRoot = path.resolve(repoDir, '.worktrees');
+    const canonicalRoots = ctx.allowedRoots.map(r => resolveRealPathSafe(r));
+
+    if (action === 'create') {
+      const branchName = validateGitIdentifier(args.branchName, 'branchName');
+      const rawDirName =
+        typeof args.dirName === 'string' && args.dirName.trim().length > 0
+          ? args.dirName
+          : branchName.replace(/\//g, '-');
+      const dirName = validateGitIdentifier(rawDirName, 'dirName');
+      const baseRef =
+        typeof args.baseRef === 'string' && args.baseRef.trim().length > 0
+          ? validateGitIdentifier(args.baseRef, 'baseRef')
+          : undefined;
+
+      const worktreePath = path.resolve(worktreesRoot, dirName);
+      if (
+        normalizePathForCompare(worktreePath) === normalizePathForCompare(worktreesRoot) ||
+        !isPathInsideRoot(worktreePath, worktreesRoot)
+      ) {
+        return errorResult(`Invalid dirName "${dirName}": escapes .worktrees directory.`);
+      }
+      const realParent = resolveRealPathSafe(path.dirname(worktreePath));
+      if (!canonicalRoots.some(r => isPathInsideRoot(realParent, r))) {
+        return errorResult(`Access denied: worktree path resolves outside allowed roots.`);
+      }
+
+      fs.mkdirSync(worktreesRoot, { recursive: true });
+
+      const branchCheck = await execFileSafe(
+        'git',
+        ['show-ref', '--verify', '--quiet', `refs/heads/${branchName}`],
+        { cwd: repoDir, timeoutMs: 10_000 },
+      );
+      const gitArgs =
+        branchCheck.exitCode === 0
+          ? ['worktree', 'add', worktreePath, branchName]
+          : ['worktree', 'add', '-b', branchName, worktreePath, ...(baseRef ? [baseRef] : [])];
+
+      const res = await execFileSafe('git', gitArgs, { cwd: repoDir, timeoutMs: 30_000 });
+      if (res.exitCode !== 0) {
+        return errorResult(`git worktree add failed: ${res.stderr || res.stdout || 'unknown error'}`);
+      }
+      return okResult({
+        ok: true,
+        action: 'create',
+        repoDir,
+        branchName,
+        worktreePath,
+        stdout: res.stdout,
+        stderr: res.stderr,
+      });
+    }
+
+    // action === 'remove'
+    const dirName = validateGitIdentifier(args.dirName, 'dirName');
+    const worktreePath = path.resolve(worktreesRoot, dirName);
+    if (
+      normalizePathForCompare(worktreePath) === normalizePathForCompare(worktreesRoot) ||
+      !isPathInsideRoot(worktreePath, worktreesRoot)
+    ) {
+      return errorResult(`Invalid dirName "${dirName}": escapes .worktrees directory.`);
+    }
+
+    const realWorktreesRoot = resolveRealPathSafe(worktreesRoot);
+    const realWorktreePath = resolveRealPathSafe(worktreePath);
+    const realParent = resolveRealPathSafe(path.dirname(worktreePath));
+    if (
+      !canonicalRoots.some(r => isPathInsideRoot(realWorktreePath, r)) ||
+      !canonicalRoots.some(r => isPathInsideRoot(realParent, r)) ||
+      normalizePathForCompare(realWorktreePath) === normalizePathForCompare(realWorktreesRoot) ||
+      !isPathInsideRoot(realWorktreePath, realWorktreesRoot)
+    ) {
+      return errorResult(`Access denied: worktree path resolves outside allowed .worktrees root.`);
+    }
+
+    const res = await execFileSafe('git', ['worktree', 'remove', worktreePath], {
+      cwd: repoDir,
+      timeoutMs: 30_000,
+    });
+    if (res.exitCode !== 0) {
+      return errorResult(`git worktree remove failed: ${res.stderr || res.stdout || 'unknown error'}`);
+    }
+    return okResult({
+      ok: true,
+      action: 'remove',
+      repoDir,
+      worktreePath,
+      stdout: res.stdout,
+      stderr: res.stderr,
+    });
+  }
+
+  private async handleRepoRunCommand(args: Record<string, unknown>): Promise<ToolResult> {
+    if (this.options.isShellToolEnabled?.() !== true) {
+      return errorResult(
+        'repo_run_command is disabled by default. Enable "geminiIde.enableShellTool" in VS Code Settings to allow command execution.',
+      );
+    }
+
+    if (typeof args.command !== 'string' || args.command.trim().length === 0) {
+      return errorResult('Parameter "command" is required and must be a non-empty string.');
+    }
+    const command = args.command.trim();
+    if (command.includes('\0') || command.includes('\n') || command.includes('\r')) {
+      return errorResult('Parameter "command" contains disallowed control characters.');
+    }
+
+    let cmdArgs: string[] = [];
+    if (args.args !== undefined) {
+      if (!Array.isArray(args.args) || !args.args.every(a => typeof a === 'string')) {
+        return errorResult('Parameter "args" must be an array of strings when provided.');
+      }
+      if (args.args.length > 64) {
+        return errorResult('Parameter "args" exceeds maximum length of 64 items.');
+      }
+      cmdArgs = args.args;
+    }
+
+    const timeoutMs = clampInt(args.timeoutMs, 1000, MAX_SHELL_TIMEOUT_MS, DEFAULT_SHELL_TIMEOUT_MS);
+    const workspaceId = typeof args.workspaceId === 'string' ? args.workspaceId : undefined;
+    const ctx = await this.getWorkspaceContext(false);
+    const safeCwd =
+      typeof args.cwd === 'string' && args.cwd.trim().length > 0
+        ? resolveSafePath(args.cwd, ctx.allowedRoots, workspaceId, ctx)
+        : resolveWorkspaceBaseDir(ctx.allowedRoots, workspaceId, ctx);
+
+    let cwdStat: fs.Stats;
+    try {
+      cwdStat = fs.statSync(safeCwd);
+    } catch {
+      return errorResult(`Working directory not found: "${safeCwd}"`);
+    }
+    if (!cwdStat.isDirectory()) {
+      return errorResult(`Working directory is not a directory: "${safeCwd}"`);
+    }
+
+    const res = await execFileSafe(command, cmdArgs, {
+      cwd: safeCwd,
+      timeoutMs,
+      maxOutputBytes: MAX_CMD_OUTPUT_BYTES,
+    });
+
+    if (res.spawnError) {
+      return errorResult(`Failed to execute "${command}": ${res.spawnError}`);
+    }
+
+    return okResult({
+      ok: res.exitCode === 0 && !res.timedOut,
+      command,
+      args: cmdArgs,
+      cwd: safeCwd,
+      exitCode: res.exitCode,
+      timedOut: res.timedOut,
+      truncated: res.truncated,
+      stdout: res.stdout,
+      stderr: res.stderr,
+    });
+  }
+
+  private async handleSwarmDispatchCli(args: Record<string, unknown>): Promise<ToolResult> {
+    if (this.options.isCliWorkersEnabled?.() !== true) {
+      return errorResult(
+        'swarm_dispatch_cli is disabled by default. Enable "geminiIde.enableCliWorkers" in VS Code Settings to allow CLI worker dispatch.',
+      );
+    }
+
+    const agent = typeof args.agent === 'string' ? args.agent.trim() : '';
+    if (!ALLOWED_CLI_AGENTS.has(agent)) {
+      return errorResult('Parameter "agent" must be one of "claude", "codex", or "agy".');
+    }
+    if (typeof args.prompt !== 'string' || args.prompt.trim().length === 0) {
+      return errorResult('Parameter "prompt" is required and must be a non-empty string.');
+    }
+    if (args.prompt.length > 100_000) {
+      return errorResult('Parameter "prompt" exceeds maximum length of 100,000 characters.');
+    }
+
+    const timeoutMs = clampInt(args.timeoutMs, 5_000, MAX_CLI_TIMEOUT_MS, DEFAULT_CLI_TIMEOUT_MS);
+    const workspaceId = typeof args.workspaceId === 'string' ? args.workspaceId : undefined;
+    const ctx = await this.getWorkspaceContext(false);
+    const safeCwd =
+      typeof args.cwd === 'string' && args.cwd.trim().length > 0
+        ? resolveSafePath(args.cwd, ctx.allowedRoots, workspaceId, ctx)
+        : resolveWorkspaceBaseDir(ctx.allowedRoots, workspaceId, ctx);
+
+    let cwdStat: fs.Stats;
+    try {
+      cwdStat = fs.statSync(safeCwd);
+    } catch {
+      return errorResult(`Working directory not found: "${safeCwd}"`);
+    }
+    if (!cwdStat.isDirectory()) {
+      return errorResult(`Working directory is not a directory: "${safeCwd}"`);
+    }
+
+    const { command, args: cliArgs } = resolveCliAgentCommand(
+      agent as 'claude' | 'codex' | 'agy',
+      args.prompt,
+    );
+
+    const res = await execFileSafe(command, cliArgs, {
+      cwd: safeCwd,
+      timeoutMs,
+      maxOutputBytes: MAX_CMD_OUTPUT_BYTES,
+    });
+
+    const diffRes = await execFileSafe('git', ['diff', '--stat'], {
+      cwd: safeCwd,
+      timeoutMs: 10_000,
+      maxOutputBytes: 8 * 1024,
+    });
+    const gitDiffStat = diffRes.exitCode === 0 ? diffRes.stdout.trim() : '';
+
+    if (res.spawnError) {
+      return errorResult(`Failed to launch CLI agent "${agent}" (${command}): ${res.spawnError}`);
+    }
+
+    return okResult({
+      ok: res.exitCode === 0 && !res.timedOut,
+      agent,
+      cwd: safeCwd,
+      exitCode: res.exitCode,
+      timedOut: res.timedOut,
+      truncated: res.truncated,
+      stdout: res.stdout,
+      stderr: res.stderr,
+      gitDiffStat,
     });
   }
 }

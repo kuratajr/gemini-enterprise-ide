@@ -102,6 +102,18 @@ const READ_TOOLS: BrowserTool[] = [
       additionalProperties: false,
     },
   ),
+  defineTool(
+    'browser_screenshot_tab',
+    'Capture a JPEG screenshot of a browser tab (defaults to the active tab in the current window). Optional "tabId" focuses that tab if needed; optional "quality" (40..85, default 65). Returns metadata plus a bounded dataUrlPreview and caches the full screenshot in extension session storage for Dashboard preview.',
+    {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number', description: 'Tab ID to capture. Defaults to the active tab in the current window.' },
+        quality: { type: 'number', description: 'JPEG quality from 40 to 85 (default 65).' },
+      },
+      additionalProperties: false,
+    },
+  ),
 ];
 
 const ACT_TOOLS: BrowserTool[] = [
@@ -213,6 +225,18 @@ const ACT_TOOLS: BrowserTool[] = [
         timeout: { type: 'number' },
       },
       required: ['tabId'],
+      additionalProperties: false,
+    },
+  ),
+  defineTool(
+    'browser_screenshot_tab',
+    'Capture a JPEG screenshot of a browser tab (defaults to the active tab in the current window). Optional "tabId" focuses that tab if needed; optional "quality" (40..85, default 65). Returns metadata plus a bounded dataUrlPreview and caches the full screenshot in extension session storage for Dashboard preview.',
+    {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number', description: 'Tab ID to capture. Defaults to the active tab in the current window.' },
+        quality: { type: 'number', description: 'JPEG quality from 40 to 85 (default 65).' },
+      },
       additionalProperties: false,
     },
   ),
@@ -339,6 +363,8 @@ export async function executeBrowserTool(
         return await getSelection(args, denylist);
       case 'browser_wait':
         return await waitTab(args, denylist);
+      case 'browser_screenshot_tab':
+        return await screenshotTab(args, denylist);
       case 'browser_interact_tab':
         return await interactTab(args, denylist, callerTabId);
       case 'browser_open_tab':
@@ -708,4 +734,129 @@ async function closeTab(args: Record<string, unknown>, denylist: string[], calle
   if (reason) return textResult(reason);
   await chrome.tabs.remove(tabId);
   return textResult(`Closed tab ${tabId}.`);
+}
+
+export const LAST_SCREENSHOT_STORAGE_KEY = 'mcp_ge_last_screenshot_v1';
+const MAX_DATA_URL_PREVIEW_CHARS = 2048;
+
+export interface LastTabScreenshot {
+  tabId: number;
+  title: string;
+  url: string;
+  format: 'jpeg';
+  quality: number;
+  byteLength: number;
+  capturedAt: number;
+  dataUrl: string;
+}
+
+let lastScreenshotMemory: LastTabScreenshot | null = null;
+
+function estimateBase64ByteLength(dataUrl: string): number {
+  const commaIdx = dataUrl.indexOf(',');
+  const base64Part = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+  const padding = base64Part.endsWith('==') ? 2 : base64Part.endsWith('=') ? 1 : 0;
+  return Math.max(0, Math.floor((base64Part.length * 3) / 4) - padding);
+}
+
+export async function getLastTabScreenshot(): Promise<LastTabScreenshot | null> {
+  try {
+    if (chrome.storage?.session) {
+      const stored = await chrome.storage.session.get<Record<string, unknown>>(LAST_SCREENSHOT_STORAGE_KEY);
+      const item = stored?.[LAST_SCREENSHOT_STORAGE_KEY] as LastTabScreenshot | undefined;
+      if (item && typeof item.dataUrl === 'string') {
+        lastScreenshotMemory = item;
+        return item;
+      }
+    }
+  } catch {
+    // Fall back to in-memory copy when session storage is unavailable.
+  }
+  return lastScreenshotMemory;
+}
+
+async function screenshotTab(args: Record<string, unknown>, denylist: string[]) {
+  if (!(await hasAllUrls())) return textResult(NEED_PERMISSION_MSG);
+
+  let tabId: number | null = null;
+  let tab: chrome.tabs.Tab | undefined;
+  if (args.tabId != null) {
+    tabId = parseTabId(args.tabId);
+    if (tabId === null) return textResult('browser_screenshot_tab requires a numeric tabId when provided.');
+    tab = await chrome.tabs.get(tabId);
+  } else {
+    [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    tabId = tab?.id ?? null;
+  }
+
+  if (!tab || tabId === null) return textResult('No tab found to capture.');
+
+  const reason = tabExclusionReason(tab, denylist);
+  if (reason) return textResult(reason);
+
+  if (tab.windowId == null) return textResult('Unable to determine browser window for that tab.');
+
+  if (tab.discarded) {
+    await chrome.tabs.reload(tabId);
+    tab = await waitForComplete(tabId);
+  } else if (tab.status !== 'complete') {
+    tab = await waitForComplete(tabId, 5000);
+  }
+
+  // captureVisibleTab captures the active tab of the target window; focus if needed.
+  if (!tab.active) {
+    await chrome.tabs.update(tabId, { active: true });
+    await chrome.windows.update(tab.windowId, { focused: true });
+    await sleep(180);
+    tab = await chrome.tabs.get(tabId);
+  }
+
+  const rawQuality = args.quality != null ? Number(args.quality) : 65;
+  const quality = Number.isFinite(rawQuality) ? Math.min(85, Math.max(40, Math.round(rawQuality))) : 65;
+
+  const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'jpeg', quality });
+  const byteLength = estimateBase64ByteLength(dataUrl);
+  const capturedAt = Date.now();
+
+  const record: LastTabScreenshot = {
+    tabId,
+    title: tab.title || '',
+    url: tab.url || '',
+    format: 'jpeg',
+    quality,
+    byteLength,
+    capturedAt,
+    dataUrl,
+  };
+  lastScreenshotMemory = record;
+  try {
+    if (chrome.storage?.session) {
+      await chrome.storage.session.set({ [LAST_SCREENSHOT_STORAGE_KEY]: record });
+    }
+  } catch (err) {
+    logger.warn('[BrowserTools] Could not persist screenshot to chrome.storage.session:', err);
+  }
+
+  const truncated = dataUrl.length > MAX_DATA_URL_PREVIEW_CHARS;
+  const dataUrlPreview = truncated
+    ? `${dataUrl.slice(0, MAX_DATA_URL_PREVIEW_CHARS)}...[truncated ${dataUrl.length - MAX_DATA_URL_PREVIEW_CHARS} chars; full preview stored in Dashboard]`
+    : dataUrl;
+
+  return textResult(
+    JSON.stringify(
+      {
+        ok: true,
+        tabId,
+        title: record.title,
+        url: record.url,
+        format: 'jpeg',
+        quality,
+        byteLength,
+        truncated,
+        dataUrlPreview,
+      },
+      null,
+      2,
+    ),
+  );
 }
