@@ -11,6 +11,7 @@ const logger = createLogger('SidebarPlugin');
 
 export const SIDEBAR_DISPLAY_MODE_KEY = 'mcp_sidebar_display_mode';
 export type SidebarDisplayMode = 'always' | 'on-click';
+export const DEFAULT_SIDEBAR_DISPLAY_MODE: SidebarDisplayMode = 'on-click';
 
 export interface SidebarPopupState {
   supported: true;
@@ -23,30 +24,34 @@ export interface SidebarPopupState {
   totalTools: number;
 }
 
+function normalizeDisplayMode(value: unknown): SidebarDisplayMode {
+  return value === 'always' ? 'always' : DEFAULT_SIDEBAR_DISPLAY_MODE;
+}
+
 /**
- * Read persisted sidebar display mode ('always' | 'on-click') from chrome.storage.local.
- * Defaults safely to 'always' when unavailable.
+ * Read persisted display mode ('always' | 'on-click') from chrome.storage.local.
+ * Defaults to 'on-click' so pages open cleanly with only the Draggable Floating Orb.
  */
 export async function getSidebarDisplayMode(): Promise<SidebarDisplayMode> {
   try {
     if (typeof chrome !== 'undefined' && chrome.storage?.local) {
       const result = await chrome.storage.local.get(SIDEBAR_DISPLAY_MODE_KEY);
       const value = result?.[SIDEBAR_DISPLAY_MODE_KEY];
-      if (value === 'on-click' || value === 'always') {
+      if (value === 'always' || value === 'on-click') {
         return value;
       }
     }
   } catch (error) {
-    logger.debug('Failed to read sidebar display mode, defaulting to always:', error);
+    logger.debug('Failed to read sidebar display mode, defaulting to on-click:', error);
   }
-  return 'always';
+  return DEFAULT_SIDEBAR_DISPLAY_MODE;
 }
 
 /**
- * Persist sidebar display mode ('always' | 'on-click') to chrome.storage.local.
+ * Persist display mode ('always' | 'on-click') to chrome.storage.local.
  */
 export async function setSidebarDisplayMode(mode: SidebarDisplayMode): Promise<SidebarDisplayMode> {
-  const normalized: SidebarDisplayMode = mode === 'on-click' ? 'on-click' : 'always';
+  const normalized = normalizeDisplayMode(mode);
   try {
     if (typeof chrome !== 'undefined' && chrome.storage?.local) {
       await chrome.storage.local.set({ [SIDEBAR_DISPLAY_MODE_KEY]: normalized });
@@ -57,40 +62,34 @@ export async function setSidebarDisplayMode(mode: SidebarDisplayMode): Promise<S
   return normalized;
 }
 
-const SIDEBAR_DEFAULT_WIDTH = 296;
-const SIDEBAR_MINIMIZED_WIDTH = 56;
-
 /**
- * SidebarPlugin - Manages the sidebar as a plugin in the new architecture
+ * SidebarPlugin - Manages the zero-footprint Floating Orb & Compact Floating Panel lifecycle.
  *
- * This plugin:
- * - Respects persistent sidebar display mode ('always' vs 'on-click')
- * - Bridges toolbar popup controls over chrome.runtime.onMessage and chrome.storage.onChanged
- * - Integrates with Zustand stores and event system
- * - Manages sidebar lifecycle independently of site adapters
+ * - Always mounts `<Sidebar />` inside a zero-footprint Shadow DOM host on supported pages so the
+ *   Draggable Floating Orb stays live and `useMcpCommunication` stays connected.
+ * - Starts collapsed to the Floating Orb by default (`'on-click'`), or opens the Compact Floating
+ *   Panel automatically when the user sets display mode to `'always'`.
+ * - Bridges toolbar popup commands over `chrome.runtime.onMessage` and syncs `'mcp_sidebar_display_mode'`
+ *   across all open AI tabs via `chrome.storage.onChanged`.
  */
 export class SidebarPlugin implements AdapterPlugin {
   readonly name = 'sidebar-plugin';
   readonly version = '1.0.0';
-  readonly hostnames = [/.*/]; // Match all hostnames - sidebar is universal
+  readonly hostnames = [/.*/];
   readonly capabilities: AdapterCapability[] = ['dom-manipulation'];
 
   private context: PluginContext | null = null;
   private sidebarManager: SidebarManager | null = null;
   private isActive = false;
   private cleanupFunctions: (() => void)[] = [];
-  private isShowingSidebar = false; // Track sidebar state to prevent loops
-  private isSuspendedForUsage = false; // Gemini Usage route must not host the chat sidebar
-  private displayMode: SidebarDisplayMode = 'always';
+  private isShowingSidebar = false;
+  private isSuspendedForUsage = false;
+  private displayMode: SidebarDisplayMode = DEFAULT_SIDEBAR_DISPLAY_MODE;
 
   async initialize(context: PluginContext): Promise<void> {
     this.context = context;
-
     logger.debug('Initializing sidebar plugin...');
-
-    // Set up event listeners for sidebar management and toolbar popup messaging
     this.setupEventListeners();
-
     logger.debug('Sidebar plugin initialized successfully');
   }
 
@@ -103,9 +102,7 @@ export class SidebarPlugin implements AdapterPlugin {
     const hostname = window.location.hostname;
     const pathname = window.location.pathname;
 
-    // Handle all GitHub domains
     if (hostname === 'github.com' || hostname.endsWith('.github.com')) {
-      // Only support GitHub Copilot pages
       if (!pathname.startsWith('/copilot')) {
         logger.debug(`Skipping activation on GitHub page: ${pathname}`);
         return;
@@ -115,7 +112,6 @@ export class SidebarPlugin implements AdapterPlugin {
     logger.debug('Activating sidebar plugin...');
 
     if (isGeminiUsageLocation()) {
-      // Direct load of Gemini Usage: stay inert, but remember to resume if the SPA navigates to chat.
       logger.debug(`Skipping sidebar activation on Gemini Usage page: ${pathname}`);
       this.isSuspendedForUsage = true;
       this.isShowingSidebar = false;
@@ -126,31 +122,28 @@ export class SidebarPlugin implements AdapterPlugin {
     this.isSuspendedForUsage = false;
 
     try {
-      // Initialize sidebar manager for current site
+      // Always initialize & mount the zero-footprint floating host so the Floating Orb is live
       await this.initializeSidebarManager();
 
-      // Respect persisted display mode ('always' vs 'on-click')
       const mode = await getSidebarDisplayMode();
       this.displayMode = mode;
 
       if (mode === 'always') {
-        await this.showSidebar(false);
+        await this.showSidebar(true);
       } else {
-        // Keep sidebar hidden on load in 'on-click' mode with zero push-mode margin
-        logger.debug('Display mode is on-click: keeping sidebar hidden on initial load');
+        // Keep the Compact Floating Panel collapsed on load, leaving only the Draggable Floating Orb
+        logger.debug('Display mode is on-click: mounting Floating Orb only (panel collapsed)');
         this.isShowingSidebar = false;
         if (this.sidebarManager) {
-          await this.sidebarManager.hide();
+          await this.sidebarManager.mountCollapsed();
+        } else {
+          useUIStore.getState().setSidebarVisibility(false, 'floating-panel-close');
         }
-        useUIStore.setState(state => ({
-          sidebar: { ...state.sidebar, isVisible: false },
-        }));
       }
 
       this.isActive = true;
       logger.debug(`Sidebar plugin activated successfully (displayMode=${mode})`);
 
-      // Emit activation event
       this.context?.eventBus.emit('plugin:activated', {
         pluginName: this.name,
         timestamp: Date.now(),
@@ -170,11 +163,9 @@ export class SidebarPlugin implements AdapterPlugin {
     logger.debug('Deactivating sidebar plugin...');
 
     try {
-      // Reset state without overwriting persisted user preferences
       this.isActive = false;
       this.isShowingSidebar = false;
       this.isSuspendedForUsage = false;
-
       logger.debug('Sidebar plugin deactivated successfully');
     } catch (error) {
       logger.error('Error during deactivation:', error);
@@ -228,30 +219,20 @@ export class SidebarPlugin implements AdapterPlugin {
   }
 
   /**
-   * Check whether the sidebar is currently visible in the DOM.
+   * Whether the Compact Floating Panel is currently expanded (`true`) or collapsed to the Orb (`false`).
+   * Driven from `useUIStore` so Toolbar Popup and `mcpPopover.tsx` always match Orb/Escape toggles.
    */
   public isSidebarActuallyVisible(): boolean {
-    if (this.sidebarManager) {
-      return this.sidebarManager.getIsVisible();
-    }
-    return this.isShowingSidebar;
+    return Boolean(useUIStore.getState().sidebar.isVisible);
   }
 
   /**
-   * Show the sidebar.
-   * @param force - When true (explicit user click from toolbar popup, composer MCP button,
-   *   or switching mode to 'always'), always opens the sidebar even if displayMode is 'on-click'
-   *   or stored visibility was previously false.
+   * Open the Compact Floating Panel (or mount only the Floating Orb when `!force` and `mode === 'on-click'`).
    */
   async showSidebar(force: boolean = false): Promise<void> {
     if (isGeminiUsageLocation()) {
       this.suspendForUsageRoute();
       logger.debug('Ignoring sidebar show request on Gemini Usage page');
-      return;
-    }
-
-    if (!force && this.isShowingSidebar && this.isSidebarActuallyVisible()) {
-      this.context?.logger.warn('Sidebar already showing, skipping to prevent loop');
       return;
     }
 
@@ -267,14 +248,14 @@ export class SidebarPlugin implements AdapterPlugin {
       const mode = await getSidebarDisplayMode();
       this.displayMode = mode;
       if (mode === 'on-click') {
-        logger.debug('Display mode is on-click: suppressing automatic sidebar show');
+        logger.debug('Display mode is on-click: mounting Floating Orb only');
         this.isShowingSidebar = false;
-        await this.sidebarManager.hide();
+        await this.sidebarManager.mountCollapsed();
         return;
       }
     }
 
-    logger.debug(`Showing sidebar (force=${force})...`);
+    logger.debug(`Opening Compact Floating Panel (force=${force})...`);
     this.isShowingSidebar = true;
 
     try {
@@ -283,57 +264,35 @@ export class SidebarPlugin implements AdapterPlugin {
         if (!uiState.mcpEnabled) {
           uiState.setMCPEnabled(true, 'sidebar-user-show');
         }
-        await this.sidebarManager.show(true);
-
-        // Apply push-content layout immediately if enabled in preferences
-        const updatedUI = useUIStore.getState();
-        if (updatedUI.preferences.isPushMode) {
-          const isMinimized = updatedUI.sidebar.isMinimized;
-          const width = updatedUI.sidebar.width || SIDEBAR_DEFAULT_WIDTH;
-          this.sidebarManager.setPushContentMode(
-            true,
-            isMinimized ? SIDEBAR_MINIMIZED_WIDTH : width,
-            isMinimized,
-          );
-        }
-      } else {
-        // In 'always' mode, clear any prior sidebar.isVisible=false persisted during 'on-click' mode
-        // so showWithToolOutputs() restores visibility on load while still respecting mcpEnabled.
-        const uiState = useUIStore.getState();
-        if (!uiState.sidebar.isVisible) {
-          uiState.setSidebarVisibility(true, 'display-mode-always');
-        }
-        this.sidebarManager.showWithToolOutputs();
       }
 
-      logger.debug('Sidebar show request completed');
+      await this.sidebarManager.show(true);
+      logger.debug('Floating Panel open request completed');
     } catch (error) {
-      logger.error('Error showing sidebar:', error);
+      logger.error('Error opening Floating Panel:', error);
       this.isShowingSidebar = false;
       throw error;
     }
   }
 
   /**
-   * Hide the sidebar and release any push-mode page margin.
+   * Collapse the Compact Floating Panel back to the Draggable Floating Orb.
    */
   hideSidebar(): void {
     this.isShowingSidebar = false;
 
     if (this.sidebarManager) {
-      logger.debug('Hiding sidebar...');
+      logger.debug('Collapsing Floating Panel to Orb...');
       void this.sidebarManager.hide();
+    } else {
+      useUIStore.getState().setSidebarVisibility(false, 'floating-panel-close');
     }
 
-    useUIStore.setState(state => ({
-      sidebar: { ...state.sidebar, isVisible: false },
-    }));
-
-    logger.debug('Sidebar hidden successfully');
+    logger.debug('Floating Panel collapsed to Orb');
   }
 
   /**
-   * Toggle sidebar visibility (user-initiated).
+   * Toggle Compact Floating Panel open/closed.
    */
   async toggleSidebar(): Promise<void> {
     if (this.isSidebarActuallyVisible()) {
@@ -343,9 +302,6 @@ export class SidebarPlugin implements AdapterPlugin {
     }
   }
 
-  /**
-   * Get sidebar manager instance
-   */
   getSidebarManager(): SidebarManager | null {
     return this.sidebarManager;
   }
@@ -388,7 +344,7 @@ export class SidebarPlugin implements AdapterPlugin {
   }
 
   private async resumeFromUsageRoute(): Promise<void> {
-    logger.debug('Leaving Gemini Usage route, restoring sidebar if enabled');
+    logger.debug('Leaving Gemini Usage route, restoring floating orb/panel');
 
     this.isSuspendedForUsage = false;
     this.isShowingSidebar = false;
@@ -418,7 +374,6 @@ export class SidebarPlugin implements AdapterPlugin {
 
       this.sidebarManager = SidebarManager.getInstance(siteType);
 
-      // Expose sidebar manager & plugin globally for adapter/popover integration
       (window as any).activeSidebarManager = this.sidebarManager;
       (window as any).activeSidebarPlugin = this;
 
@@ -524,7 +479,7 @@ export class SidebarPlugin implements AdapterPlugin {
             }
 
             case 'mcp:popup-set-display-mode': {
-              const mode: SidebarDisplayMode = message.mode === 'on-click' ? 'on-click' : 'always';
+              const mode = normalizeDisplayMode(message.mode);
               // Set local mode before writing storage so chrome.storage.onChanged skips a duplicate toggle on this tab.
               this.displayMode = mode;
               await setSidebarDisplayMode(mode);
@@ -537,23 +492,9 @@ export class SidebarPlugin implements AdapterPlugin {
             }
 
             case 'mcp:popup-set-push-mode': {
-              const enabled = Boolean(message.enabled);
-              const uiStore = useUIStore.getState();
-              uiStore.updatePreferences({ isPushMode: enabled });
-
-              if (this.sidebarManager) {
-                if (!enabled) {
-                  this.sidebarManager.setPushContentMode(false);
-                } else if (this.isSidebarActuallyVisible()) {
-                  const isMinimized = uiStore.sidebar.isMinimized;
-                  const width = uiStore.sidebar.width || SIDEBAR_DEFAULT_WIDTH;
-                  this.sidebarManager.setPushContentMode(
-                    true,
-                    isMinimized ? SIDEBAR_MINIMIZED_WIDTH : width,
-                    isMinimized,
-                  );
-                }
-              }
+              // Floating panel never squeezes host page; clear legacy push styles and return state.
+              useUIStore.getState().updatePreferences({ isPushMode: false });
+              this.sidebarManager?.setPushContentMode(false);
               return this.buildPopupState();
             }
           }
@@ -569,14 +510,14 @@ export class SidebarPlugin implements AdapterPlugin {
               host: window.location.hostname,
               sidebarVisible: this.isSidebarActuallyVisible(),
               displayMode: this.displayMode,
-              isPushMode: useUIStore.getState().preferences?.isPushMode ?? false,
+              isPushMode: false,
               serverStatus: useConnectionStore.getState().status || 'disconnected',
               enabledTools: 0,
               totalTools: 0,
             });
           });
 
-        return true; // Keep message channel open for async sendResponse
+        return true;
       };
 
       chrome.runtime.onMessage.addListener(handleRuntimeMessage);
@@ -598,8 +539,7 @@ export class SidebarPlugin implements AdapterPlugin {
         if (areaName !== 'local' || !changes[SIDEBAR_DISPLAY_MODE_KEY]) {
           return;
         }
-        const nextMode: SidebarDisplayMode =
-          changes[SIDEBAR_DISPLAY_MODE_KEY].newValue === 'on-click' ? 'on-click' : 'always';
+        const nextMode = normalizeDisplayMode(changes[SIDEBAR_DISPLAY_MODE_KEY].newValue);
         if (nextMode === this.displayMode) {
           return;
         }
@@ -629,7 +569,6 @@ export class SidebarPlugin implements AdapterPlugin {
     }
   }
 
-  // Event handlers for backward compatibility
   onPageChanged?(url: string, oldUrl?: string): void {
     logger.debug(`Page changed from ${oldUrl} to ${url}`);
 

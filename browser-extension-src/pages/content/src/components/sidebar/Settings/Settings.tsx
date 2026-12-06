@@ -1,11 +1,13 @@
 import React from 'react';
 import { useI18n, type LanguagePreference } from '@extension/shared';
-import { useUserPreferences } from '@src/hooks';
-import { ToggleWithoutLabel, Button } from '../ui';
+import { useTheme, useUserPreferences, useServerConfig } from '@src/hooks';
+import { useMcpCommunication } from '@src/hooks/useMcpCommunication';
+import { Button } from '../ui';
 import { AutomationService } from '@src/services/automation.service';
 import { cn } from '@src/lib/utils';
 import { logMessage } from '@src/utils/helpers';
 import { createLogger } from '@extension/shared/lib/logger';
+import type { ConnectionType } from '@src/types/stores';
 import {
   SIDEBAR_DISPLAY_MODE_KEY,
   getSidebarDisplayMode,
@@ -14,6 +16,8 @@ import {
 } from '@src/plugins/sidebar.plugin';
 
 const logger = createLogger('Settings');
+
+const FLOATING_ORB_POS_KEY = 'mcp_floating_orb_pos';
 
 const DEFAULT_DELAYS = {
   autoInsertDelay: 2,
@@ -27,10 +31,25 @@ const delayInputClass =
 
 const Settings: React.FC = () => {
   const { preferences, updatePreferences } = useUserPreferences();
+  const { theme, setTheme } = useTheme();
+  const { config: serverConfig, setConfig: setServerConfig } = useServerConfig();
+  const communication = useMcpCommunication();
   const { t, preference, setLanguage } = useI18n();
-  const [displayMode, setDisplayModeState] = React.useState<SidebarDisplayMode>('always');
 
-  const isPushMode = preferences.isPushMode ?? false;
+  const [displayMode, setDisplayModeState] = React.useState<SidebarDisplayMode>('on-click');
+  const [orbResetFeedback, setOrbResetFeedback] = React.useState(false);
+
+  const [serverUri, setServerUri] = React.useState<string>(serverConfig.uri || 'http://localhost:3006/sse');
+  const [connectionType, setConnectionType] = React.useState<ConnectionType>(serverConfig.connectionType || 'sse');
+  const [isEditingServer, setIsEditingServer] = React.useState(false);
+  const [isSavingServer, setIsSavingServer] = React.useState(false);
+  const [serverSaveNote, setServerSaveNote] = React.useState<string | null>(null);
+
+  React.useEffect(() => {
+    if (isEditingServer) return;
+    if (serverConfig.uri) setServerUri(serverConfig.uri);
+    if (serverConfig.connectionType) setConnectionType(serverConfig.connectionType);
+  }, [serverConfig.uri, serverConfig.connectionType, isEditingServer]);
 
   React.useEffect(() => {
     let mounted = true;
@@ -45,7 +64,7 @@ const Settings: React.FC = () => {
       ) => {
         if (areaName === 'local' && changes[SIDEBAR_DISPLAY_MODE_KEY]) {
           const nextMode: SidebarDisplayMode =
-            changes[SIDEBAR_DISPLAY_MODE_KEY].newValue === 'on-click' ? 'on-click' : 'always';
+            changes[SIDEBAR_DISPLAY_MODE_KEY].newValue === 'always' ? 'always' : 'on-click';
           setDisplayModeState(nextMode);
         }
       };
@@ -68,12 +87,44 @@ const Settings: React.FC = () => {
   const handleDisplayModeChange = (mode: SidebarDisplayMode) => {
     setDisplayModeState(mode);
     void setSidebarDisplayMode(mode);
-    logMessage(`[Settings] Sidebar display mode set to: ${mode}`);
+    logMessage(`[Settings] Display mode set to: ${mode}`);
   };
 
-  const handlePushModeToggle = (checked: boolean) => {
-    updatePreferences({ isPushMode: checked });
-    logMessage(`[Settings] Push mode ${checked ? 'enabled' : 'disabled'}`);
+  const handleResetOrbPosition = async () => {
+    try {
+      if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+        await chrome.storage.local.remove(FLOATING_ORB_POS_KEY);
+      }
+      window.dispatchEvent(new CustomEvent('mcp:reset-orb-position'));
+      setOrbResetFeedback(true);
+      setTimeout(() => setOrbResetFeedback(false), 1600);
+      logMessage('[Settings] Floating Orb position reset');
+    } catch (error) {
+      logger.error('[Settings] Failed to reset floating orb position:', error);
+    }
+  };
+
+  const handleSaveServer = async () => {
+    if (!serverUri.trim()) return;
+    setIsSavingServer(true);
+    setServerSaveNote(null);
+    try {
+      const next = { uri: serverUri.trim(), connectionType };
+      setServerConfig(next);
+      setIsEditingServer(false);
+      if (communication.updateServerConfig) {
+        await communication.updateServerConfig(next);
+      }
+      const ok = communication.forceReconnect ? await communication.forceReconnect() : false;
+      if (ok && communication.refreshTools) {
+        await communication.refreshTools(true).catch(() => undefined);
+      }
+      setServerSaveNote(ok ? t('server.msgConnectedNew') : t('server.msgConnectNewFailed'));
+    } catch (error) {
+      setServerSaveNote(error instanceof Error ? error.message : String(error));
+    } finally {
+      setIsSavingServer(false);
+    }
   };
 
   const handleDelayChange = (type: 'autoInsert' | 'autoSubmit' | 'autoExecute', value: string) => {
@@ -115,48 +166,125 @@ const Settings: React.FC = () => {
   }, [updatePreferences]);
 
   return (
-    <div className="py-1 space-y-3">
-      {/* Sidebar Display Mode & Layout */}
-      <div className="sidebar-glass-card space-y-3">
+    <div className="py-1 space-y-2.5">
+      {/* Floating Orb & Display Mode */}
+      <div className="sidebar-glass-card space-y-2.5">
         <div className={sectionLabelClass}>{t('settings.layoutSection')}</div>
 
         <div className="space-y-1.5">
-          <div className="text-xs font-medium text-slate-700 dark:text-slate-200">Sidebar Display Mode</div>
-          <div className="sidebar-segment-group" role="radiogroup" aria-label="Sidebar Display Mode">
-            <button
-              type="button"
-              role="radio"
-              aria-checked={displayMode === 'always'}
-              onClick={() => handleDisplayModeChange('always')}
-              className={cn('sidebar-segment-btn', displayMode === 'always' && 'active')}>
-              Always show
-            </button>
+          <div className="text-xs font-medium text-slate-700 dark:text-slate-200">Chế độ hiển thị mặc định</div>
+          <div className="sidebar-segment-group" role="radiogroup" aria-label="Display Mode">
             <button
               type="button"
               role="radio"
               aria-checked={displayMode === 'on-click'}
               onClick={() => handleDisplayModeChange('on-click')}
               className={cn('sidebar-segment-btn', displayMode === 'on-click' && 'active')}>
-              On click only
+              Icon nổi
+            </button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={displayMode === 'always'}
+              onClick={() => handleDisplayModeChange('always')}
+              className={cn('sidebar-segment-btn', displayMode === 'always' && 'active')}>
+              Luôn mở bảng
             </button>
           </div>
           <p className="text-[11px] leading-snug text-slate-500 dark:text-slate-400">
-            {displayMode === 'always'
-              ? 'Opens automatically on supported AI pages.'
-              : 'Hidden by default until you click the toolbar icon or MCP button.'}
+            {displayMode === 'on-click'
+              ? 'Icon nổi — gọn sạch, kéo thả tự do, bấm để mở bảng điều khiển.'
+              : 'Luôn mở bảng điều khiển tự động khi truy cập trang AI.'}
           </p>
         </div>
 
-        <div className="flex items-center justify-between pt-2 border-t border-slate-200/70 dark:border-white/10">
-          <label className="text-xs text-slate-700 dark:text-slate-200">{t('settings.pushContentMode')}</label>
-          <ToggleWithoutLabel label={t('settings.pushContentMode')} checked={isPushMode} onChange={handlePushModeToggle} />
+        <button type="button" onClick={handleResetOrbPosition} className="sidebar-action-btn">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+            <path d="M3 3v5h5" />
+          </svg>
+          <span>{orbResetFeedback ? 'Đã đặt lại vị trí' : 'Đặt lại vị trí Icon nổi'}</span>
+        </button>
+      </div>
+
+      {/* Server Connection / URI */}
+      <div className="sidebar-glass-card space-y-2">
+        <div className={sectionLabelClass}>{t('server.configTitle')}</div>
+        <div className="grid grid-cols-3 gap-1.5">
+          <select
+            aria-label={t('server.connectionType')}
+            value={connectionType}
+            onChange={e => {
+              setIsEditingServer(true);
+              setConnectionType(e.target.value as ConnectionType);
+            }}
+            className="col-span-1 h-7 px-1.5 text-[11px] rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-1 focus:ring-indigo-500">
+            <option value="sse">SSE</option>
+            <option value="websocket">WS</option>
+            <option value="streamable-http">HTTP</option>
+          </select>
+          <input
+            aria-label={t('server.serverUri')}
+            type="text"
+            value={serverUri}
+            onChange={e => {
+              setIsEditingServer(true);
+              setServerUri(e.target.value);
+            }}
+            placeholder="http://localhost:3006/sse"
+            className="col-span-2 h-7 px-2 text-xs rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+          />
+        </div>
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+            {serverSaveNote || 'Local MCP SSE Hub / Proxy'}
+          </span>
+          <Button
+            variant="default"
+            size="sm"
+            onClick={handleSaveServer}
+            disabled={isSavingServer}
+            className="h-7 px-2.5 text-xs bg-indigo-600 hover:bg-indigo-700 text-white shrink-0">
+            {isSavingServer ? t('server.connecting') : t('server.saveAndReconnect')}
+          </Button>
         </div>
       </div>
 
-      {/* Language */}
-      <div className="sidebar-glass-card space-y-2">
+      {/* Theme & Language */}
+      <div className="sidebar-glass-card space-y-2.5">
         <div className={sectionLabelClass}>{t('language.section')}</div>
-        <div className="flex items-center justify-between gap-2">
+
+        <div className="space-y-1.5">
+          <div className="text-xs font-medium text-slate-700 dark:text-slate-200">{t('sidebar.toggleTheme')}</div>
+          <div className="sidebar-segment-group cols-3" role="radiogroup" aria-label={t('sidebar.toggleTheme')}>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={theme === 'light'}
+              onClick={() => setTheme('light')}
+              className={cn('sidebar-segment-btn', theme === 'light' && 'active')}>
+              {t('sidebar.themeLight')}
+            </button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={theme === 'dark'}
+              onClick={() => setTheme('dark')}
+              className={cn('sidebar-segment-btn', theme === 'dark' && 'active')}>
+              {t('sidebar.themeDark')}
+            </button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={theme === 'system'}
+              onClick={() => setTheme('system')}
+              className={cn('sidebar-segment-btn', theme === 'system' && 'active')}>
+              {t('sidebar.themeSystem')}
+            </button>
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-200/70 dark:border-white/10">
           <div className="min-w-0">
             <label htmlFor="ui-language" className="block text-xs font-medium text-slate-700 dark:text-slate-200">
               {t('language.label')}
@@ -176,7 +304,7 @@ const Settings: React.FC = () => {
       </div>
 
       {/* Automation delays */}
-      <div className="sidebar-glass-card space-y-2.5">
+      <div className="sidebar-glass-card space-y-2">
         <div className={sectionLabelClass}>{t('settings.delaysSection')}</div>
 
         <div className="flex items-center justify-between gap-2">

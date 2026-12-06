@@ -2,6 +2,7 @@
 
 (function initPopup() {
   const STORAGE_KEY_DISPLAY_MODE = 'mcp_sidebar_display_mode';
+  const STORAGE_KEY_FLOATING_ORB_POS = 'mcp_floating_orb_pos';
 
   const els = {
     versionLabel: document.getElementById('version-label'),
@@ -10,25 +11,25 @@
     contextBar: document.getElementById('context-bar'),
     contextText: document.getElementById('context-text'),
     toggleSidebarBtn: document.getElementById('toggle-sidebar-btn'),
-    ctaIconShow: document.getElementById('cta-icon-show'),
-    ctaIconHide: document.getElementById('cta-icon-hide'),
+    ctaIconOpen: document.getElementById('cta-icon-open'),
+    ctaIconCollapse: document.getElementById('cta-icon-collapse'),
     ctaLabel: document.getElementById('cta-label'),
     ctaPill: document.getElementById('cta-pill'),
-    modeAlwaysBtn: document.getElementById('mode-always-btn'),
     modeOnClickBtn: document.getElementById('mode-onclick-btn'),
-    layoutPushBtn: document.getElementById('layout-push-btn'),
-    layoutOverlayBtn: document.getElementById('layout-overlay-btn'),
-    layoutHint: document.getElementById('layout-hint'),
+    modeAlwaysBtn: document.getElementById('mode-always-btn'),
+    resetOrbPosBtn: document.getElementById('reset-orb-pos-btn'),
+    resetIconDefault: document.getElementById('reset-icon-default'),
+    resetIconDone: document.getElementById('reset-icon-done'),
+    resetOrbLabel: document.getElementById('reset-orb-label'),
     openOptionsBtn: document.getElementById('open-options-btn'),
   };
 
-  /** @type {{ supported: boolean, host: string, sidebarVisible: boolean, displayMode: 'always' | 'on-click', isPushMode: boolean, serverStatus: string, enabledTools: number, totalTools: number }} */
+  /** @type {{ supported: boolean, host: string, sidebarVisible: boolean, displayMode: 'always' | 'on-click', serverStatus: string, enabledTools: number, totalTools: number }} */
   let state = {
     supported: false,
     host: '',
     sidebarVisible: false,
-    displayMode: 'always',
-    isPushMode: true,
+    displayMode: 'on-click',
     serverStatus: 'standby',
     enabledTools: 0,
     totalTools: 0,
@@ -37,18 +38,20 @@
   /** @type {number | null} */
   let activeTabId = null;
   let busy = false;
+  /** @type {ReturnType<typeof setTimeout> | null} */
+  let resetFeedbackTimer = null;
 
   function normalizeDisplayMode(value) {
-    return value === 'on-click' ? 'on-click' : 'always';
+    return value === 'always' ? 'always' : 'on-click';
   }
 
   async function readStoredDisplayMode() {
     try {
-      if (!chrome?.storage?.local) return 'always';
+      if (!chrome?.storage?.local) return 'on-click';
       const data = await chrome.storage.local.get(STORAGE_KEY_DISPLAY_MODE);
       return normalizeDisplayMode(data?.[STORAGE_KEY_DISPLAY_MODE]);
     } catch {
-      return 'always';
+      return 'on-click';
     }
   }
 
@@ -101,7 +104,6 @@
       host: typeof response.host === 'string' ? response.host : '',
       sidebarVisible: Boolean(response.sidebarVisible),
       displayMode: normalizeDisplayMode(response.displayMode),
-      isPushMode: response.isPushMode !== false,
       serverStatus: typeof response.serverStatus === 'string' ? response.serverStatus : 'disconnected',
       enabledTools: typeof response.enabledTools === 'number' ? response.enabledTools : 0,
       totalTools: typeof response.totalTools === 'number' ? response.totalTools : 0,
@@ -144,46 +146,37 @@
       els.contextBar.classList.toggle('context-active', state.supported);
       els.contextBar.classList.toggle('context-inactive', !state.supported);
       if (state.supported) {
-        const visibilityLabel = state.sidebarVisible ? 'Đang hiện' : 'Đang ẩn';
-        els.contextText.textContent = state.host ? `${state.host} \u00b7 ${visibilityLabel}` : visibilityLabel;
+        const panelStateLabel = state.sidebarVisible ? 'Đang mở bảng' : 'Icon nổi';
+        els.contextText.textContent = state.host ? `${state.host} \u00b7 ${panelStateLabel}` : panelStateLabel;
       } else {
         els.contextText.textContent = 'Tab hiện tại chưa chạy extension';
       }
     }
 
-    // Primary Sidebar CTA
-    if (els.toggleSidebarBtn && els.ctaLabel && els.ctaPill && els.ctaIconShow && els.ctaIconHide) {
+    // Primary Panel / Floating Orb CTA
+    if (els.toggleSidebarBtn && els.ctaLabel && els.ctaPill && els.ctaIconOpen && els.ctaIconCollapse) {
       els.toggleSidebarBtn.disabled = !state.supported || busy;
       els.toggleSidebarBtn.classList.toggle('is-visible', state.supported && state.sidebarVisible);
       els.toggleSidebarBtn.setAttribute('aria-pressed', String(state.supported && state.sidebarVisible));
 
       if (state.supported && state.sidebarVisible) {
-        els.ctaLabel.textContent = 'Ẩn Sidebar';
-        els.ctaPill.textContent = 'ON';
-        els.ctaIconShow.classList.add('is-hidden');
-        els.ctaIconHide.classList.remove('is-hidden');
+        els.ctaLabel.textContent = 'Thu gọn về Icon nổi';
+        els.ctaPill.textContent = 'OPEN';
+        els.ctaIconOpen.classList.add('is-hidden');
+        els.ctaIconCollapse.classList.remove('is-hidden');
       } else {
-        els.ctaLabel.textContent = 'Hiện Sidebar';
-        els.ctaPill.textContent = state.supported ? 'OFF' : '--';
-        els.ctaIconShow.classList.remove('is-hidden');
-        els.ctaIconHide.classList.add('is-hidden');
+        els.ctaLabel.textContent = 'Mở bảng điều khiển';
+        els.ctaPill.textContent = state.supported ? 'ORB' : '--';
+        els.ctaIconOpen.classList.remove('is-hidden');
+        els.ctaIconCollapse.classList.add('is-hidden');
       }
     }
 
     // Persistent Display Mode segmented control (always enabled!)
-    if (els.modeAlwaysBtn && els.modeOnClickBtn) {
-      const isAlways = state.displayMode === 'always';
-      els.modeAlwaysBtn.setAttribute('aria-checked', String(isAlways));
-      els.modeOnClickBtn.setAttribute('aria-checked', String(!isAlways));
-    }
-
-    // Page Layout segmented control (tab-specific)
-    if (els.layoutPushBtn && els.layoutOverlayBtn && els.layoutHint) {
-      els.layoutPushBtn.disabled = !state.supported || busy;
-      els.layoutOverlayBtn.disabled = !state.supported || busy;
-      els.layoutPushBtn.setAttribute('aria-checked', String(state.isPushMode));
-      els.layoutOverlayBtn.setAttribute('aria-checked', String(!state.isPushMode));
-      els.layoutHint.textContent = state.isPushMode ? 'Đẩy gọn nội dung' : 'Nổi bên trên trang';
+    if (els.modeOnClickBtn && els.modeAlwaysBtn) {
+      const isOnClick = state.displayMode === 'on-click';
+      els.modeOnClickBtn.setAttribute('aria-checked', String(isOnClick));
+      els.modeAlwaysBtn.setAttribute('aria-checked', String(!isOnClick));
     }
   }
 
@@ -239,20 +232,33 @@
     }
   }
 
-  async function handleSetPushMode(enabled) {
-    if (!state.supported || busy) return;
-    busy = true;
-    state.isPushMode = Boolean(enabled);
-    render();
-
+  async function handleResetOrbPosition() {
     try {
-      const response = await sendToActiveTab({ type: 'mcp:popup-set-push-mode', enabled: Boolean(enabled) });
-      if (!applyTabState(response)) {
-        state.supported = false;
+      if (chrome?.storage?.local) {
+        await chrome.storage.local.remove(STORAGE_KEY_FLOATING_ORB_POS);
       }
-    } finally {
-      busy = false;
-      render();
+    } catch {
+      // Ignore storage errors if context is unavailable.
+    }
+
+    if (els.resetOrbPosBtn && els.resetOrbLabel && els.resetIconDefault && els.resetIconDone) {
+      els.resetOrbPosBtn.classList.add('is-done');
+      els.resetIconDefault.classList.add('is-hidden');
+      els.resetIconDone.classList.remove('is-hidden');
+      els.resetOrbLabel.textContent = 'Đã đặt lại';
+
+      if (resetFeedbackTimer !== null) {
+        clearTimeout(resetFeedbackTimer);
+      }
+      resetFeedbackTimer = setTimeout(() => {
+        resetFeedbackTimer = null;
+        els.resetOrbPosBtn?.classList.remove('is-done');
+        els.resetIconDefault?.classList.remove('is-hidden');
+        els.resetIconDone?.classList.add('is-hidden');
+        if (els.resetOrbLabel) {
+          els.resetOrbLabel.textContent = 'Đặt lại vị trí';
+        }
+      }, 1600);
     }
   }
 
@@ -280,10 +286,9 @@
 
   // Wire listeners (zero inline handlers for strict MV3 CSP)
   els.toggleSidebarBtn?.addEventListener('click', handleToggleSidebar);
-  els.modeAlwaysBtn?.addEventListener('click', () => handleSetDisplayMode('always'));
   els.modeOnClickBtn?.addEventListener('click', () => handleSetDisplayMode('on-click'));
-  els.layoutPushBtn?.addEventListener('click', () => handleSetPushMode(true));
-  els.layoutOverlayBtn?.addEventListener('click', () => handleSetPushMode(false));
+  els.modeAlwaysBtn?.addEventListener('click', () => handleSetDisplayMode('always'));
+  els.resetOrbPosBtn?.addEventListener('click', handleResetOrbPosition);
   els.openOptionsBtn?.addEventListener('click', handleOpenOptions);
 
   try {
