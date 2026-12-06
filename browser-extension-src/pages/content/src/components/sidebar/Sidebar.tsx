@@ -703,7 +703,7 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
         : 'disconnected';
 
   const panelPosition = useMemo(
-    () => computePanelPosition(orbPos.x, orbPos.y, 332, 540, viewport.vw, viewport.vh),
+    () => computePanelPosition(orbPos.x, orbPos.y, 348, 540, viewport.vw, viewport.vh),
     [orbPos.x, orbPos.y, viewport.vw, viewport.vh],
   );
 
@@ -759,7 +759,7 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
             transformOrigin: panelPosition.transformOrigin,
           }}
           role="dialog"
-          aria-label="SuperAssistant G">
+          aria-label="Supper Assistant GE">
           {/* Draggable 44px Compact Header */}
           <div
             className={cn('sidebar-header', isDragging && 'dragging')}
@@ -769,7 +769,7 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
             onPointerCancel={cancelDrag}>
             <div className="flex min-w-0 flex-1 items-center gap-2">
               {brandEmblem(18, 'mcp-emblem-header-grad')}
-              <span className="sidebar-wordmark">SuperAssistant G</span>
+              <span className="sidebar-wordmark">Supper Assistant GE</span>
               <button
                 type="button"
                 onClick={() => setShowServerDrawer(prev => !prev)}
@@ -1002,14 +1002,14 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
         }}
         aria-label={
           sidebarVisible
-            ? 'Thu gọn bảng điều khiển SuperAssistant G'
-            : `Mở bảng điều khiển SuperAssistant G (${getServerStatusLabel()})`
+            ? 'Thu gọn bảng điều khiển Supper Assistant GE'
+            : `Mở bảng điều khiển Supper Assistant GE (${getServerStatusLabel()})`
         }
         aria-expanded={sidebarVisible}
         title={
           sidebarVisible
             ? 'Bấm để thu gọn • Kéo để di chuyển'
-            : `SuperAssistant G (${getServerStatusLabel()}${effectiveStatus === 'connected' ? ` · ${availableTools.length} tools` : ''}) • Kéo để di chuyển`
+            : `Supper Assistant GE (${getServerStatusLabel()}${effectiveStatus === 'connected' ? ` · ${availableTools.length} tools` : ''}) • Kéo để di chuyển`
         }>
         {brandEmblem(20, 'mcp-emblem-orb-grad')}
         <span

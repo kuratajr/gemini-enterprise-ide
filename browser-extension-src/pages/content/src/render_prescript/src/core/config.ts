@@ -85,13 +85,13 @@ export const WEBSITE_CONFIGS: Array<{
     },
     {
       // Gemini Enterprise Business renders inside nested open Lit ShadowRoots; must precede
-      // the 'gemini' substring match. Keep function_result_selector empty so Lit-managed
-      // user query bubbles are never mutated.
+      // the 'gemini' substring match. Targets user-bubble `div.markdown-document` blocks and
+      // mounts collapsed pills via Lit-safe ShadowRoot siblings (never mutating Lit nodes).
       urlPattern: 'business.gemini.google',
       config: {
         targetSelectors: ['pre'],
         streamingContainerSelectors: ['pre'],
-        function_result_selector: [],
+        function_result_selector: ['div.markdown-document'],
       },
     },
     {

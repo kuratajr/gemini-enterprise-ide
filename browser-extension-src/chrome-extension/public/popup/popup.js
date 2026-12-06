@@ -176,7 +176,7 @@
         const panelStateLabel = state.sidebarVisible ? 'Đang mở bảng' : 'Icon nổi';
         els.contextText.textContent = state.host ? `${state.host} \u00b7 ${panelStateLabel}` : panelStateLabel;
       } else {
-        els.contextText.textContent = 'Tab hiện tại chưa chạy extension';
+        els.contextText.textContent = 'Chỉ hoạt động trên business.gemini.google';
       }
     }
 

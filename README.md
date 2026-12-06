@@ -1,6 +1,6 @@
 # Gemini Enterprise IDE
 
-Trọn gói **All-in-One** kết nối **VS Code** trực tiếp tới **Gemini Enterprise (`https://business.gemini.google`)** — không cần Node.js, không cần `npx`, không cần mở terminal, không cần file `mcp-config.json`.
+Trọn gói **All-in-One** kết nối **VS Code** trực tiếp tới **Gemini Enterprise (`https://business.gemini.google`)** với browser extension **`Supper Assistant GE`** (chỉ chạy duy nhất trên `business.gemini.google`, không ảnh hưởng các trang web khác) — không cần Node.js, không cần `npx`, không cần mở terminal, không cần file `mcp-config.json`.
 
 > **All-in-One VS Code + Browser Bridge for Gemini Enterprise (`business.gemini.google`)** — zero Node.js runtime setup, zero terminal proxy windows, zero manual repo configuration.
 
@@ -29,7 +29,7 @@ $env:GEMINI_IDE_UNINSTALL='1'; irm https://raw.githubusercontent.com/kuratajr/ge
 
 | Biến môi trường | Mặc định | Mô tả |
 | --- | --- | --- |
-| `GEMINI_IDE_VERSION` | `latest` | Phiên bản release cần cài (ví dụ `v0.2.3` hoặc `latest`). |
+| `GEMINI_IDE_VERSION` | `latest` | Phiên bản release cần cài (ví dụ `v0.2.5` hoặc `latest`). |
 | `GEMINI_IDE_NO_OPEN_BROWSER` | `0` | Đặt `1` để không tự mở `edge://extensions/` và Explorer sau khi cài. |
 | `GEMINI_IDE_UNINSTALL` | `0` | Đặt `1` để gỡ cài đặt VS Code extension và thư mục dữ liệu cục bộ. |
 | `GEMINI_IDE_DRY_RUN` | `0` | Đặt `1` để tải về, xác thực SHA256 và giải nén kiểm thử mà không thay đổi máy. |
@@ -38,7 +38,12 @@ $env:GEMINI_IDE_UNINSTALL='1'; irm https://raw.githubusercontent.com/kuratajr/ge
 
 ---
 
-## Tính năng nổi bật (Highlights — v0.2.3)
+## Tính năng nổi bật (Highlights — v0.2.5)
+
+- **Browser Extension `Supper Assistant GE` — phạm vi độc quyền `business.gemini.google`:**
+  Chỉ cấp quyền và inject duy nhất trên `https://business.gemini.google` (cùng loopback `localhost` / `127.0.0.1` / `[::1]` cho MCP Hub), hoàn toàn không chạy trên GitHub, X, ChatGPT hay các tab khác.
+- **Luxury Collapsible `<function_result>` & System Prompt Pills (`business.gemini.google`):**
+  Tự động thu gọn `<function_result>`, `[SuperAssistant tools ...]` và `[MCP SuperAssistant reminder]` trong tin nhắn người dùng thành pill **Obsidian Glass** gọn sạch kèm tóm tắt kết quả (giữ nguyên câu hỏi của bạn hiển thị rõ ràng, bấm để mở xem đầy đủ JSON/text, hoàn toàn không phá DOM của Lit).
 
 - **Kết nối `localhost:3006` không vướng CORS / Private Network Access:**
   Embedded MCP SSE Hub lắng nghe dual-stack loopback (`127.0.0.1:3006` + `[::1]:3006`), hỗ trợ đầy đủ CORS preflight (`mcp-protocol-version`, `Access-Control-Allow-Private-Network`), và browser extension cấp sẵn host permission cho `http://localhost/*`, `http://127.0.0.1/*`, `http://[::1]/*` — kết nối ngay không cần Node.js hay proxy ngoài.
@@ -67,7 +72,7 @@ $env:GEMINI_IDE_UNINSTALL='1'; irm https://raw.githubusercontent.com/kuratajr/ge
 .
 ├── install.ps1                 # One-line irm installer / updater / uninstaller (SHA256-verified)
 ├── vscode-extension/           # All-in-One VS Code Extension + embedded dual-stack MCP SSE Hub (.vsix)
-├── browser-extension-src/      # Edge/Chrome MV3 Extension (Shadow DOM + Floating Orb + Obsidian Glass UI)
+├── browser-extension-src/      # Supper Assistant GE MV3 Extension (scoped strictly to business.gemini.google)
 ├── packaging/                  # Install.bat, Install.ps1, build-team-bundle.ps1, quick guide
 ├── LICENSE                     # GPL-3.0-or-later
 ├── LICENSE-UPSTREAM-MIT        # Upstream MIT license

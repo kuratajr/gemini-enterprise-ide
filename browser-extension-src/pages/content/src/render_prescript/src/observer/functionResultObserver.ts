@@ -1,6 +1,13 @@
 import { CONFIG } from '../core/config';
 import { renderFunctionResult, processedResultElements } from '../renderer/functionResult';
 import { createLogger } from '@extension/shared/lib/logger';
+import {
+  createDeepShadowObserver,
+  isGeminiBusinessHost,
+  isInsideGeminiBusinessUserMessage,
+  querySelectorAllSiteAware,
+  type DeepShadowObserverHandle,
+} from '../../../utils/shadowDomTraversal';
 
 // State for processing and observers
 
@@ -8,6 +15,35 @@ const logger = createLogger('FunctionResultObserver');
 
 const isProcessing = false;
 let functionResultObserver: MutationObserver | null = null;
+let deepFunctionResultObserver: DeepShadowObserverHandle | null = null;
+
+const isOwnResultNode = (node: Node | null): boolean => {
+  let cur: Node | null = node;
+  while (cur) {
+    if (cur.nodeType === Node.ELEMENT_NODE) {
+      const el = cur as Element;
+      if (
+        el.classList.contains('mcp-result-mount') ||
+        el.classList.contains('function-block') ||
+        el.getAttribute('data-mcp-renderer-styles') === 'true'
+      ) {
+        return true;
+      }
+    }
+    cur = cur.parentNode;
+  }
+  return false;
+};
+
+const hasFunctionResultOrSystemMarker = (text: string): boolean =>
+  text.includes('<function_result') ||
+  text.includes('</function_result>') ||
+  text.includes('[MCP SuperAssistant reminder]') ||
+  text.includes('<system>') ||
+  text.includes('</system>') ||
+  text.includes('<SYSTEM>') ||
+  text.includes('</SYSTEM>') ||
+  text.includes('[SuperAssistant tools');
 
 /**
  * Process all function results in the document
@@ -58,6 +94,30 @@ export const checkForUnprocessedFunctionResults = (): number => {
 const getTargetElements = (): HTMLElement[] => {
   if (!CONFIG.function_result_selector || CONFIG.function_result_selector.length === 0) {
     return [];
+  }
+
+  if (isGeminiBusinessHost()) {
+    const elements: HTMLElement[] = [];
+    const seen = new Set<HTMLElement>();
+    for (const selector of CONFIG.function_result_selector) {
+      try {
+        const matches = querySelectorAllSiteAware<HTMLElement>(selector);
+        for (const match of matches) {
+          if (
+            match instanceof HTMLElement &&
+            !seen.has(match) &&
+            !match.closest('.mcp-result-mount, .function-block') &&
+            isInsideGeminiBusinessUserMessage(match)
+          ) {
+            seen.add(match);
+            elements.push(match);
+          }
+        }
+      } catch (e) {
+        logger.error(`Invalid selector: ${selector}`, e);
+      }
+    }
+    return elements;
   }
 
   const elements: HTMLElement[] = [];
@@ -199,7 +259,7 @@ export const startFunctionResultMonitoring = (): void => {
     return;
   }
 
-  if (functionResultObserver) {
+  if (functionResultObserver || deepFunctionResultObserver) {
     stopFunctionResultMonitoring();
   }
 
@@ -210,15 +270,30 @@ export const startFunctionResultMonitoring = (): void => {
   // Initial processing
   processFunctionResults();
 
-  // Create a new mutation observer
-  functionResultObserver = new MutationObserver(mutations => {
+  const onGeminiBusiness = isGeminiBusinessHost();
+
+  const handleMutations = (mutations: MutationRecord[]): void => {
+    // Microtask ShadowRoot discovery notification from createDeepShadowObserver
+    if (onGeminiBusiness && mutations.length === 0) {
+      handleDomChanges();
+      return;
+    }
+
     let shouldProcess = false;
     let potentialFunctionResult = false;
 
     // Check if any mutation might contain a function result
     for (const mutation of mutations) {
+      if (onGeminiBusiness && isOwnResultNode(mutation.target)) {
+        continue;
+      }
+
       if (mutation.type === 'childList') {
         for (const node of Array.from(mutation.addedNodes)) {
+          if (onGeminiBusiness && isOwnResultNode(node)) {
+            continue;
+          }
+
           if (node.nodeType === Node.ELEMENT_NODE) {
             const element = node as Element;
 
@@ -233,9 +308,8 @@ export const startFunctionResultMonitoring = (): void => {
             const text = element.textContent || '';
             if (
               CONFIG.function_result_selector?.some(matchesOrContains) ||
-              text.includes('<function_result') ||
-              text.includes('</function_result>') ||
-              text.includes('[MCP SuperAssistant reminder]')
+              hasFunctionResultOrSystemMarker(text) ||
+              (onGeminiBusiness && (element.tagName.includes('-') || element.shadowRoot !== null))
             ) {
               potentialFunctionResult = true;
               shouldProcess = true;
@@ -244,11 +318,7 @@ export const startFunctionResultMonitoring = (): void => {
           } else if (node.nodeType === Node.TEXT_NODE) {
             // Also check text nodes for function result patterns
             const textContent = node.textContent || '';
-            if (
-              textContent.includes('<function_result') ||
-              textContent.includes('</function_result>') ||
-              textContent.includes('[MCP SuperAssistant reminder]')
-            ) {
+            if (hasFunctionResultOrSystemMarker(textContent)) {
               potentialFunctionResult = true;
               shouldProcess = true;
               break;
@@ -258,11 +328,7 @@ export const startFunctionResultMonitoring = (): void => {
       } else if (mutation.type === 'characterData') {
         // Check if the characterData mutation might be adding function result content
         const textContent = mutation.target.textContent || '';
-        if (
-          textContent.includes('<function_result') ||
-          textContent.includes('</function_result>') ||
-          textContent.includes('[MCP SuperAssistant reminder]')
-        ) {
+        if (hasFunctionResultOrSystemMarker(textContent)) {
           potentialFunctionResult = true;
           shouldProcess = true;
         }
@@ -277,14 +343,25 @@ export const startFunctionResultMonitoring = (): void => {
       }
       handleDomChanges();
     }
-  });
+  };
 
-  // Configure the observer to watch for changes to the document
-  functionResultObserver.observe(document.body, {
-    childList: true,
-    subtree: true,
-    characterData: true,
-  });
+  if (onGeminiBusiness) {
+    deepFunctionResultObserver = createDeepShadowObserver(handleMutations, document.body, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+    });
+  } else {
+    // Create a new mutation observer for standard Light-DOM hosts
+    functionResultObserver = new MutationObserver(handleMutations);
+
+    // Configure the observer to watch for changes to the document
+    functionResultObserver.observe(document.body, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+    });
+  }
 
   if (CONFIG.debug) {
     logger.debug('Function result monitoring started');
@@ -295,13 +372,19 @@ export const startFunctionResultMonitoring = (): void => {
  * Stop direct monitoring of content for function results
  */
 export const stopFunctionResultMonitoring = (): void => {
+  let stopped = false;
   if (functionResultObserver) {
     functionResultObserver.disconnect();
     functionResultObserver = null;
-
-    if (CONFIG.debug) {
-      logger.debug('Function result monitoring stopped');
-    }
+    stopped = true;
+  }
+  if (deepFunctionResultObserver) {
+    deepFunctionResultObserver.disconnect();
+    deepFunctionResultObserver = null;
+    stopped = true;
+  }
+  if (stopped && CONFIG.debug) {
+    logger.debug('Function result monitoring stopped');
   }
 };
 

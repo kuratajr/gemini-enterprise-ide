@@ -5,6 +5,7 @@ import { useUIStore } from '../stores/ui.store';
 import { useConnectionStore } from '../stores/connection.store';
 import { useToolStore } from '../stores/tool.store';
 import { isGeminiUsageLocation } from '../utils/gemini-usage';
+import { GEMINI_BUSINESS_HOST, isGeminiBusinessHost } from '../utils/shadowDomTraversal';
 import { createLogger } from '@extension/shared/lib/logger';
 
 const logger = createLogger('SidebarPlugin');
@@ -75,7 +76,7 @@ export async function setSidebarDisplayMode(mode: SidebarDisplayMode): Promise<S
 export class SidebarPlugin implements AdapterPlugin {
   readonly name = 'sidebar-plugin';
   readonly version = '1.0.0';
-  readonly hostnames = [/.*/];
+  readonly hostnames = [GEMINI_BUSINESS_HOST];
   readonly capabilities: AdapterCapability[] = ['dom-manipulation'];
 
   private context: PluginContext | null = null;
@@ -99,16 +100,12 @@ export class SidebarPlugin implements AdapterPlugin {
       return;
     }
 
-    const hostname = window.location.hostname;
-    const pathname = window.location.pathname;
-
-    if (hostname === 'github.com' || hostname.endsWith('.github.com')) {
-      if (!pathname.startsWith('/copilot')) {
-        logger.debug(`Skipping activation on GitHub page: ${pathname}`);
-        return;
-      }
+    if (!isGeminiBusinessHost()) {
+      logger.debug(`Skipping sidebar activation on unsupported host: ${window.location.hostname}`);
+      return;
     }
 
+    const pathname = window.location.pathname;
     logger.debug('Activating sidebar plugin...');
 
     if (isGeminiUsageLocation()) {
@@ -209,7 +206,7 @@ export class SidebarPlugin implements AdapterPlugin {
   }
 
   isSupported(): boolean {
-    return true;
+    return isGeminiBusinessHost();
   }
 
   getStatus(): 'active' | 'inactive' | 'error' | 'initializing' | 'disabled' | 'pending' {
@@ -230,6 +227,11 @@ export class SidebarPlugin implements AdapterPlugin {
    * Open the Compact Floating Panel (or mount only the Floating Orb when `!force` and `mode === 'on-click'`).
    */
   async showSidebar(force: boolean = false): Promise<void> {
+    if (!isGeminiBusinessHost()) {
+      logger.debug(`Ignoring sidebar show request on unsupported host: ${window.location.hostname}`);
+      return;
+    }
+
     if (isGeminiUsageLocation()) {
       this.suspendForUsageRoute();
       logger.debug('Ignoring sidebar show request on Gemini Usage page');
@@ -362,6 +364,10 @@ export class SidebarPlugin implements AdapterPlugin {
   }
 
   private async initializeSidebarManager(): Promise<void> {
+    if (!isGeminiBusinessHost()) {
+      return;
+    }
+
     if (this.sidebarManager) {
       return;
     }
@@ -405,6 +411,15 @@ export class SidebarPlugin implements AdapterPlugin {
     // 1. Listen for site changes to reinitialize sidebar manager
     const unsubscribeSiteChange = this.context.eventBus.on('app:site-changed', async data => {
       logger.debug(`Site changed to: ${data.hostname}`);
+
+      if (!isGeminiBusinessHost()) {
+        this.isShowingSidebar = false;
+        if (this.sidebarManager) {
+          this.sidebarManager.destroy();
+          this.sidebarManager = null;
+        }
+        return;
+      }
 
       if (isGeminiUsageLocation()) {
         this.suspendForUsageRoute();
@@ -456,6 +471,11 @@ export class SidebarPlugin implements AdapterPlugin {
           msgType !== 'mcp:popup-set-push-mode'
         ) {
           return undefined;
+        }
+
+        if (!isGeminiBusinessHost()) {
+          sendResponse({ supported: false, host: window.location.hostname });
+          return false;
         }
 
         const handleAsync = async (): Promise<SidebarPopupState> => {
@@ -545,7 +565,7 @@ export class SidebarPlugin implements AdapterPlugin {
         }
         this.displayMode = nextMode;
 
-        if (!this.isActive || this.isSuspendedForUsage) {
+        if (!this.isActive || this.isSuspendedForUsage || !isGeminiBusinessHost()) {
           return;
         }
 
@@ -572,6 +592,10 @@ export class SidebarPlugin implements AdapterPlugin {
   onPageChanged?(url: string, oldUrl?: string): void {
     logger.debug(`Page changed from ${oldUrl} to ${url}`);
 
+    if (!isGeminiBusinessHost()) {
+      return;
+    }
+
     if (this.isActive && oldUrl && new URL(url).hostname !== new URL(oldUrl).hostname) {
       this.initializeSidebarManager()
         .then(() => this.showSidebar(false))
@@ -583,6 +607,10 @@ export class SidebarPlugin implements AdapterPlugin {
 
   onHostChanged?(newHost: string, oldHost?: string): void {
     logger.debug(`Host changed from ${oldHost} to ${newHost}`);
+
+    if (!isGeminiBusinessHost()) {
+      return;
+    }
 
     if (this.isActive) {
       this.initializeSidebarManager()

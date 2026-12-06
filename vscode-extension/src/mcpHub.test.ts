@@ -583,7 +583,7 @@ test('dual-stack loopback: /health and /sse work on 127.0.0.1, localhost, and [:
       clientInfo: { name: 'dual-stack-localhost-client', version: '1.0.0' },
     });
     assert.equal((localhostInit.serverInfo as { name: string; version: string }).name, 'gemini-enterprise-ide');
-    assert.equal((localhostInit.serverInfo as { name: string; version: string }).version, '0.2.4');
+    assert.equal((localhostInit.serverInfo as { name: string; version: string }).version, '0.2.5');
     localhostClient.close();
     localhostClient = null;
 
@@ -596,7 +596,7 @@ test('dual-stack loopback: /health and /sse work on 127.0.0.1, localhost, and [:
         clientInfo: { name: 'dual-stack-ipv6-client', version: '1.0.0' },
       });
       assert.equal((ipv6Init.serverInfo as { name: string; version: string }).name, 'gemini-enterprise-ide');
-      assert.equal((ipv6Init.serverInfo as { name: string; version: string }).version, '0.2.4');
+      assert.equal((ipv6Init.serverInfo as { name: string; version: string }).version, '0.2.5');
       ipv6Client.close();
       ipv6Client = null;
     }

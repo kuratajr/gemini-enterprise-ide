@@ -2,6 +2,8 @@ import { CONFIG } from '../core/config';
 import { rememberAistudioRenderedChunk } from '../provenance/aistudioTurnGate';
 import { isGeminiHost } from '../provenance/geminiTurnGate';
 import { applyThemeClass } from '../utils/themeDetector';
+import { ensureRendererStylesInRoot } from './styles';
+import { isGeminiBusinessHost, isInsideGeminiBusinessUserMessage } from '../../../utils/shadowDomTraversal';
 import { createLogger } from '@extension/shared/lib/logger';
 import { bindI18nDomSync, setI18nAttr, setI18nText, type MessageKey } from '@extension/shared';
 
@@ -25,7 +27,219 @@ interface ExpandableConfig {
   expandTitleKey: MessageKey;
   collapseTitleKey: MessageKey;
   callId?: string;
+  summaryBadge?: string;
+  statusVariant?: 'success' | 'error' | 'info';
 }
+
+const BLOCK_LINE_TAGS = new Set([
+  'P',
+  'DIV',
+  'LI',
+  'PRE',
+  'BLOCKQUOTE',
+  'H1',
+  'H2',
+  'H3',
+  'H4',
+  'H5',
+  'H6',
+  'TR',
+]);
+
+/**
+ * Walk `<p>`, `<br>`, `<hr>`, and other block elements to reconstruct newlines that
+ * `ucs-fast-markdown` on business.gemini.google omits between sibling `<p>` elements.
+ */
+const readBlockTextPreservingLines = (node: Node): string => {
+  if (node.nodeType === Node.TEXT_NODE) {
+    return node.nodeValue ?? '';
+  }
+  if (node.nodeType !== Node.ELEMENT_NODE) {
+    return '';
+  }
+  const el = node as Element;
+  const tag = el.tagName;
+  if (tag === 'BR') return '\n';
+  if (tag === 'HR') return '\n---\n';
+  if (el.childNodes.length === 0) return el.textContent ?? '';
+
+  let out = '';
+  let prevWasBlock = false;
+  for (let i = 0; i < el.childNodes.length; i++) {
+    const child = el.childNodes[i];
+    const isBlock = child.nodeType === Node.ELEMENT_NODE && BLOCK_LINE_TAGS.has((child as Element).tagName);
+    const childText = readBlockTextPreservingLines(child);
+    if (childText.length === 0) continue;
+
+    if ((isBlock || prevWasBlock) && out.length > 0 && !out.endsWith('\n') && !childText.startsWith('\n')) {
+      out += '\n';
+    }
+    out += childText;
+    prevWasBlock = isBlock;
+  }
+  return out;
+};
+
+const truncateSummary = (text: string, maxLen = 48): string => {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (clean.length <= maxLen) return clean;
+  return clean.slice(0, maxLen - 1).trimEnd() + '…';
+};
+
+const formatCompactBytes = (bytes: number): string => {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${bytes} B`;
+};
+
+const extractPathBasename = (rawPath: string): string => {
+  const parts = rawPath.split(/[\\/]+/).filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1] : rawPath;
+};
+
+const unwrapResultPayload = (body: string): { parsed: unknown; isErrorEnvelope: boolean; textFallback: string } => {
+  try {
+    const parsed = JSON.parse(body);
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      !Array.isArray(parsed) &&
+      Array.isArray((parsed as Record<string, unknown>).content)
+    ) {
+      const record = parsed as Record<string, unknown>;
+      const isErrorEnvelope = record.isError === true;
+      const firstTextItem = (record.content as Array<Record<string, unknown>>).find(
+        item => item && item.type === 'text' && typeof item.text === 'string',
+      );
+      if (firstTextItem && typeof firstTextItem.text === 'string') {
+        const innerText = firstTextItem.text.trim();
+        try {
+          return { parsed: JSON.parse(innerText), isErrorEnvelope, textFallback: innerText };
+        } catch {
+          return { parsed: null, isErrorEnvelope, textFallback: innerText };
+        }
+      }
+      return { parsed, isErrorEnvelope, textFallback: body };
+    }
+    return { parsed, isErrorEnvelope: false, textFallback: body };
+  } catch {
+    return { parsed: null, isErrorEnvelope: false, textFallback: body };
+  }
+};
+
+const isResultError = (body: string): boolean => {
+  const { parsed, isErrorEnvelope, textFallback } = unwrapResultPayload(body);
+  if (isErrorEnvelope) return true;
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    const obj = parsed as Record<string, unknown>;
+    if (obj.ok === false || obj.isError === true) return true;
+    if (typeof obj.error === 'string' && obj.error.trim().length > 0) return true;
+  }
+  return /^\s*(?:error|failed)\s*:/i.test(textFallback);
+};
+
+const summarizeFunctionResults = (
+  results: Array<{ callId?: string; body: string }>,
+): { summary: string; status: 'success' | 'error' } => {
+  if (results.length > 1) {
+    const errorCount = results.filter(r => isResultError(r.body)).length;
+    if (errorCount > 0) {
+      return {
+        summary: truncateSummary(`${results.length} results · ${errorCount} error${errorCount === 1 ? '' : 's'}`),
+        status: 'error',
+      };
+    }
+    return {
+      summary: truncateSummary(`${results.length} results`),
+      status: 'success',
+    };
+  }
+
+  const body = results[0]?.body ?? '';
+  const { parsed, isErrorEnvelope, textFallback } = unwrapResultPayload(body);
+
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    const obj = parsed as Record<string, unknown>;
+    const hasError =
+      isErrorEnvelope ||
+      obj.ok === false ||
+      obj.isError === true ||
+      (typeof obj.error === 'string' && obj.error.trim().length > 0);
+
+    if (hasError) {
+      const detail =
+        typeof obj.error === 'string' && obj.error.trim()
+          ? obj.error.trim()
+          : typeof obj.message === 'string' && obj.message.trim()
+            ? obj.message.trim()
+            : '';
+      return {
+        summary: truncateSummary(detail ? `error · ${detail}` : 'error'),
+        status: 'error',
+      };
+    }
+
+    const parts: string[] = [];
+    if (obj.ok === true) {
+      parts.push('ok');
+    }
+
+    const pathVal = obj.path ?? obj.filePath ?? obj.file ?? obj.filename;
+    if (typeof pathVal === 'string' && pathVal.trim().length > 0) {
+      parts.push(extractPathBasename(pathVal.trim()));
+    } else if (Array.isArray(obj.files)) {
+      parts.push(`${obj.files.length} files`);
+    } else if (Array.isArray(obj.matches)) {
+      parts.push(`${obj.matches.length} matches`);
+    } else if (Array.isArray(obj.diagnostics)) {
+      parts.push(`${obj.diagnostics.length} diagnostics`);
+    } else if (Array.isArray(obj.entries)) {
+      parts.push(`${obj.entries.length} entries`);
+    } else if (Array.isArray(obj.items)) {
+      parts.push(`${obj.items.length} items`);
+    } else if (Array.isArray(obj.liveInstances)) {
+      parts.push(`${obj.liveInstances.length} workspaces`);
+    }
+
+    const linesVal = typeof obj.lines === 'number' ? obj.lines : typeof obj.lineCount === 'number' ? obj.lineCount : null;
+    if (linesVal !== null && Number.isFinite(linesVal)) {
+      parts.push(`${linesVal} lines`);
+    } else if (typeof obj.bytesWritten === 'number' && Number.isFinite(obj.bytesWritten)) {
+      parts.push(formatCompactBytes(obj.bytesWritten));
+    }
+
+    if (parts.length === 0) {
+      parts.push(formatCompactBytes(body.length));
+    }
+    return {
+      summary: truncateSummary(parts.join(' · ')),
+      status: 'success',
+    };
+  }
+
+  if (Array.isArray(parsed)) {
+    return {
+      summary: truncateSummary(`${parsed.length} items`),
+      status: isErrorEnvelope ? 'error' : 'success',
+    };
+  }
+
+  if (isErrorEnvelope || /^\s*(?:error|failed)\s*:/i.test(textFallback)) {
+    const firstLine = textFallback.split(/\r?\n/)[0]?.trim() || 'error';
+    return {
+      summary: truncateSummary(firstLine),
+      status: 'error',
+    };
+  }
+
+  const lineCount = textFallback ? textFallback.split(/\r?\n/).length : 0;
+  const sizeLabel = formatCompactBytes(textFallback.length);
+  return {
+    summary: truncateSummary(lineCount > 1 ? `${lineCount} lines · ${sizeLabel}` : sizeLabel),
+    status: 'success',
+  };
+};
 
 /**
  * Creates a themed content area with consistent styling
@@ -70,10 +284,25 @@ const createExpandableHeader = (
   const leftSection = document.createElement('div');
   leftSection.className = 'function-name-left';
 
+  if (config.statusVariant) {
+    const dot = document.createElement('span');
+    dot.className = `result-pill-dot result-pill-dot--${config.statusVariant}`;
+    dot.setAttribute('aria-hidden', 'true');
+    leftSection.appendChild(dot);
+  }
+
   const nameText = document.createElement('div');
   nameText.className = 'function-name-text';
   setI18nText(nameText, config.headerKey);
   leftSection.appendChild(nameText);
+
+  if (config.summaryBadge) {
+    const summaryBadge = document.createElement('span');
+    summaryBadge.className = 'result-summary-badge';
+    summaryBadge.textContent = config.summaryBadge;
+    summaryBadge.title = config.summaryBadge;
+    leftSection.appendChild(summaryBadge);
+  }
 
   // Create right section
   const rightSection = document.createElement('div');
@@ -191,6 +420,30 @@ const replaceBlockContent = (block: HTMLElement, newContent: HTMLElement): void 
 };
 
 /**
+ * Lit-safe Shadow DOM mount for business.gemini.google (`ucs-fast-markdown`):
+ * appends `.mcp-result-mount` as a ShadowRoot sibling and hides Lit's `div.markdown-document`
+ * via host attribute CSS so Lit's child parts and comment markers are never mutated.
+ * Falls back to `replaceBlockContent` on all other hosts.
+ */
+const mountResultForBlock = (block: HTMLElement, newContent: HTMLElement): void => {
+  if (isGeminiBusinessHost()) {
+    const root = block.getRootNode();
+    if (root instanceof ShadowRoot && root.host?.tagName === 'UCS-FAST-MARKDOWN') {
+      const host = root.host as HTMLElement;
+      ensureRendererStylesInRoot(root);
+      root.querySelectorAll('.mcp-result-mount').forEach(existing => existing.remove());
+      const mount = document.createElement('div');
+      mount.className = 'mcp-result-mount';
+      mount.appendChild(newContent);
+      root.appendChild(mount);
+      host.setAttribute('data-mcp-result-collapsed', 'true');
+      return;
+    }
+  }
+  replaceBlockContent(block, newContent);
+};
+
+/**
  * Renders a system message box
  *
  * @param block HTML element to render the system message in
@@ -205,6 +458,36 @@ const renderSystemMessageBox = (block: HTMLElement, content: string, isReminder 
     // Create container
     const systemContainer = createCardContainer('function-block system-message-container', blockId);
 
+    // Chip flush sends "<user text>\n\n---\n<instructions/context>"; Markdown hosts may turn `---` into <hr>
+    // (absent from textContent), so fall back to splitting directly at the instructions/reminder header.
+    const sysIdx = content.search(
+      /\[SuperAssistant tools|\[MCP SuperAssistant reminder\]|\[(?:MCP )?SuperAssistant browser tools|<system>/i,
+    );
+    const sep = sysIdx < 0 ? content.indexOf('\n---\n') : content.lastIndexOf('\n---\n', sysIdx);
+    const splitIdx = sep >= 0 ? sep : sysIdx;
+    let userText = splitIdx > 0 ? content.slice(0, splitIdx).trim() : '';
+    let systemBody =
+      sep >= 0
+        ? content.slice(sep + 5).trim()
+        : sysIdx > 0
+          ? content.slice(sysIdx).trim()
+          : content;
+
+    // When autoInjectFirstTurn or MCP -> Insert prepends `[SuperAssistant tools ... </system>\n\n<user question>`,
+    // splitIdx is 0; extract any trailing user prompt after the closing </system> tag so it stays visible.
+    if (!userText) {
+      const closeMatches = Array.from(systemBody.matchAll(/<\/system>/gi));
+      if (closeMatches.length > 0) {
+        const lastClose = closeMatches[closeMatches.length - 1];
+        const closeEnd = (lastClose.index ?? 0) + lastClose[0].length;
+        const trailing = systemBody.slice(closeEnd).trim();
+        if (trailing.length > 0) {
+          userText = trailing;
+          systemBody = systemBody.slice(0, closeEnd).trim();
+        }
+      }
+    }
+
     // Create header and expand button
     const config: ExpandableConfig = {
       blockId,
@@ -212,6 +495,8 @@ const renderSystemMessageBox = (block: HTMLElement, content: string, isReminder 
       headerKey: isReminder ? 'chips.mcpReminder' : 'card.systemContextTitle',
       expandTitleKey: 'card.expandSystemMsg',
       collapseTitleKey: 'card.collapseSystemMsg',
+      summaryBadge: formatCompactBytes(systemBody.length),
+      statusVariant: 'info',
     };
 
     const { header, expandButton } = createExpandableHeader(config);
@@ -225,20 +510,7 @@ const renderSystemMessageBox = (block: HTMLElement, content: string, isReminder 
     contentArea.style.overflowWrap = 'break-word';
     contentArea.style.fontFamily =
       'var(--font-system), -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
-    // Chip flush sends "<user text>\n\n---\n<instructions/context>"; Markdown hosts may turn `---` into <hr>
-    // (absent from textContent), so fall back to splitting directly at the instructions/reminder header.
-    const sysIdx = content.search(
-      /\[SuperAssistant tools|\[MCP SuperAssistant reminder\]|\[(?:MCP )?SuperAssistant browser tools|<system>/i,
-    );
-    const sep = sysIdx < 0 ? content.indexOf('\n---\n') : content.lastIndexOf('\n---\n', sysIdx);
-    const splitIdx = sep >= 0 ? sep : sysIdx;
-    const userText = splitIdx > 0 ? content.slice(0, splitIdx).trim() : '';
-    contentArea.textContent =
-      sep >= 0
-        ? content.slice(sep + 5).trim()
-        : sysIdx > 0
-          ? content.slice(sysIdx).trim()
-          : content;
+    contentArea.textContent = systemBody;
     expandableContent.appendChild(contentArea);
 
     // Setup expand/collapse functionality
@@ -254,13 +526,14 @@ const renderSystemMessageBox = (block: HTMLElement, content: string, isReminder 
     }
     if (userText) {
       const wrapper = document.createElement('div');
+      wrapper.className = 'system-message-wrapper';
       const text = document.createElement('div');
       text.className = 'system-message-user-text';
       text.textContent = userText;
       wrapper.append(text, systemContainer);
-      replaceBlockContent(block, wrapper);
+      mountResultForBlock(block, wrapper);
     } else {
-      replaceBlockContent(block, systemContainer);
+      mountResultForBlock(block, systemContainer);
     }
   } catch (e) {
     logger.error('[renderSystemMessageBox] Error rendering system message:', e);
@@ -454,21 +727,32 @@ export const renderFunctionResult = (block: HTMLElement, isProcessingRef: { curr
       return false;
     }
 
-    // Mark as processed to avoid duplicate processing
-    processedResultElements.add(block);
+    // On business.gemini.google, never touch assistant markdown blocks.
+    if (isGeminiBusinessHost() && !isInsideGeminiBusinessUserMessage(block)) {
+      return false;
+    }
 
-    let content = block.textContent || '';
+    let content = isGeminiBusinessHost() ? readBlockTextPreservingLines(block) : (block.textContent || '');
+    const trimmedContent = content.trim();
+    if (trimmedContent.length === 0) {
+      // Do not permanently mark empty/hydrating user bubbles as processed.
+      return false;
+    }
 
     // Check if it contains MCP SuperAssistant system message or reminder tags
+    // (skip when the message itself starts with <function_result> so tool outputs
+    // containing literal `<system>` source code are never misclassified as system context).
+    const startsWithFunctionResult = /^<function_result\b/i.test(trimmedContent);
     const isSystemContext =
       content.includes('<SYSTEM>') ||
       content.includes('</SYSTEM>') ||
       content.includes('<system>') ||
-      content.includes('</system>');
+      content.includes('</system>') ||
+      content.includes('[SuperAssistant tools');
     const isReminder = content.includes('[MCP SuperAssistant reminder]');
-    if (isSystemContext || isReminder) {
-      const systemContent = content.trim();
-      renderSystemMessageBox(block, systemContent, !isSystemContext && isReminder);
+    if (!startsWithFunctionResult && (isSystemContext || isReminder)) {
+      processedResultElements.add(block);
+      renderSystemMessageBox(block, trimmedContent, !isSystemContext && isReminder);
       return true;
     }
 
@@ -476,21 +760,30 @@ export const renderFunctionResult = (block: HTMLElement, isProcessingRef: { curr
     if (isGeminiHost() && block.matches('div.query-content') && FUNCTION_RESULT_PAIR_RE.test(content)) {
       content = readGeminiResultText(block, block);
     }
-    const results = Array.from(content.matchAll(/<function_result\b([^>]*)>([\s\S]*?)<\/function_result>/g),
+    const results = Array.from(
+      content.matchAll(/<function_result\b([^>]*)>([\s\S]*?)<\/function_result>/g),
       ([, attributes, body]) => ({
         callId: /\bcall_id="([^"]*)"/.exec(attributes)?.[1],
         body: body.trim(),
       }),
     );
     if (results.length === 0) {
+      if (!content.includes('<function_result')) {
+        processedResultElements.add(block);
+      }
       return false;
     }
+
+    // Mark as processed now that we have a matched result payload
+    processedResultElements.add(block);
 
     // Generate a unique ID for this block
     const blockId = `result-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
     block.setAttribute('data-block-id', blockId);
 
     try {
+      const { summary, status } = summarizeFunctionResults(results);
+
       // Create configuration for expandable block
       const config: ExpandableConfig = {
         blockId,
@@ -499,6 +792,8 @@ export const renderFunctionResult = (block: HTMLElement, isProcessingRef: { curr
         expandTitleKey: 'card.expandToolResult',
         collapseTitleKey: 'card.collapseToolResult',
         callId: results.length === 1 ? results[0].callId : undefined,
+        summaryBadge: summary,
+        statusVariant: status,
       };
 
       // Create content area and render content
@@ -522,12 +817,13 @@ export const renderFunctionResult = (block: HTMLElement, isProcessingRef: { curr
 
       // Create the complete expandable block
       const resultContainer = createExpandableBlock(config, contentArea);
+      resultContainer.setAttribute('data-result-status', status);
 
       if (CONFIG.useHostTheme) {
         applyThemeClass(resultContainer, block);
       }
-      // Replace the original block with our rendered version
-      replaceBlockContent(block, resultContainer);
+      // Mount via Lit-safe ShadowRoot sibling on business.gemini.google or replace on Light-DOM hosts
+      mountResultForBlock(block, resultContainer);
 
       // Store the rendered block for future reference
       renderedFunctionResults.set(blockId, resultContainer);

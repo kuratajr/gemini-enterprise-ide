@@ -96,7 +96,7 @@ if ($Uninstall) {
 
   Write-Host ''
   Write-Host 'Uninstall complete. Final manual steps:'
-  Write-Host '  1) Open edge://extensions/ and remove the unpacked MCP SuperAssistant extension.'
+  Write-Host '  1) Open edge://extensions/ and remove the unpacked "Supper Assistant GE" extension.'
   Write-Host '  2) Reload VS Code (Ctrl+Shift+P -> Developer: Reload Window).'
   exit 0
 }

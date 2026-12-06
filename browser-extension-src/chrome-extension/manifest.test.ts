@@ -46,17 +46,16 @@ test('Firefox builds keep a valid project-owned gecko id without the upstream ad
   assert.ok(!JSON.stringify(settings).includes('mcpsuperassistant.ai'));
 });
 
-test('manifest includes Gemini Enterprise Business host permissions and content script', () => {
-  assert.ok(buildHostPermissions(false).includes('*://business.gemini.google/*'));
-  const hasContentScript = manifest.content_scripts.some(cs =>
-    cs.matches.includes('*://business.gemini.google/*'),
-  );
-  assert.equal(hasContentScript, true);
+test('manifest is branded Supper Assistant GE and scoped strictly to business.gemini.google', () => {
+  assert.equal(manifest.name, 'Supper Assistant GE');
+  assert.equal(manifest.description, 'Supper Assistant GE');
+  assert.equal(manifest.content_scripts.length, 1);
+  assert.deepEqual(manifest.content_scripts[0].matches, ['*://business.gemini.google/*']);
 });
 
 test('manifest enables toolbar action popup with existing popup assets and icons', () => {
   assert.equal(manifest.action?.default_popup, 'popup/index.html');
-  assert.equal(manifest.action?.default_title, 'MCP SuperAssistant G');
+  assert.equal(manifest.action?.default_title, 'Supper Assistant GE');
 
   const icons = manifest.action?.default_icon as Record<number, string> | undefined;
   assert.ok(icons, 'action.default_icon must be defined');
@@ -76,9 +75,14 @@ test('manifest enables toolbar action popup with existing popup assets and icons
   }
 });
 
-test('manifest host_permissions include local loopback MCP Hub origins (localhost, 127.0.0.1, [::1])', () => {
+test('manifest host_permissions are restricted to business.gemini.google and local loopback MCP Hub origins', () => {
   const perms = buildHostPermissions(false);
+  assert.ok(perms.includes('*://business.gemini.google/*'));
   assert.ok(perms.includes('http://localhost/*'));
   assert.ok(perms.includes('http://127.0.0.1/*'));
   assert.ok(perms.includes('http://[::1]/*'));
+  assert.ok(!perms.includes('*://*.github.com/*'));
+  assert.ok(!perms.includes('*://*.x.com/*'));
+  assert.ok(!perms.includes('*://*.chatgpt.com/*'));
+  assert.ok(!perms.includes('*://*.gemini.google.com/*'));
 });

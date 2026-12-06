@@ -32,30 +32,11 @@ export function hasGaConfigured(env: (name: string) => string): boolean {
 
 export function buildHostPermissions(hasGa: boolean): string[] {
   return [
-    '*://*.perplexity.ai/*',
-    '*://*.chat.openai.com/*',
-    '*://*.chatgpt.com/*',
-    '*://*.grok.com/*',
-    '*://*.x.com/*',
-    '*://*.twitter.com/*',
-    '*://*.gemini.google.com/*',
     '*://business.gemini.google/*',
-    '*://*.aistudio.google.com/*',
-    '*://*.openrouter.ai/*',
-    ...(hasGa ? ['*://*.google-analytics.com/*'] : []),
-    '*://*.chat.deepseek.com/*',
-    '*://*.t3.chat/*',
-    '*://*.chat.mistral.ai/*',
-    '*://*.github.com/*',
-    '*://*.copilot.github.com/*',
-    '*://*.kimi.com/*',
-    '*://*.kimi.ai/*',
-    '*://*.chat.z.ai/*',
-    '*://*.chat.qwen.ai/*',
-    '*://*.claude.ai/*',
     'http://localhost/*',
     'http://127.0.0.1/*',
     'http://[::1]/*',
+    ...(hasGa ? ['*://*.google-analytics.com/*'] : []),
   ];
 }
 
@@ -93,13 +74,13 @@ const hasGa = hasGaConfigured(readEnv);
 const manifest = {
   manifest_version: 3,
   default_locale: 'en',
-  name: 'MCP SuperAssistant G',
+  name: 'Supper Assistant GE',
   // Chrome builds omit this block entirely; Firefox builds keep the project-owned add-on ID and
   // the data-collection consent declaration.
   ...buildBrowserSpecificSettings(isFirefoxBuild),
   version: packageJson.version,
   version_name: `v${packageJson.version}`,
-  description: 'MCP SuperAssistant G',
+  description: 'Supper Assistant GE',
   host_permissions: buildHostPermissions(hasGa),
 
   permissions: ['storage', 'clipboardWrite', 'tabs', 'scripting', 'activeTab', 'alarms'],
@@ -125,7 +106,7 @@ const manifest = {
       34: 'icon-34.png',
       128: 'icon-128.png',
     },
-    default_title: 'MCP SuperAssistant G',
+    default_title: 'Supper Assistant GE',
   },
   // chrome_url_overrides: {
   //   newtab: 'new-tab/index.html',
@@ -136,108 +117,9 @@ const manifest = {
     16: 'icon-16.png',
   },
   content_scripts: [
-    // {
-    //   matches: ['http://*/*', 'https://*/*', '<all_urls>'],
-    //   js: ['content/index.iife.js'],
-    // },
-    // Specific content script for perplexity.ai tool call parsing
-    {
-      matches: ['*://*.perplexity.ai/*'],
-      js: ['content/index.iife.js'],
-      run_at: 'document_idle',
-    },
-    // Specific content script for ChatGPT tool call parsing
-    {
-      matches: ['*://*.chat.openai.com/*', '*://*.chatgpt.com/*'],
-      js: ['content/index.iife.js'],
-      run_at: 'document_idle',
-    },
-    // Specific content script for grok.com tool call parsing
-    {
-      matches: ['*://*.grok.com/*'],
-      js: ['content/index.iife.js'],
-      run_at: 'document_idle',
-    },
-    // Specific content script for x.com and twitter.com tool call parsing (Grok integration)
-    {
-      matches: ['*://*.x.com/*', '*://*.twitter.com/*', '*://*.x.com/i/grok*', '*://*.twitter.com/i/grok*'],
-      js: ['content/index.iife.js'],
-      run_at: 'document_idle',
-    },
-    // Specific content script for Gemini tool call parsing
-    {
-      matches: ['*://*.gemini.google.com/*'],
-      js: ['content/index.iife.js'],
-      run_at: 'document_idle',
-    },
-    // Specific content script for Gemini Enterprise Business (business.gemini.google)
+    // Scoped exclusively to Gemini Enterprise Business (business.gemini.google)
     {
       matches: ['*://business.gemini.google/*'],
-      js: ['content/index.iife.js'],
-      run_at: 'document_idle',
-    },
-    // Specific content script for AiStudio tool call parsing
-    {
-      matches: ['*://*.aistudio.google.com/*'],
-      js: ['content/index.iife.js'],
-      run_at: 'document_idle',
-    },
-    // Specific content script for OpenRouter tool call parsing
-    {
-      matches: ['*://*.openrouter.ai/*'],
-      js: ['content/index.iife.js'],
-      run_at: 'document_idle',
-    },
-    // Specific content script for DeepSeek tool call parsing
-    {
-      matches: ['*://*.chat.deepseek.com/*'],
-      js: ['content/index.iife.js'],
-      run_at: 'document_idle',
-    },
-    // Specific content script for Kagi tool call parsing
-    {
-      matches: ['*://*.kagi.com/*'],
-      js: ['content/index.iife.js'],
-      run_at: 'document_idle',
-    },
-    // Specific content script for T3 Chat tool call parsing
-    {
-      matches: ['*://*.t3.chat/*'],
-      js: ['content/index.iife.js'],
-      run_at: 'document_idle',
-    },
-    // Specific content script for Mistral AI tool call parsing
-    {
-      matches: ['*://*.chat.mistral.ai/*'],
-      js: ['content/index.iife.js'],
-      run_at: 'document_idle',
-    },
-    // Specific content script for GitHub Copilot tool call parsing
-    {
-      matches: ['*://*.github.com/*', '*://*.copilot.github.com/*'],
-      js: ['content/index.iife.js'],
-      run_at: 'document_idle',
-    },
-    // Specific content script for Kimi
-    {
-      matches: ['*://*.kimi.com/*', '*://*.kimi.ai/*'],
-      js: ['content/index.iife.js'],
-      run_at: 'document_idle',
-    },
-    // Specific content script for chat.z.ai
-    {
-      matches: ['*://*.chat.z.ai/*'],
-      js: ['content/index.iife.js'],
-      run_at: 'document_idle',
-    },
-    {
-      matches: ['*://*.chat.qwen.ai/*'],
-      js: ['content/index.iife.js'],
-      run_at: 'document_idle',
-    },
-    // Specific content script for Claude.ai tool call parsing
-    {
-      matches: ['*://*.claude.ai/*'],
       js: ['content/index.iife.js'],
       run_at: 'document_idle',
     },

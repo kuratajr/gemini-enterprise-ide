@@ -1,10 +1,10 @@
-# Hướng Dẫn Cài Nhanh — Gemini Enterprise IDE v0.2.3
+# Hướng Dẫn Cài Nhanh — Gemini Enterprise IDE v0.2.5
 
-Trọn gói **All-in-One** kết nối **VS Code** trực tiếp tới **Gemini Enterprise (`https://business.gemini.google`)** — **không cần cài Node.js**, **không cần `npx`**, **không cần mở terminal**, **không cần file `mcp-config.json`**.
+Trọn gói **All-in-One** kết nối **VS Code** trực tiếp tới **Gemini Enterprise (`https://business.gemini.google`)** với browser extension **`Supper Assistant GE`** (chỉ chạy duy nhất trên `business.gemini.google`, không ảnh hưởng các trang web khác) — **không cần cài Node.js**, **không cần `npx`**, **không cần mở terminal**, **không cần file `mcp-config.json`**.
 
 ## 1. Cài đặt trong 30 giây
 
-1. **Giải nén** file `GeminiEnterpriseIDE-v0.2.3.zip` (hoặc cài 1 dòng bằng PowerShell `irm https://raw.githubusercontent.com/kuratajr/gemini-enterprise-ide/main/install.ps1 | iex`).
+1. **Giải nén** file `GeminiEnterpriseIDE-v0.2.5.zip` (hoặc cài 1 dòng bằng PowerShell `irm https://raw.githubusercontent.com/kuratajr/gemini-enterprise-ide/main/install.ps1 | iex`).
 2. Double-click **`Install.bat`**. Script sẽ tự động:
    - Tự tìm và cài file **`gemini-enterprise-ide-*.vsix`** vào VS Code.
    - Sao chép `browser-extension` sang thư mục cố định `%LOCALAPPDATA%\GeminiEnterpriseIDE\browser-extension`.
@@ -17,9 +17,12 @@ Trọn gói **All-in-One** kết nối **VS Code** trực tiếp tới **Gemini 
    - Thanh Status Bar góc dưới sẽ hiện **`MCP :3006`** (kết nối trực tiếp `localhost:3006` không lỗi CORS/PNA) và nút **`Gemini Chat`**.
 5. Bấm **`Gemini Chat`** để mở `https://business.gemini.google` — trên Windows, cửa sổ VS Code và Gemini Chat tự động **Auto-Snap 65/35** song song ngay trên màn hình hiện tại!
 
-> **Gỡ cài đặt khi cần:** chạy `Install.bat -Uninstall`, sau đó xoá extension trong `edge://extensions/`.
+> **Gỡ cài đặt khi cần:** chạy `Install.bat -Uninstall`, sau đó xoá extension **`Supper Assistant GE`** trong `edge://extensions/`.
 
-## 2. Tính năng nổi bật trên v0.2.3
+## 2. Tính năng nổi bật trên v0.2.5
+
+- **Thu gọn `<function_result>` & system prompt thành Obsidian Glass pill gọn sạch trên `business.gemini.google`:**
+  Các khối kết quả trả về `<function_result>`, `[SuperAssistant tools ...]` và `[MCP SuperAssistant reminder]` trong bong bóng chat người dùng tự động thu gọn thành pill tóm tắt ngắn gọn (ví dụ `ok · index.html · 669 lines`), giữ câu hỏi của bạn luôn hiển thị rõ ràng và bấm để mở xem đầy đủ JSON/text bất cứ lúc nào.
 
 - **Kết nối `localhost:3006` mượt mà không vướng CORS/PNA:**
   MCP SSE Hub lắng nghe dual-stack loopback (`127.0.0.1` + `::1`), hỗ trợ đầy đủ CORS preflight (`mcp-protocol-version`, Private Network Access) và browser extension cấp sẵn quyền host loopback (`localhost`, `127.0.0.1`, `[::1]`).
@@ -40,4 +43,4 @@ Trọn gói **All-in-One** kết nối **VS Code** trực tiếp tới **Gemini 
 ## 4. Mẹo cho IT / Team Lead (Triển khai 1 bước cho cả công ty)
 
 - Đẩy `browser-extension/` lên **Microsoft Edge Add-ons Store** (*Hidden* / *Private*), **Chrome Web Store** (*Private / Org-only*), hoặc phân phối tự động qua **`ExtensionInstallForcelist`** (Group Policy / Intune).
-- Khi trình duyệt đã được cấp sẵn extension, mỗi dev chỉ cần cài đúng **1 file `gemini-enterprise-ide-0.2.3.vsix`** (`code --install-extension gemini-enterprise-ide-0.2.3.vsix`)!
+- Khi trình duyệt đã được cấp sẵn extension, mỗi dev chỉ cần cài đúng **1 file `gemini-enterprise-ide-0.2.5.vsix`** (`code --install-extension gemini-enterprise-ide-0.2.5.vsix`)!
