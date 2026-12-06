@@ -5,6 +5,7 @@ import { useState, useEffect, useCallback } from 'react';
 import { useI18n, type MessageKey, type TranslationParams } from '@extension/shared';
 import { useMcpCommunication } from '@src/hooks/useMcpCommunication';
 import { useConnectionStatus, useServerConfig, useAvailableTools } from '../../../hooks';
+import { useConnectionStore } from '../../../stores';
 import { logMessage } from '@src/utils/helpers';
 import { eventBus } from '@src/events/event-bus';
 import { Icon, Button } from '../ui';
@@ -13,6 +14,84 @@ import { Card, CardContent } from '@src/components/ui/card';
 import { createLogger } from '@extension/shared/lib/logger';
 
 const logger = createLogger('ServerStatus');
+
+export const AUTO_LAUNCH_VSCODE_KEY = 'mcp_auto_launch_vscode';
+
+const pendingVsCodeReconnectTimers = new Set<ReturnType<typeof setTimeout>>();
+
+/**
+ * Trigger the local `vscode://` protocol via a temporary hidden anchor click
+ * (no `window.open` blank popup tab) and schedule automatic reconnect checks
+ * at 2500ms and 5500ms while VS Code boots its embedded :3006 MCP Hub.
+ */
+export function launchVsCodeAndReconnect(
+  forceReconnect: () => Promise<boolean>,
+  onConnected?: () => void,
+): void {
+  for (const timer of pendingVsCodeReconnectTimers) {
+    clearTimeout(timer);
+  }
+  pendingVsCodeReconnectTimers.clear();
+
+  try {
+    const link = document.createElement('a');
+    link.href = 'vscode://';
+    link.rel = 'noopener noreferrer';
+    link.style.position = 'fixed';
+    link.style.width = '1px';
+    link.style.height = '1px';
+    link.style.opacity = '0';
+    link.style.pointerEvents = 'none';
+    link.style.left = '-9999px';
+    (document.body || document.documentElement).appendChild(link);
+    link.click();
+    link.remove();
+  } catch (error) {
+    logMessage(
+      `[ServerStatus] Failed to launch vscode:// protocol: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  const scheduleReconnectAttempt = (delayMs: number) => {
+    const timerId = setTimeout(async () => {
+      pendingVsCodeReconnectTimers.delete(timerId);
+      if (useConnectionStore.getState().status === 'connected') {
+        return;
+      }
+      try {
+        const connected = await forceReconnect();
+        if (connected) {
+          onConnected?.();
+        }
+      } catch (error) {
+        logMessage(
+          `[ServerStatus] Scheduled reconnect after VS Code launch (${delayMs}ms) failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }, delayMs);
+    pendingVsCodeReconnectTimers.add(timerId);
+  };
+
+  scheduleReconnectAttempt(2500);
+  scheduleReconnectAttempt(5500);
+}
+
+const VsCodeMiniIcon: React.FC<{ size?: number }> = ({ size = 11 }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true">
+    <path d="M16 3v18l4 -2.5v-13z" />
+    <path d="M9.165 13.903l-4.165 3.597l-2 -1l4.333 -4.5m1.735 -1.802l6.932 -7.198v5l-4.795 4.141" />
+    <path d="M16 16.5l-11 -10l-2 1l13 13.5" />
+  </svg>
+);
 
 type StatusMsg = { key: MessageKey; params?: TranslationParams } | { raw: string } | null;
 
@@ -302,6 +381,13 @@ const ServerStatus: React.FC<ServerStatusProps> = ({
     }
   };
 
+  const handleLaunchVsCode = useCallback(() => {
+    setStatusMsg({ raw: 'Đang mở VS Code...' });
+    launchVsCodeAndReconnect(forceReconnect, () => {
+      void refreshTools(true).catch(() => undefined);
+    });
+  }, [forceReconnect, refreshTools]);
+
   const handleSaveServerConfig = async () => {
     if (!communicationMethods.updateServerConfig || hasBackgroundError) return;
 
@@ -484,16 +570,41 @@ const ServerStatus: React.FC<ServerStatusProps> = ({
       <div className={cn('sidebar-status-bar server-status-container panel-enter', isDisconnectedOrError && 'disconnected')}>
         {/* Tiny 1-line disconnected prompt when drawer is closed */}
         {!drawerOpen && (isDisconnectedOrError || hasBackgroundError) && (
-          <div className="px-2.5 py-1.5 flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 min-w-0">
+          <div className="px-2 py-1.5 flex flex-wrap items-center justify-between gap-1.5">
+            <div
+              className="flex items-center gap-1.5 min-w-0"
+              title={
+                hasBackgroundError
+                  ? t('server.msgBackgroundUnavailable')
+                  : backgroundConnectionError || lastErrorMessage || statusMessage || t('server.disconnected')
+              }>
               <span className={cn('sidebar-header-dot', statusDotClass)} />
               <span className="text-[11px] font-medium truncate text-rose-600 dark:text-rose-300">
-                {hasBackgroundError
-                  ? t('server.msgBackgroundUnavailable')
-                  : backgroundConnectionError || lastErrorMessage || statusMessage || t('server.disconnected')}
+                {hasBackgroundError ? t('server.msgBackgroundUnavailable') : statusLabel}
               </span>
             </div>
             <div className="flex items-center gap-1 shrink-0">
+              {!hasBackgroundError && (
+                <>
+                  <button
+                    type="button"
+                    onClick={handleLaunchVsCode}
+                    className="sidebar-vscode-pill"
+                    title="Mở VS Code và tự động kết nối MCP"
+                    aria-label="Open VS Code">
+                    <VsCodeMiniIcon size={11} />
+                    <span>Mở VS Code</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleReconnect}
+                    disabled={isReconnecting}
+                    className="sidebar-setup-chip"
+                    title={t('server.reconnectTooltip')}>
+                    {isReconnecting ? '...' : 'Reconnect'}
+                  </button>
+                </>
+              )}
               <button
                 type="button"
                 onClick={() => {
@@ -502,17 +613,6 @@ const ServerStatus: React.FC<ServerStatusProps> = ({
                 }}
                 className="sidebar-setup-chip">
                 Setup guide
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setDrawerTab('config');
-                  onDrawerOpenChange?.(true);
-                }}
-                className="sidebar-icon-btn h-5 w-5"
-                title={t('server.settingsTooltip')}
-                aria-label={t('server.settingsTooltip')}>
-                <Icon name="settings" size="xs" />
               </button>
             </div>
           </div>
@@ -578,15 +678,26 @@ const ServerStatus: React.FC<ServerStatusProps> = ({
           )}
         </div>
         <div className="flex items-center gap-0.5 shrink-0">
-          {status === 'disconnected' && !hasBackgroundError && (
-            <button
-              type="button"
-              onClick={() => setShowSetupGuide(prev => !prev)}
-              className="sidebar-setup-chip mr-1"
-              aria-expanded={showSetupGuide}>
-              <span>Setup guide</span>
-              <span className="text-[10px] opacity-70">{showSetupGuide ? '▴' : '▾'}</span>
-            </button>
+          {isDisconnectedOrError && !hasBackgroundError && (
+            <>
+              <button
+                type="button"
+                onClick={handleLaunchVsCode}
+                className="sidebar-vscode-pill mr-1"
+                title="Mở VS Code và tự động kết nối MCP"
+                aria-label="Open VS Code">
+                <VsCodeMiniIcon size={11} />
+                <span>Mở VS Code</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowSetupGuide(prev => !prev)}
+                className="sidebar-setup-chip mr-1"
+                aria-expanded={showSetupGuide}>
+                <span>Setup guide</span>
+                <span className="text-[10px] opacity-70">{showSetupGuide ? '▴' : '▾'}</span>
+              </button>
+            </>
           )}
           <button
             type="button"

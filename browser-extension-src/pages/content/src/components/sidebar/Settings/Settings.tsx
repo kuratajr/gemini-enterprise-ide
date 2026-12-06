@@ -18,6 +18,8 @@ import {
 const logger = createLogger('Settings');
 
 const FLOATING_ORB_POS_KEY = 'mcp_floating_orb_pos';
+const AUTO_INJECT_FIRST_TURN_KEY = 'mcp_auto_inject_first_turn';
+const AUTO_LAUNCH_VSCODE_KEY = 'mcp_auto_launch_vscode';
 
 const DEFAULT_DELAYS = {
   autoInsertDelay: 2,
@@ -38,6 +40,8 @@ const Settings: React.FC = () => {
 
   const [displayMode, setDisplayModeState] = React.useState<SidebarDisplayMode>('on-click');
   const [orbResetFeedback, setOrbResetFeedback] = React.useState(false);
+  const [autoInjectFirstTurn, setAutoInjectFirstTurn] = React.useState<boolean>(true);
+  const [autoLaunchVsCode, setAutoLaunchVsCode] = React.useState<boolean>(false);
 
   const [serverUri, setServerUri] = React.useState<string>(serverConfig.uri || 'http://localhost:3006/sse');
   const [connectionType, setConnectionType] = React.useState<ConnectionType>(serverConfig.connectionType || 'sse');
@@ -57,15 +61,37 @@ const Settings: React.FC = () => {
       if (mounted) setDisplayModeState(mode);
     });
 
+    const loadQuickAutomationFlags = async () => {
+      try {
+        if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+          const result = await chrome.storage.local.get([AUTO_INJECT_FIRST_TURN_KEY, AUTO_LAUNCH_VSCODE_KEY]);
+          if (mounted) {
+            setAutoInjectFirstTurn(result?.[AUTO_INJECT_FIRST_TURN_KEY] !== false);
+            setAutoLaunchVsCode(result?.[AUTO_LAUNCH_VSCODE_KEY] === true);
+          }
+        }
+      } catch {
+        // retain defaults (true / false)
+      }
+    };
+    void loadQuickAutomationFlags();
+
     if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
       const handleStorageChanged = (
         changes: Record<string, chrome.storage.StorageChange>,
         areaName: string,
       ) => {
-        if (areaName === 'local' && changes[SIDEBAR_DISPLAY_MODE_KEY]) {
+        if (areaName !== 'local') return;
+        if (changes[SIDEBAR_DISPLAY_MODE_KEY]) {
           const nextMode: SidebarDisplayMode =
             changes[SIDEBAR_DISPLAY_MODE_KEY].newValue === 'always' ? 'always' : 'on-click';
           setDisplayModeState(nextMode);
+        }
+        if (changes[AUTO_INJECT_FIRST_TURN_KEY]) {
+          setAutoInjectFirstTurn(changes[AUTO_INJECT_FIRST_TURN_KEY].newValue !== false);
+        }
+        if (changes[AUTO_LAUNCH_VSCODE_KEY]) {
+          setAutoLaunchVsCode(changes[AUTO_LAUNCH_VSCODE_KEY].newValue === true);
         }
       };
       chrome.storage.onChanged.addListener(handleStorageChanged);
@@ -83,6 +109,32 @@ const Settings: React.FC = () => {
       mounted = false;
     };
   }, []);
+
+  const handleToggleAutoInjectFirstTurn = () => {
+    const next = !autoInjectFirstTurn;
+    setAutoInjectFirstTurn(next);
+    try {
+      if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+        void chrome.storage.local.set({ [AUTO_INJECT_FIRST_TURN_KEY]: next });
+      }
+    } catch (error) {
+      logger.error('[Settings] Failed to persist mcp_auto_inject_first_turn:', error);
+    }
+    logMessage(`[Settings] Auto-inject MCP on first turn set to: ${next}`);
+  };
+
+  const handleToggleAutoLaunchVsCode = () => {
+    const next = !autoLaunchVsCode;
+    setAutoLaunchVsCode(next);
+    try {
+      if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+        void chrome.storage.local.set({ [AUTO_LAUNCH_VSCODE_KEY]: next });
+      }
+    } catch (error) {
+      logger.error('[Settings] Failed to persist mcp_auto_launch_vscode:', error);
+    }
+    logMessage(`[Settings] Auto-launch VS Code on panel open set to: ${next}`);
+  };
 
   const handleDisplayModeChange = (mode: SidebarDisplayMode) => {
     setDisplayModeState(mode);
@@ -205,6 +257,51 @@ const Settings: React.FC = () => {
           </svg>
           <span>{orbResetFeedback ? 'Đã đặt lại vị trí' : 'Đặt lại vị trí Icon nổi'}</span>
         </button>
+      </div>
+
+      {/* Quick Automation (First-turn MCP auto-inject & Auto-launch VS Code) */}
+      <div className="sidebar-glass-card space-y-2.5">
+        <div className={sectionLabelClass}>Tự động hóa nhanh</div>
+
+        <div className="sidebar-switch-row">
+          <div className="min-w-0">
+            <div className="text-xs font-medium text-slate-700 dark:text-slate-200">
+              Tự chèn MCP ở lượt chat đầu
+            </div>
+            <p className="text-[11px] leading-snug text-slate-500 dark:text-slate-400">
+              Tự động kèm hướng dẫn MCP khi gửi tin đầu tiên ở phiên chat mới.
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={autoInjectFirstTurn}
+            aria-label="Tự chèn MCP ở lượt chat đầu"
+            onClick={handleToggleAutoInjectFirstTurn}
+            className="sidebar-switch">
+            <span className="sidebar-switch-thumb" aria-hidden="true" />
+          </button>
+        </div>
+
+        <div className="sidebar-switch-row pt-2 border-t border-slate-200/70 dark:border-white/10">
+          <div className="min-w-0">
+            <div className="text-xs font-medium text-slate-700 dark:text-slate-200">
+              Tự mở VS Code khi bấm mở bảng (lúc Disconnected)
+            </div>
+            <p className="text-[11px] leading-snug text-slate-500 dark:text-slate-400">
+              Tự chạy VS Code và kết nối lại MCP khi mở Icon nổi lúc đang ngoại tuyến.
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={autoLaunchVsCode}
+            aria-label="Tự mở VS Code khi bấm mở bảng (lúc Disconnected)"
+            onClick={handleToggleAutoLaunchVsCode}
+            className="sidebar-switch">
+            <span className="sidebar-switch-thumb" aria-hidden="true" />
+          </button>
+        </div>
       </div>
 
       {/* Server Connection / URI */}

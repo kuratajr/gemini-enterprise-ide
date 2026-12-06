@@ -2,9 +2,27 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { McpHubLeader, type McpHubStatus } from './mcpHub.ts';
+
+function isIpv6LoopbackAvailable(): Promise<boolean> {
+  return new Promise(resolve => {
+    const probe = net.createServer();
+    probe.once('error', () => {
+      try {
+        probe.close();
+      } catch {
+        // ignore
+      }
+      resolve(false);
+    });
+    probe.listen({ host: '::1', port: 0, ipv6Only: true }, () => {
+      probe.close(() => resolve(true));
+    });
+  });
+}
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -17,11 +35,12 @@ interface SseClient {
   close: () => void;
 }
 
-async function connectSseClient(port: number): Promise<SseClient> {
+async function connectSseClient(port: number, hostname = '127.0.0.1'): Promise<SseClient> {
+  const urlHost = hostname.includes(':') && !hostname.startsWith('[') ? `[${hostname}]` : hostname;
   return new Promise((resolve, reject) => {
     const req = http.get(
       {
-        hostname: '127.0.0.1',
+        hostname,
         port,
         path: '/sse',
         headers: { Accept: 'text/event-stream' },
@@ -32,6 +51,7 @@ async function connectSseClient(port: number): Promise<SseClient> {
           return;
         }
         assert.equal(res.headers['access-control-allow-origin'], '*');
+        assert.match(String(res.headers['content-type'] || ''), /text\/event-stream/i);
 
         let buffer = '';
         let endpointResolved = false;
@@ -83,7 +103,7 @@ async function connectSseClient(port: number): Promise<SseClient> {
                   });
                 });
 
-                const postRes = await fetch(`http://127.0.0.1:${port}${endpointPath}`, {
+                const postRes = await fetch(`http://${urlHost}:${port}${endpointPath}`, {
                   method: 'POST',
                   headers: { 'Content-Type': 'application/json' },
                   body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
@@ -96,7 +116,7 @@ async function connectSseClient(port: number): Promise<SseClient> {
                 return waitPromise;
               },
               notify: async (method: string, params: Record<string, unknown> = {}) => {
-                const postRes = await fetch(`http://127.0.0.1:${port}${endpointPath}`, {
+                const postRes = await fetch(`http://${urlHost}:${port}${endpointPath}`, {
                   method: 'POST',
                   headers: { 'Content-Type': 'application/json' },
                   body: JSON.stringify({ jsonrpc: '2.0', method, params }),
@@ -494,7 +514,7 @@ test('multi-window leader election: hub2 starts standby and promotes when hub1 s
     assert.ok(hub2Transitions.includes('standby'));
     assert.ok(hub2Transitions.includes('leader'));
 
-    // Verify hub2 answers GET /health on the same port
+    // Verify hub2 answers GET /health on the same port (IPv4 and localhost)
     const healthRes = await fetch(`http://127.0.0.1:${port}/health`);
     assert.equal(healthRes.status, 200);
     const health = (await healthRes.json()) as { ok: boolean; role: string; port: number; tools: number };
@@ -502,8 +522,82 @@ test('multi-window leader election: hub2 starts standby and promotes when hub1 s
     assert.equal(health.role, 'leader');
     assert.equal(health.port, port);
     assert.equal(health.tools, 10);
+
+    const localhostHealthRes = await fetch(`http://localhost:${port}/health`);
+    assert.equal(localhostHealthRes.status, 200);
+    const localhostHealth = (await localhostHealthRes.json()) as { ok: boolean; role: string; port: number; tools: number };
+    assert.equal(localhostHealth.ok, true);
+    assert.equal(localhostHealth.role, 'leader');
+    assert.equal(localhostHealth.port, port);
+    assert.equal(localhostHealth.tools, 10);
   } finally {
     await hub1.stop();
     if (hub2) await hub2.stop();
+  }
+});
+
+test('dual-stack loopback: /health and /sse work on 127.0.0.1, localhost, and [::1]', async () => {
+  const ipv6Available = await isIpv6LoopbackAvailable();
+  const hub = new McpHubLeader({
+    port: 0,
+    getAutoScanRoots: () => [],
+    retryIntervalMs: 100,
+  });
+
+  let localhostClient: SseClient | null = null;
+  let ipv6Client: SseClient | null = null;
+
+  try {
+    const status = await hub.start();
+    assert.equal(status.role, 'leader');
+    const port = status.port;
+    assert.ok(port > 0);
+
+    const checkHealth = async (url: string) => {
+      const res = await fetch(url);
+      assert.equal(res.status, 200, `GET ${url} should return 200`);
+      const body = (await res.json()) as { ok: boolean; role: string; port: number; tools: number };
+      assert.equal(body.ok, true);
+      assert.equal(body.role, 'leader');
+      assert.equal(body.port, port);
+      assert.equal(body.tools, 10);
+    };
+
+    await checkHealth(`http://127.0.0.1:${port}/health`);
+    await checkHealth(`http://localhost:${port}/health`);
+    if (ipv6Available) {
+      await checkHealth(`http://[::1]:${port}/health`);
+    }
+
+    // Verify GET http://localhost:${port}/sse opens cleanly and serves MCP initialize
+    localhostClient = await connectSseClient(port, 'localhost');
+    assert.match(localhostClient.endpoint, /^\/message\?sessionId=/);
+    const localhostInit = await localhostClient.request('initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'dual-stack-localhost-client', version: '1.0.0' },
+    });
+    assert.equal((localhostInit.serverInfo as { name: string; version: string }).name, 'gemini-enterprise-ide');
+    assert.equal((localhostInit.serverInfo as { name: string; version: string }).version, '0.2.2');
+    localhostClient.close();
+    localhostClient = null;
+
+    if (ipv6Available) {
+      ipv6Client = await connectSseClient(port, '::1');
+      assert.match(ipv6Client.endpoint, /^\/message\?sessionId=/);
+      const ipv6Init = await ipv6Client.request('initialize', {
+        protocolVersion: '2024-11-05',
+        capabilities: {},
+        clientInfo: { name: 'dual-stack-ipv6-client', version: '1.0.0' },
+      });
+      assert.equal((ipv6Init.serverInfo as { name: string; version: string }).name, 'gemini-enterprise-ide');
+      assert.equal((ipv6Init.serverInfo as { name: string; version: string }).version, '0.2.2');
+      ipv6Client.close();
+      ipv6Client = null;
+    }
+  } finally {
+    if (localhostClient) localhostClient.close();
+    if (ipv6Client) ipv6Client.close();
+    await hub.stop();
   }
 });

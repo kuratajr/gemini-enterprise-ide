@@ -3,6 +3,7 @@
 (function initPopup() {
   const STORAGE_KEY_DISPLAY_MODE = 'mcp_sidebar_display_mode';
   const STORAGE_KEY_FLOATING_ORB_POS = 'mcp_floating_orb_pos';
+  const STORAGE_KEY_AUTO_LAUNCH_VSCODE = 'mcp_auto_launch_vscode';
 
   const els = {
     versionLabel: document.getElementById('version-label'),
@@ -17,6 +18,11 @@
     ctaPill: document.getElementById('cta-pill'),
     modeOnClickBtn: document.getElementById('mode-onclick-btn'),
     modeAlwaysBtn: document.getElementById('mode-always-btn'),
+    openVsCodeLink: document.getElementById('open-vscode-link'),
+    vscodeIconDefault: document.getElementById('vscode-icon-default'),
+    vscodeIconDone: document.getElementById('vscode-icon-done'),
+    openVsCodeLabel: document.getElementById('open-vscode-label'),
+    autoLaunchVsCodeBtn: document.getElementById('auto-launch-vscode-btn'),
     resetOrbPosBtn: document.getElementById('reset-orb-pos-btn'),
     resetIconDefault: document.getElementById('reset-icon-default'),
     resetIconDone: document.getElementById('reset-icon-done'),
@@ -24,12 +30,13 @@
     openOptionsBtn: document.getElementById('open-options-btn'),
   };
 
-  /** @type {{ supported: boolean, host: string, sidebarVisible: boolean, displayMode: 'always' | 'on-click', serverStatus: string, enabledTools: number, totalTools: number }} */
+  /** @type {{ supported: boolean, host: string, sidebarVisible: boolean, displayMode: 'always' | 'on-click', autoLaunchVsCode: boolean, serverStatus: string, enabledTools: number, totalTools: number }} */
   let state = {
     supported: false,
     host: '',
     sidebarVisible: false,
     displayMode: 'on-click',
+    autoLaunchVsCode: false,
     serverStatus: 'standby',
     enabledTools: 0,
     totalTools: 0,
@@ -40,18 +47,28 @@
   let busy = false;
   /** @type {ReturnType<typeof setTimeout> | null} */
   let resetFeedbackTimer = null;
+  /** @type {ReturnType<typeof setTimeout> | null} */
+  let vsCodeFeedbackTimer = null;
 
   function normalizeDisplayMode(value) {
     return value === 'always' ? 'always' : 'on-click';
   }
 
-  async function readStoredDisplayMode() {
+  async function readStoredPreferences() {
     try {
-      if (!chrome?.storage?.local) return 'on-click';
-      const data = await chrome.storage.local.get(STORAGE_KEY_DISPLAY_MODE);
-      return normalizeDisplayMode(data?.[STORAGE_KEY_DISPLAY_MODE]);
+      if (!chrome?.storage?.local) {
+        return { displayMode: 'on-click', autoLaunchVsCode: false };
+      }
+      const data = await chrome.storage.local.get([
+        STORAGE_KEY_DISPLAY_MODE,
+        STORAGE_KEY_AUTO_LAUNCH_VSCODE,
+      ]);
+      return {
+        displayMode: normalizeDisplayMode(data?.[STORAGE_KEY_DISPLAY_MODE]),
+        autoLaunchVsCode: Boolean(data?.[STORAGE_KEY_AUTO_LAUNCH_VSCODE]),
+      };
     } catch {
-      return 'on-click';
+      return { displayMode: 'on-click', autoLaunchVsCode: false };
     }
   }
 
@@ -59,6 +76,15 @@
     try {
       if (!chrome?.storage?.local) return;
       await chrome.storage.local.set({ [STORAGE_KEY_DISPLAY_MODE]: normalizeDisplayMode(mode) });
+    } catch {
+      // Ignore storage errors if context is unavailable.
+    }
+  }
+
+  async function saveAutoLaunchVsCode(enabled) {
+    try {
+      if (!chrome?.storage?.local) return;
+      await chrome.storage.local.set({ [STORAGE_KEY_AUTO_LAUNCH_VSCODE]: Boolean(enabled) });
     } catch {
       // Ignore storage errors if context is unavailable.
     }
@@ -100,6 +126,7 @@
     }
 
     state = {
+      ...state,
       supported: true,
       host: typeof response.host === 'string' ? response.host : '',
       sidebarVisible: Boolean(response.sidebarVisible),
@@ -178,17 +205,24 @@
       els.modeOnClickBtn.setAttribute('aria-checked', String(isOnClick));
       els.modeAlwaysBtn.setAttribute('aria-checked', String(!isOnClick));
     }
+
+    // Persistent Auto-Launch VS Code switch (always enabled!)
+    if (els.autoLaunchVsCodeBtn) {
+      els.autoLaunchVsCodeBtn.setAttribute('aria-checked', String(state.autoLaunchVsCode));
+    }
   }
 
   async function refreshState() {
-    const storedMode = await readStoredDisplayMode();
-    state.displayMode = storedMode;
+    const prefs = await readStoredPreferences();
+    state.displayMode = prefs.displayMode;
+    state.autoLaunchVsCode = prefs.autoLaunchVsCode;
 
     activeTabId = await queryActiveTabId();
     const response = await sendToActiveTab({ type: 'mcp:popup-get-state' });
     if (!applyTabState(response)) {
-      state.displayMode = storedMode;
+      state.displayMode = prefs.displayMode;
     }
+    state.autoLaunchVsCode = prefs.autoLaunchVsCode;
     render();
   }
 
@@ -230,6 +264,34 @@
       busy = false;
       render();
     }
+  }
+
+  async function handleToggleAutoLaunchVsCode() {
+    const nextEnabled = !state.autoLaunchVsCode;
+    state.autoLaunchVsCode = nextEnabled;
+    render();
+    await saveAutoLaunchVsCode(nextEnabled);
+  }
+
+  function handleOpenVsCodeFeedback() {
+    if (!els.openVsCodeLink || !els.openVsCodeLabel || !els.vscodeIconDefault || !els.vscodeIconDone) return;
+    els.openVsCodeLink.classList.add('is-done');
+    els.vscodeIconDefault.classList.add('is-hidden');
+    els.vscodeIconDone.classList.remove('is-hidden');
+    els.openVsCodeLabel.textContent = 'Đang mở…';
+
+    if (vsCodeFeedbackTimer !== null) {
+      clearTimeout(vsCodeFeedbackTimer);
+    }
+    vsCodeFeedbackTimer = setTimeout(() => {
+      vsCodeFeedbackTimer = null;
+      els.openVsCodeLink?.classList.remove('is-done');
+      els.vscodeIconDefault?.classList.remove('is-hidden');
+      els.vscodeIconDone?.classList.add('is-hidden');
+      if (els.openVsCodeLabel) {
+        els.openVsCodeLabel.textContent = 'Mở VS Code';
+      }
+    }, 1600);
   }
 
   async function handleResetOrbPosition() {
@@ -288,14 +350,26 @@
   els.toggleSidebarBtn?.addEventListener('click', handleToggleSidebar);
   els.modeOnClickBtn?.addEventListener('click', () => handleSetDisplayMode('on-click'));
   els.modeAlwaysBtn?.addEventListener('click', () => handleSetDisplayMode('always'));
+  els.openVsCodeLink?.addEventListener('click', handleOpenVsCodeFeedback);
+  els.autoLaunchVsCodeBtn?.addEventListener('click', handleToggleAutoLaunchVsCode);
   els.resetOrbPosBtn?.addEventListener('click', handleResetOrbPosition);
   els.openOptionsBtn?.addEventListener('click', handleOpenOptions);
 
   try {
     chrome?.storage?.onChanged?.addListener((changes, areaName) => {
-      if (areaName !== 'local' || !changes[STORAGE_KEY_DISPLAY_MODE]) return;
-      state.displayMode = normalizeDisplayMode(changes[STORAGE_KEY_DISPLAY_MODE].newValue);
-      render();
+      if (areaName !== 'local') return;
+      let changed = false;
+      if (changes[STORAGE_KEY_DISPLAY_MODE]) {
+        state.displayMode = normalizeDisplayMode(changes[STORAGE_KEY_DISPLAY_MODE].newValue);
+        changed = true;
+      }
+      if (changes[STORAGE_KEY_AUTO_LAUNCH_VSCODE]) {
+        state.autoLaunchVsCode = Boolean(changes[STORAGE_KEY_AUTO_LAUNCH_VSCODE].newValue);
+        changed = true;
+      }
+      if (changed) {
+        render();
+      }
     });
   } catch {
     // Ignore if chrome.storage is unavailable.

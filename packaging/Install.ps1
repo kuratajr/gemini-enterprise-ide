@@ -7,7 +7,6 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$vsixFileName = 'gemini-enterprise-ide-0.2.0.vsix'
 $vsixExtensionId = 'local.gemini-enterprise-ide'
 $legacyExtensionDir = Join-Path $env:USERPROFILE '.vscode\extensions\local.vscode-mcp-bridge-0.1.0'
 
@@ -102,10 +101,21 @@ if ($Uninstall) {
   exit 0
 }
 
-$vsixPath = Join-Path $PSScriptRoot $vsixFileName
-if (-not (Test-Path -LiteralPath $vsixPath)) {
-  Write-Error "[Install] Missing VSIX package next to Install.ps1: $vsixPath"
+$vsixCandidates = @(
+  Get-ChildItem -LiteralPath $PSScriptRoot -Filter 'gemini-enterprise-ide-*.vsix' -File |
+    Sort-Object -Property @{ Expression = { $_.LastWriteTimeUtc }; Descending = $true }, @{ Expression = { $_.Name }; Descending = $true }
+)
+if ($vsixCandidates.Count -eq 0) {
+  Write-Error "[Install] Missing VSIX package (gemini-enterprise-ide-*.vsix) next to Install.ps1 in: $PSScriptRoot"
   exit 1
+}
+
+$vsixItem = $vsixCandidates[0]
+$vsixPath = $vsixItem.FullName
+$vsixFileName = $vsixItem.Name
+$detectedVersion = 'latest'
+if ($vsixFileName -match '^gemini-enterprise-ide-(.+)\.vsix$') {
+  $detectedVersion = $Matches[1]
 }
 
 $browserExtSourceDir = Join-Path $PSScriptRoot 'browser-extension'
@@ -126,7 +136,7 @@ if (Test-Path -LiteralPath $legacyExtensionDir) {
   Remove-Item -LiteralPath $legacyExtensionDir -Recurse -Force
 }
 
-Write-Host "[Install] Installing VS Code extension: $vsixFileName"
+Write-Host "[Install] Installing VS Code extension: $vsixFileName (v$detectedVersion)"
 & $codeCmd --install-extension $vsixPath --force
 if ($LASTEXITCODE -ne 0) {
   Write-Error "[Install] Failed to install VSIX via '$codeCmd' (exit code $LASTEXITCODE)."
@@ -166,7 +176,7 @@ if (-not $NoOpenBrowser) {
 
 Write-Host ''
 Write-Host '===================================================================='
-Write-Host '  Gemini Enterprise IDE v0.2.0 - Installed!'
+Write-Host "  Gemini Enterprise IDE v$detectedVersion - Installed!"
 Write-Host '===================================================================='
 Write-Host '  1) Enable "Developer mode" in Edge Extensions (edge://extensions/)'
 Write-Host '  2) Click "Load unpacked" and pick the folder that just opened:'

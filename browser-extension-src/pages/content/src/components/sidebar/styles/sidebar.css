@@ -362,8 +362,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 26px;
+  width: 24px;
+  height: 24px;
   padding: 0;
   margin: 0;
   border: 1px solid transparent;
@@ -377,6 +377,19 @@
 .sidebar-icon-btn:hover {
   background: var(--mcp-surface-hover);
   color: var(--mcp-text);
+}
+
+.sidebar-icon-btn.vscode-btn:hover {
+  background: rgba(2, 132, 199, 0.12);
+  border-color: rgba(2, 132, 199, 0.24);
+  color: #0284c7;
+}
+
+:host(.dark) .sidebar-icon-btn.vscode-btn:hover,
+.dark .sidebar-icon-btn.vscode-btn:hover {
+  background: rgba(56, 189, 248, 0.14);
+  border-color: rgba(56, 189, 248, 0.28);
+  color: #38bdf8;
 }
 
 .sidebar-icon-btn.active {
@@ -513,14 +526,14 @@
 .sidebar-setup-chip {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   height: 22px;
-  padding: 0 8px;
+  padding: 0 7px;
   border-radius: 9999px;
   border: 1px solid var(--mcp-border-strong);
   background: var(--mcp-surface-subtle);
   color: var(--mcp-text-muted);
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
@@ -530,6 +543,104 @@
 .sidebar-setup-chip:hover {
   color: var(--mcp-text);
   border-color: var(--mcp-accent);
+}
+
+.sidebar-setup-chip:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+/* Primary 1-click "Mở VS Code" pill button inside disconnected bar */
+.sidebar-vscode-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 9999px;
+  border: 1px solid rgba(2, 132, 199, 0.36);
+  background: linear-gradient(135deg, #0284c7 0%, #2563eb 100%);
+  color: #ffffff;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  box-shadow: 0 1px 4px rgba(37, 99, 235, 0.28);
+  transition: all 150ms var(--mcp-ease);
+}
+
+.sidebar-vscode-pill:hover {
+  filter: brightness(1.08);
+  box-shadow: 0 2px 8px rgba(37, 99, 235, 0.36);
+  transform: translateY(-0.5px);
+}
+
+.sidebar-vscode-pill:active {
+  transform: translateY(0);
+}
+
+:host(.dark) .sidebar-vscode-pill,
+.dark .sidebar-vscode-pill {
+  border-color: rgba(56, 189, 248, 0.42);
+  background: linear-gradient(135deg, #0ea5e9 0%, #3b82f6 100%);
+  color: #f8fafc;
+  box-shadow: 0 2px 8px rgba(14, 165, 233, 0.32);
+}
+
+/* Luxury toggle switch rows in Settings */
+.sidebar-switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.sidebar-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  width: 34px;
+  height: 19px;
+  padding: 2px;
+  border-radius: 9999px;
+  border: 1px solid var(--mcp-border-strong);
+  background: rgba(15, 23, 42, 0.16);
+  cursor: pointer;
+  transition: background-color 170ms var(--mcp-ease), border-color 170ms var(--mcp-ease);
+}
+
+:host(.dark) .sidebar-switch,
+.dark .sidebar-switch {
+  background: rgba(255, 255, 255, 0.14);
+  border-color: rgba(255, 255, 255, 0.18);
+}
+
+.sidebar-switch[aria-checked='true'] {
+  background: #059669;
+  border-color: #059669;
+}
+
+:host(.dark) .sidebar-switch[aria-checked='true'],
+.dark .sidebar-switch[aria-checked='true'] {
+  background: #10b981;
+  border-color: #34d399;
+}
+
+.sidebar-switch-thumb {
+  width: 13px;
+  height: 13px;
+  border-radius: 9999px;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.28);
+  transform: translateX(0);
+  transition: transform 170ms var(--mcp-ease);
+  pointer-events: none;
+}
+
+.sidebar-switch[aria-checked='true'] .sidebar-switch-thumb {
+  transform: translateX(15px);
 }
 
 /* Glass cards & segmented controls (Settings, ServerStatus panels) */

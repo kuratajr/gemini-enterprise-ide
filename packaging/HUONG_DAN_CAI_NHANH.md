@@ -1,44 +1,41 @@
-# Hướng Dẫn Cài Nhanh — Gemini Enterprise IDE v0.2.0
+# Hướng Dẫn Cài Nhanh — Gemini Enterprise IDE v0.2.2
 
 Trọn gói **All-in-One** kết nối **VS Code** trực tiếp tới **Gemini Enterprise (`https://business.gemini.google`)** — **không cần cài Node.js**, **không cần `npx`**, **không cần mở terminal**, **không cần file `mcp-config.json`**.
 
 ## 1. Cài đặt trong 30 giây
 
-1. **Giải nén** file `GeminiEnterpriseIDE-v0.2.0.zip` ra một thư mục bất kỳ.
+1. **Giải nén** file `GeminiEnterpriseIDE-v0.2.2.zip` (hoặc cài 1 dòng bằng PowerShell `irm https://raw.githubusercontent.com/kuratajr/gemini-enterprise-ide/main/install.ps1 | iex`).
 2. Double-click **`Install.bat`**. Script sẽ tự động:
-   - Cài đặt extension **`gemini-enterprise-ide-0.2.0.vsix`** vào VS Code.
+   - Tự tìm và cài file **`gemini-enterprise-ide-*.vsix`** vào VS Code.
    - Sao chép `browser-extension` sang thư mục cố định `%LOCALAPPDATA%\GeminiEnterpriseIDE\browser-extension`.
-   - Tự mở trang **`edge://extensions/`** trên Microsoft Edge và mở sẵn cửa sổ Explorer tại thư mục `browser-extension`.
+   - Mở sẵn **`edge://extensions/`** và thư mục `browser-extension` trong Explorer.
 3. Trên Microsoft Edge (`edge://extensions/`):
-   - Bật **Developer mode** (Chế độ nhà phát triển).
-   - Bấm **Load unpacked** → chọn đúng thư mục **`%LOCALAPPDATA%\GeminiEnterpriseIDE\browser-extension`** vừa mở lên.
-   - *(Sau bước này bạn có thể xoá thư mục `.zip` đã giải nén.)*
+   - Bật **Developer mode** → bấm **Load unpacked** → chọn đúng thư mục **`%LOCALAPPDATA%\GeminiEnterpriseIDE\browser-extension`** vừa mở lên.
+   - *(Sau bước này có thể xoá thư mục `.zip` đã giải nén.)*
 4. Trong VS Code:
-   - Nhấn **`Ctrl+Shift+P`** → gõ và chọn **`Developer: Reload Window`**.
-   - Nhìn góc dưới thanh Status Bar sẽ thấy nút **`Gemini Chat`** và trạng thái **`MCP :3006`** (hoặc `MCP Worker`).
-5. Bấm nút **`Gemini Chat`** ở thanh Status Bar VS Code để mở cửa sổ `https://business.gemini.google` và sử dụng ngay!
+   - Nhấn **`Ctrl+Shift+P`** → chạy **`Developer: Reload Window`**.
+   - Thanh Status Bar góc dưới sẽ hiện **`MCP :3006`** (hỗ trợ đồng thời IPv4 `127.0.0.1` + IPv6 `::1` cho `localhost`) và nút **`Gemini Chat`**.
+5. Bấm **`Gemini Chat`** để mở `https://business.gemini.google` và dùng ngay!
 
-> **Gỡ cài đặt khi cần:** chạy `Install.bat -Uninstall` (hoặc `powershell -NoProfile -ExecutionPolicy Bypass -File .\Install.ps1 -Uninstall`), sau đó xoá extension trong `edge://extensions/`.
+> **Gỡ cài đặt khi cần:** chạy `Install.bat -Uninstall`, sau đó xoá extension trong `edge://extensions/`.
 
-## 2. Cách thêm nhiều repository tự động
+## 2. Tính năng nổi bật trên v0.2.2
 
-Bạn có 2 cách (có thể dùng kết hợp):
+- **Tự động chèn MCP ở lượt chat đầu (Zero-Friction First-Turn Auto-Inject):**
+  Khi mở đoạn chat mới trên `business.gemini.google` và đã kết nối MCP, extension tự động chèn danh sách tool MCP ở lượt gửi đầu tiên — chỉ cần gõ yêu cầu và bấm Gửi/Enter (bật mặc định; tắt/bật trong Settings → `Tự chèn MCP ở lượt chat đầu`).
+- **Dual-Stack `localhost` (`127.0.0.1` + `::1`):**
+  MCP SSE Hub lắng nghe đồng thời cả IPv4 và IPv6 loopback trên Windows, giúp Edge/Chrome kết nối ngay lập tức tới `http://localhost:3006/sse` không bị timeout.
+- **Draggable Floating Orb (`44x44px`) & Compact Floating Panel:**
+  Mặc định khởi động gọn gàng thành một **Icon nổi** kéo thả tự do quanh màn hình, không che khung chat; bấm để mở bảng điều khiển gọn nhẹ, bấm `Esc` để thu gọn, và bấm **`Đặt lại vị trí`** 1 chạm trong Toolbar Popup hoặc Settings.
+- **1-Click `Mở VS Code` & `Tự mở VS Code`:**
+  Chưa mở VS Code? Bấm **`Mở VS Code`** ngay trên Toolbar Popup, thanh trạng thái khi Disconnected, hoặc header bảng nổi — hoặc bật **`Tự mở VS Code`** để tự khởi chạy VS Code và tự kết nối lại mỗi khi bạn bấm mở bảng lúc đang Offline.
 
-- **Cách 1 — Mở trực tiếp trong VS Code (tự động 100%):**
-  Cứ mở nhiều cửa sổ VS Code hoặc mở **Multi-root Workspace** (*File → Add Folder to Workspace...*). Mọi cửa sổ tự động kết nối về cùng 1 MCP SSE Hub ở cổng `3006` và tự chuyển quyền leader khi bạn đóng cửa sổ chính.
-- **Cách 2 — Tự quét thư mục mẹ chứa nhiều repo:**
-  Mở VS Code Settings (**`Ctrl+,`**), tìm **`geminiIde.autoScanRoots`** và thêm đường dẫn các thư mục mẹ chứa code (ví dụ `C:\code`, `D:\work`). Hub sẽ tự tìm các Git repo (độ sâu ≤ 2) ngay cả khi chưa mở cửa sổ VS Code cho repo đó.
+## 3. Cách thêm nhiều repository tự động
 
-Các cài đặt khác trong VS Code Settings (`Ctrl+,` → tìm `geminiIde`):
-- `geminiIde.enableEmbeddedMcpServer`: bật/tắt MCP SSE Hub tích hợp (mặc định `true`).
-- `geminiIde.ssePort`: cổng SSE cục bộ (mặc định `3006`).
-- `geminiIde.chatUrl`: URL mở khi bấm nút `Gemini Chat` (mặc định `https://business.gemini.google`).
+- **Mở trực tiếp trong VS Code (tự động 100%):** Mở nhiều cửa sổ VS Code hoặc **Multi-root Workspace** — các cửa sổ tự bầu leader (`MCP :3006`) và tự chuyển quyền khi đóng cửa sổ chính.
+- **Tự quét thư mục mẹ:** Vào VS Code Settings (`Ctrl+,`), tìm **`geminiIde.autoScanRoots`** và thêm các thư mục mẹ chứa code (ví dụ `C:\code`, `D:\work`). Hub tự tìm Git repo (độ sâu ≤ 2) bên trong.
 
-## 3. Mẹo cho IT / Team Lead (Triển khai 1 bước duy nhất cho cả công ty)
+## 4. Mẹo cho IT / Team Lead (Triển khai 1 bước cho cả công ty)
 
-Hiện tại dev chỉ cần thêm thao tác *Load unpacked* một lần vì trình duyệt chưa lấy extension từ Store. Để rút gọn xuống **đúng 1 bước cài duy nhất (chỉ cài 1 file `.vsix`)** cho toàn team:
-
-- **Phương án A (Store nội bộ / ẩn):** Đẩy thư mục `browser-extension/` lên **Microsoft Edge Add-ons Store** (chế độ *Hidden* / chỉ người có link) hoặc **Chrome Web Store** (chế độ *Private / Org-only*).
-- **Phương án B (Triển khai tự động qua IT Policy):** Cấu hình Group Policy / Microsoft Intune **`ExtensionInstallForcelist`** (Edge/Chrome Enterprise Policy) để trình duyệt tự động cài và tự động cập nhật `browser-extension` cho mọi máy trong tổ chức.
-
-Khi `browser-extension` đã được phân phối qua Store hoặc Policy, mỗi developer chỉ cần cài đúng **1 file `gemini-enterprise-ide-0.2.0.vsix`** (`code --install-extension gemini-enterprise-ide-0.2.0.vsix`) — không cần bật Developer mode, không cần Load unpacked!
+- Đẩy `browser-extension/` lên **Microsoft Edge Add-ons Store** (*Hidden* / *Private*), **Chrome Web Store** (*Private / Org-only*), hoặc phân phối tự động qua **`ExtensionInstallForcelist`** (Group Policy / Intune).
+- Khi trình duyệt đã được cấp sẵn extension, mỗi dev chỉ cần cài đúng **1 file `gemini-enterprise-ide-0.2.2.vsix`** (`code --install-extension gemini-enterprise-ide-0.2.2.vsix`)!

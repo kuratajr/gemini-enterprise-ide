@@ -29,7 +29,7 @@ $env:GEMINI_IDE_UNINSTALL='1'; irm https://raw.githubusercontent.com/kuratajr/ge
 
 | Biến môi trường | Mặc định | Mô tả |
 | --- | --- | --- |
-| `GEMINI_IDE_VERSION` | `latest` | Phiên bản release cần cài (ví dụ `v0.2.0` hoặc `latest`). |
+| `GEMINI_IDE_VERSION` | `latest` | Phiên bản release cần cài (ví dụ `v0.2.2` hoặc `latest`). |
 | `GEMINI_IDE_NO_OPEN_BROWSER` | `0` | Đặt `1` để không tự mở `edge://extensions/` và Explorer sau khi cài. |
 | `GEMINI_IDE_UNINSTALL` | `0` | Đặt `1` để gỡ cài đặt VS Code extension và thư mục dữ liệu cục bộ. |
 | `GEMINI_IDE_DRY_RUN` | `0` | Đặt `1` để tải về, xác thực SHA256 và giải nén kiểm thử mà không thay đổi máy. |
@@ -38,21 +38,22 @@ $env:GEMINI_IDE_UNINSTALL='1'; irm https://raw.githubusercontent.com/kuratajr/ge
 
 ---
 
-## Tính năng nổi bật (Highlights)
+## Tính năng nổi bật (Highlights — v0.2.2)
 
-- **All-in-One `.vsix` tích hợp sẵn MCP SSE Hub (`127.0.0.1:3006`):**
-  Không cần cài Node.js hay chạy proxy ngoài; mở VS Code là MCP Hub tự khởi chạy.
-- **10 Multi-Repo MCP Tools tích hợp sẵn:**
-  - `vscode_list_workspaces`, `vscode_get_active_selection`, `vscode_get_diagnostics`, `vscode_get_open_tabs`, `vscode_open_file`, `vscode_apply_edit` (sửa trực tiếp qua `vscode.WorkspaceEdit`, hỗ trợ **`Ctrl+Z` Undo** ngay trong VS Code).
+- **Zero-Friction First-Turn MCP Auto-Inject:**
+  Tự động chèn hướng dẫn công cụ MCP ở lượt chat đầu tiên trên `business.gemini.google` khi đã kết nối (mặc định bật, cấu hình trong Settings → `Tự chèn MCP ở lượt chat đầu`) — không cần bấm Insert thủ công trước khi hỏi!
+- **All-in-One `.vsix` tích hợp Dual-Stack `localhost` MCP SSE Hub (`127.0.0.1:3006` + `[::1]:3006`):**
+  Lắng nghe đồng thời IPv4 và IPv6 loopback trên Windows để Edge/Chrome kết nối ngay lập tức tới `http://localhost:3006/sse` không bị timeout; không cần cài Node.js hay chạy proxy ngoài.
+- **Draggable Floating Orb (`44x44px`) & Compact Floating Panel:**
+  Giao diện **Luxury Obsidian Glass** gọn sạch — mặc định thu gọn thành **Icon nổi** kéo thả tự do, ghi nhớ vị trí, bấm để mở bảng điều khiển nổi không che khung chat, và đặt lại vị trí 1 chạm từ Toolbar Popup hoặc Settings.
+- **1-Click `Mở VS Code` & `Tự mở VS Code`:**
+  Bấm **`Mở VS Code`** trực tiếp từ Toolbar Popup, header bảng nổi, hoặc thanh trạng thái khi Disconnected (và tuỳ chọn bật **`Tự mở VS Code`** để tự khởi chạy VS Code + tự kết nối lại khi mở bảng lúc Offline).
+- **10 Multi-Repo MCP Tools & Multi-Window Leader Failover:**
+  - `vscode_list_workspaces`, `vscode_get_active_selection`, `vscode_get_diagnostics`, `vscode_get_open_tabs`, `vscode_open_file`, `vscode_apply_edit` (qua `vscode.WorkspaceEdit`, hỗ trợ **`Ctrl+Z` Undo** ngay trong VS Code).
   - `repo_list_files`, `repo_read_file`, `repo_search_text`, `repo_write_file`.
-- **Đa cửa sổ & Multi-Repo tự động (Multi-Window Leader Failover):**
-  - Mở nhiều cửa sổ VS Code hoặc Multi-root Workspace cùng lúc: cửa sổ đầu tiên giữ vai trò **Leader** (`MCP :3006`), các cửa sổ còn lại ở chế độ **Standby** (`MCP Worker`) và tự động tiếp quản cổng `3006` khi cửa sổ Leader đóng.
-  - Hỗ trợ `geminiIde.autoScanRoots` trong VS Code Settings để tự quét thêm Git repo (độ sâu ≤ 2) ngay cả khi chưa mở trong VS Code.
-- **Luxury Obsidian Glass Browser Extension cho `business.gemini.google`:**
-  - Hỗ trợ đầy đủ Shadow DOM lồng nhiều tầng của Gemini Enterprise Business (`ucs-standalone-app >> ucs-conversation >> ucs-fast-markdown >> ucs-code-block`).
-  - **Toolbar Popup** hiện đại (Obsidian Glass): bật/tắt nhanh Sidebar, chọn chế độ hiển thị **`Luôn hiện` (`always`)** hoặc **`Chỉ khi bấm` (`on-click`)**, chuyển nhanh bố cục **`Push` / `Overlay`**.
+  - Hỗ trợ nhiều cửa sổ VS Code / Multi-root Workspace (`MCP :3006` leader tự chuyển quyền sang `MCP Worker` khi đóng cửa sổ chính) + `geminiIde.autoScanRoots` tự quét Git repo (độ sâu ≤ 2).
 - **Bảo mật mặc định (Local-Only Security):**
-  - Chỉ lắng nghe trên `127.0.0.1`, xác thực Bearer token (`crypto.timingSafeEqual`), chặn request có header `Origin` (`403`), khoá đường dẫn trong phạm vi workspace/repo hợp lệ (symlink-safe & case-insensitive Windows path jail), và `install.ps1` bắt buộc kiểm tra **SHA256** từ `checksums.sha256` trước khi giải nén.
+  - Chỉ lắng nghe trên loopback (`127.0.0.1` / `::1`), xác thực Bearer token (`crypto.timingSafeEqual`), chặn request có header `Origin` (`403`), khoá đường dẫn trong phạm vi workspace/repo hợp lệ (symlink-safe & case-insensitive Windows path jail), và `install.ps1` bắt buộc xác thực **SHA256** từ `checksums.sha256`.
 
 ---
 
@@ -61,8 +62,8 @@ $env:GEMINI_IDE_UNINSTALL='1'; irm https://raw.githubusercontent.com/kuratajr/ge
 ```text
 .
 ├── install.ps1                 # One-line irm installer / updater / uninstaller (SHA256-verified)
-├── vscode-extension/           # All-in-One VS Code Extension + embedded MCP SSE Hub (.vsix)
-├── browser-extension-src/      # Edge/Chrome MV3 Extension (Shadow DOM + Obsidian Glass UI)
+├── vscode-extension/           # All-in-One VS Code Extension + embedded dual-stack MCP SSE Hub (.vsix)
+├── browser-extension-src/      # Edge/Chrome MV3 Extension (Shadow DOM + Floating Orb + Obsidian Glass UI)
 ├── packaging/                  # Install.bat, Install.ps1, build-team-bundle.ps1, quick guide
 ├── LICENSE                     # GPL-3.0-or-later
 ├── LICENSE-UPSTREAM-MIT        # Upstream MIT license
@@ -70,7 +71,7 @@ $env:GEMINI_IDE_UNINSTALL='1'; irm https://raw.githubusercontent.com/kuratajr/ge
 ```
 
 ```powershell
-# 1. Build & package VS Code Extension (.vsix -> release/gemini-enterprise-ide-0.2.0.vsix)
+# 1. Build & package VS Code Extension (.vsix -> release/gemini-enterprise-ide-<version>.vsix)
 Set-Location vscode-extension
 npm ci
 npm run type-check
@@ -81,7 +82,7 @@ Set-Location ..\browser-extension-src
 pnpm install
 pnpm run build
 
-# 3. Stage & package team release ZIP + checksums.sha256
+# 3. Stage & package team release ZIP + latest ZIP + checksums.sha256 (auto-reads version)
 Set-Location ..
 powershell -NoProfile -ExecutionPolicy Bypass -File .\packaging\build-team-bundle.ps1
 ```

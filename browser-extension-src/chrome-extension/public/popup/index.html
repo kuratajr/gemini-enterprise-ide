@@ -100,6 +100,74 @@
         </div>
       </section>
 
+      <section class="glass-card vscode-card" aria-labelledby="vscode-heading">
+        <div class="vscode-top-row">
+          <div class="orb-meta">
+            <span id="vscode-heading" class="card-label">VS Code Hub</span>
+            <span class="orb-hint">Khởi chạy cầu nối MCP :3006</span>
+          </div>
+          <a
+            id="open-vscode-link"
+            href="vscode://"
+            target="_blank"
+            rel="noopener"
+            class="vscode-launch-btn"
+            title="Mở VS Code để kích hoạt MCP Hub"
+          >
+            <svg
+              id="vscode-icon-default"
+              width="13"
+              height="13"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.9"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="m17 3 4 2v14l-4 2-10-9 10-9Z" />
+              <path d="m3 8.5 4 3.5-4 3.5" />
+            </svg>
+            <svg
+              id="vscode-icon-done"
+              class="is-hidden"
+              width="13"
+              height="13"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2.2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M20 6 9 17l-5-5" />
+            </svg>
+            <span id="open-vscode-label">Mở VS Code</span>
+          </a>
+        </div>
+
+        <div class="card-divider" aria-hidden="true"></div>
+
+        <div class="switch-row">
+          <div class="orb-meta">
+            <span id="auto-launch-heading" class="switch-label">Tự mở VS Code</span>
+            <span class="orb-hint">Khi bấm mở bảng lúc Disconnected</span>
+          </div>
+          <button
+            id="auto-launch-vscode-btn"
+            type="button"
+            class="toggle-switch"
+            role="switch"
+            aria-checked="false"
+            aria-labelledby="auto-launch-heading"
+          >
+            <span class="toggle-thumb" aria-hidden="true"></span>
+          </button>
+        </div>
+      </section>
+
       <section class="glass-card orb-card" aria-labelledby="orb-pos-heading">
         <div class="orb-row">
           <div class="orb-meta">

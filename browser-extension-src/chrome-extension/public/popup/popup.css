@@ -49,8 +49,8 @@ body {
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 13px 13px 11px;
+  gap: 9px;
+  padding: 12px 13px 10px;
   background:
     radial-gradient(ellipse 95% 42% at 50% -12%, rgba(217, 185, 130, 0.11), rgba(52, 211, 153, 0.04) 55%, transparent 100%),
     var(--bg-obsidian);
@@ -196,7 +196,7 @@ body {
   display: flex;
   align-items: center;
   gap: 7px;
-  padding: 6px 9px;
+  padding: 5.5px 9px;
   border-radius: 8px;
   background: rgba(255, 255, 255, 0.025);
   border: 1px solid var(--border-hairline);
@@ -239,7 +239,7 @@ body {
 
 .cta-btn {
   width: 100%;
-  height: 40px;
+  height: 38px;
   padding: 0 12px;
   display: flex;
   align-items: center;
@@ -342,7 +342,7 @@ body {
 
 /* Obsidian Glass Cards */
 .glass-card {
-  padding: 10px;
+  padding: 9px 10px;
   border-radius: var(--radius-card);
   background: var(--bg-card);
   border: 1px solid var(--border-hairline);
@@ -353,7 +353,7 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 8px;
+  margin-bottom: 7px;
 }
 
 .card-label {
@@ -389,7 +389,7 @@ body {
   flex-direction: column;
   align-items: flex-start;
   gap: 2px;
-  padding: 7px 8px;
+  padding: 6.5px 8px;
   border-radius: 7px;
   border: 1px solid transparent;
   background: transparent;
@@ -435,16 +435,116 @@ body {
   color: var(--text-secondary);
 }
 
-/* Floating Orb Position Reset Card */
-.orb-card {
-  padding: 9px 10px;
+/* VS Code Hub Card */
+.vscode-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
+.vscode-top-row,
+.switch-row,
 .orb-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+
+.card-divider {
+  height: 1px;
+  background: var(--border-hairline);
+  margin: 0 -2px;
+}
+
+.vscode-launch-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(96, 165, 250, 0.34);
+  background: linear-gradient(180deg, rgba(59, 130, 246, 0.2), rgba(37, 99, 235, 0.12));
+  color: #dbeafe;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    background 150ms var(--ease-luxury),
+    border-color 150ms var(--ease-luxury),
+    color 150ms var(--ease-luxury),
+    transform 120ms var(--ease-luxury);
+}
+
+.vscode-launch-btn:hover {
+  border-color: rgba(147, 197, 253, 0.56);
+  background: linear-gradient(180deg, rgba(59, 130, 246, 0.3), rgba(37, 99, 235, 0.18));
+  color: #ffffff;
+}
+
+.vscode-launch-btn:active {
+  transform: translateY(0.5px);
+}
+
+.vscode-launch-btn.is-done {
+  border-color: var(--accent-emerald-border);
+  background: var(--accent-emerald-soft);
+  color: #a7f3d0;
+}
+
+.switch-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: #dce2ee;
+}
+
+.toggle-switch {
+  position: relative;
+  width: 34px;
+  height: 19px;
+  padding: 2px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-well);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    background 160ms var(--ease-luxury),
+    border-color 160ms var(--ease-luxury);
+}
+
+.toggle-switch[aria-checked='true'] {
+  background: rgba(52, 211, 153, 0.24);
+  border-color: var(--accent-emerald-border);
+}
+
+.toggle-thumb {
+  display: block;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: var(--text-secondary);
+  transform: translateX(0);
+  transition:
+    transform 160ms var(--ease-luxury),
+    background 160ms var(--ease-luxury);
+}
+
+.toggle-switch[aria-checked='true'] .toggle-thumb {
+  background: var(--accent-emerald);
+  transform: translateX(15px);
+  box-shadow: 0 0 8px rgba(52, 211, 153, 0.55);
+}
+
+/* Floating Orb Position Reset Card */
+.orb-card {
+  padding: 8.5px 10px;
 }
 
 .orb-meta {
@@ -508,7 +608,7 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding-top: 8px;
+  padding-top: 7px;
   border-top: 1px solid var(--border-hairline);
 }
 
@@ -546,7 +646,8 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
-button:focus-visible {
+button:focus-visible,
+a:focus-visible {
   outline: 2px solid rgba(217, 185, 130, 0.6);
   outline-offset: 1px;
 }

@@ -2,7 +2,7 @@
   "name": "gemini-enterprise-ide",
   "displayName": "Gemini Enterprise IDE Bridge",
   "description": "All-in-one MCP SSE Hub and multi-repo bridge for Gemini Enterprise (business.gemini.google)",
-  "version": "0.2.0",
+  "version": "0.2.2",
   "publisher": "local",
   "license": "MIT",
   "repository": "https://github.com/kuratajr/gemini-enterprise-ide",
@@ -30,7 +30,7 @@
           "default": 3006,
           "minimum": 1024,
           "maximum": 65535,
-          "description": "Localhost TCP port (127.0.0.1) for the embedded MCP SSE Hub."
+          "description": "Localhost TCP port (127.0.0.1 and ::1) for the embedded MCP SSE Hub."
         },
         "geminiIde.chatUrl": {
           "type": "string",
@@ -65,7 +65,7 @@
   "scripts": {
     "type-check": "tsc --noEmit -p .",
     "build": "node scripts/build.mjs",
-    "package:vsix": "npm run build && npx vsce package --no-dependencies --allow-missing-repository -o ../release/gemini-enterprise-ide-0.2.0.vsix"
+    "package:vsix": "npm run build && npx vsce package --no-dependencies --allow-missing-repository -o ../release/gemini-enterprise-ide-0.2.2.vsix"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.1"

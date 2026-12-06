@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
-  [string]$RepoRoot = ''
+  [string]$RepoRoot = '',
+  [string]$Version = ''
 )
 
 Set-StrictMode -Version Latest
@@ -10,9 +11,30 @@ if ([string]::IsNullOrWhiteSpace($RepoRoot)) {
   $RepoRoot = Split-Path -Parent $PSScriptRoot
 }
 
-$bundleName = 'GeminiEnterpriseIDE-v0.2.0'
+if ([string]::IsNullOrWhiteSpace($Version)) {
+  $pkgCandidates = @(
+    (Join-Path $RepoRoot 'vscode-extension\package.json'),
+    (Join-Path $RepoRoot 'vscode-mcp-bridge\extension\package.json')
+  )
+  foreach ($pkgPath in $pkgCandidates) {
+    if (Test-Path -LiteralPath $pkgPath) {
+      $pkgObj = Get-Content -LiteralPath $pkgPath -Raw | ConvertFrom-Json
+      if ($null -ne $pkgObj -and -not [string]::IsNullOrWhiteSpace($pkgObj.version)) {
+        $Version = [string]$pkgObj.version
+        break
+      }
+    }
+  }
+}
+
+if ([string]::IsNullOrWhiteSpace($Version)) {
+  $Version = '0.2.2'
+}
+$Version = $Version.Trim().TrimStart('v', 'V')
+
+$bundleName = "GeminiEnterpriseIDE-v$Version"
 $latestZipName = 'GeminiEnterpriseIDE-latest.zip'
-$vsixFileName = 'gemini-enterprise-ide-0.2.0.vsix'
+$vsixFileName = "gemini-enterprise-ide-$Version.vsix"
 $checksumsFileName = 'checksums.sha256'
 
 $releaseDir = Join-Path $RepoRoot 'release'
@@ -37,12 +59,12 @@ $packagingFiles = @(
 )
 
 if (-not (Test-Path -LiteralPath $vsixSource)) {
-  Write-Error "[build-team-bundle] Missing VSIX input: $vsixSource. Run 'npm run package:vsix' in vscode-extension first."
+  Write-Error "[build-team-bundle] Missing VSIX input: $vsixSource. Run 'npm run package:vsix' first."
   exit 1
 }
 
 if ([string]::IsNullOrWhiteSpace($browserDistDir)) {
-  Write-Error "[build-team-bundle] Missing browser extension build (manifest.json) under browser-extension-src\dist. Run 'pnpm run build' in browser-extension-src first."
+  Write-Error "[build-team-bundle] Missing browser extension build (manifest.json) under browser-extension-src\dist or MCP-SuperAssistant-G\dist."
   exit 1
 }
 
@@ -67,7 +89,7 @@ if (Test-Path -LiteralPath $stagingDir) {
 
 New-Item -ItemType Directory -Path $stagingBrowserDir -Force | Out-Null
 
-Write-Host "[build-team-bundle] Staging $vsixFileName ..."
+Write-Host "[build-team-bundle] Staging $vsixFileName (v$Version)..."
 Copy-Item -LiteralPath $vsixSource -Destination (Join-Path $stagingDir $vsixFileName) -Force
 
 Write-Host "[build-team-bundle] Staging browser-extension from $browserDistDir ..."

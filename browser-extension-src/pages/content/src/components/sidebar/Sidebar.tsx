@@ -3,7 +3,7 @@ import { useI18n } from '@extension/shared';
 import { useCurrentAdapter } from '@src/hooks/useAdapter';
 import { useTheme, useSidebarState, useUserPreferences, useConnectionStatus } from '@src/hooks';
 import { useToolStore } from '@src/stores';
-import ServerStatus from './ServerStatus/ServerStatus';
+import ServerStatus, { AUTO_LAUNCH_VSCODE_KEY, launchVsCodeAndReconnect } from './ServerStatus/ServerStatus';
 import ConsentBanner from './ConsentBanner';
 import AvailableTools from './AvailableTools/AvailableTools';
 import InstructionManager from './Instructions/InstructionManager';
@@ -27,6 +27,7 @@ const ORB_SIZE = 44;
 const EDGE_PAD = 12;
 const PANEL_GAP = 10;
 const DRAG_THRESHOLD_PX = 5;
+const AUTO_LAUNCH_VSCODE_COOLDOWN_MS = 10_000;
 
 type Theme = 'light' | 'dark' | 'system';
 const THEME_CYCLE: Theme[] = ['light', 'dark', 'system'];
@@ -209,6 +210,8 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
   const [isReconnectingHeader, setIsReconnectingHeader] = useState(false);
   const [showServerDrawer, setShowServerDrawer] = useState(false);
   const [displayMode, setDisplayModeState] = useState<SidebarDisplayMode>('on-click');
+  const [autoLaunchVsCode, setAutoLaunchVsCode] = useState<boolean>(false);
+  const lastAutoLaunchAtRef = useRef<number>(0);
 
   // Viewport & Draggable Floating Orb position state
   const [viewport, setViewport] = useState(() => ({
@@ -310,22 +313,40 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
     return () => window.removeEventListener('resize', handleWindowResize);
   }, []);
 
-  // Sync display mode ('on-click' default vs 'always') with chrome.storage.local
+  // Sync display mode ('on-click' default vs 'always') & auto-launch VS Code flag with chrome.storage.local
   useEffect(() => {
     let mounted = true;
     void getSidebarDisplayMode().then(mode => {
       if (mounted) setDisplayModeState(mode);
     });
 
+    const loadAutoLaunchFlag = async () => {
+      try {
+        if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+          const result = await chrome.storage.local.get(AUTO_LAUNCH_VSCODE_KEY);
+          if (mounted) {
+            setAutoLaunchVsCode(result?.[AUTO_LAUNCH_VSCODE_KEY] === true);
+          }
+        }
+      } catch {
+        // default false
+      }
+    };
+    void loadAutoLaunchFlag();
+
     if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
       const handleStorageChanged = (
         changes: Record<string, chrome.storage.StorageChange>,
         areaName: string,
       ) => {
-        if (areaName === 'local' && changes[SIDEBAR_DISPLAY_MODE_KEY]) {
+        if (areaName !== 'local') return;
+        if (changes[SIDEBAR_DISPLAY_MODE_KEY]) {
           const nextMode: SidebarDisplayMode =
             changes[SIDEBAR_DISPLAY_MODE_KEY].newValue === 'always' ? 'always' : 'on-click';
           setDisplayModeState(nextMode);
+        }
+        if (changes[AUTO_LAUNCH_VSCODE_KEY]) {
+          setAutoLaunchVsCode(changes[AUTO_LAUNCH_VSCODE_KEY].newValue === true);
         }
       };
       chrome.storage.onChanged.addListener(handleStorageChanged);
@@ -542,6 +563,27 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
     setIsDragging(false);
   }, []);
 
+  const handleLaunchVsCode = useCallback(() => {
+    lastAutoLaunchAtRef.current = Date.now();
+    launchVsCodeAndReconnect(forceReconnect, () => {
+      void refreshTools(true).catch(() => undefined);
+    });
+  }, [forceReconnect, refreshTools]);
+
+  const handleOrbToggle = useCallback(() => {
+    const opening = !sidebarVisible;
+    setFloatingPanelOpen(opening);
+    if (opening && autoLaunchVsCode && serverStatus !== 'connected') {
+      const now = Date.now();
+      if (now - lastAutoLaunchAtRef.current >= AUTO_LAUNCH_VSCODE_COOLDOWN_MS) {
+        lastAutoLaunchAtRef.current = now;
+        launchVsCodeAndReconnect(forceReconnect, () => {
+          void refreshTools(true).catch(() => undefined);
+        });
+      }
+    }
+  }, [sidebarVisible, setFloatingPanelOpen, autoLaunchVsCode, serverStatus, forceReconnect, refreshTools]);
+
   const endDrag = useCallback(
     (e: React.PointerEvent<HTMLElement>) => {
       const drag = dragRef.current;
@@ -568,10 +610,10 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
         setOrbPos(finalPos);
         persistOrbPos(finalPos);
       } else if (drag.source === 'orb') {
-        setFloatingPanelOpen(!sidebarVisible);
+        handleOrbToggle();
       }
     },
-    [persistOrbPos, setFloatingPanelOpen, sidebarVisible],
+    [persistOrbPos, handleOrbToggle],
   );
 
   const handleToggleDisplayMode = useCallback(() => {
@@ -661,7 +703,7 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
         : 'disconnected';
 
   const panelPosition = useMemo(
-    () => computePanelPosition(orbPos.x, orbPos.y, 320, 540, viewport.vw, viewport.vh),
+    () => computePanelPosition(orbPos.x, orbPos.y, 332, 540, viewport.vw, viewport.vh),
     [orbPos.x, orbPos.y, viewport.vw, viewport.vh],
   );
 
@@ -746,6 +788,29 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
             </div>
 
             <div className="flex shrink-0 items-center gap-0.5">
+              {/* 1-Click Launch VS Code & Auto-Reconnect */}
+              <button
+                type="button"
+                onClick={handleLaunchVsCode}
+                className="sidebar-icon-btn vscode-btn"
+                title="Mở VS Code"
+                aria-label="Open VS Code">
+                <svg
+                  width="13"
+                  height="13"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.9"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true">
+                  <path d="M16 3v18l4 -2.5v-13z" />
+                  <path d="M9.165 13.903l-4.165 3.597l-2 -1l4.333 -4.5m1.735 -1.802l6.932 -7.198v5l-4.795 4.141" />
+                  <path d="M16 16.5l-11 -10l-2 1l13 13.5" />
+                </svg>
+              </button>
+
               {/* Inline Reconnect */}
               <button
                 type="button"
@@ -932,7 +997,7 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
         onKeyDown={e => {
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
-            setFloatingPanelOpen(!sidebarVisible);
+            handleOrbToggle();
           }
         }}
         aria-label={

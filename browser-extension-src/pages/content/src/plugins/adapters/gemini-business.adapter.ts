@@ -2,6 +2,10 @@ import { BaseAdapterPlugin } from './base.adapter';
 import type { AdapterCapability, PluginContext, ChipAnchors, ComposerSnapshot } from '../plugin-types';
 import { GEMINI_BUSINESS_DEFAULT_CONFIG } from './defaultConfigs/gemini-business.config';
 import { inputChips } from '../../services/input-chips';
+import { useConnectionStore } from '../../stores/connection.store';
+import { useToolStore } from '../../stores/tool.store';
+import { useUIStore } from '../../stores/ui.store';
+import { generateInstructionsForPreferences } from '../../components/sidebar/Instructions/instructionPipeline';
 import {
   GEMINI_BUSINESS_HOST,
   createDeepShadowObserver,
@@ -34,16 +38,26 @@ interface PopoverInsertionPoint {
   insertBefore: Element | null;
 }
 
+export const AUTO_INJECT_FIRST_TURN_KEY = 'mcp_auto_inject_first_turn';
+
 const STYLE_ELEMENT_ID = 'mcp-gemini-business-button-styles';
 const POPOVER_CONTAINER_ID = 'mcp-popover-container';
 const SEARCH_BAR_SELECTOR = 'ucs-search-bar';
 const STOP_BUTTON_SELECTOR = '.send-button.stop';
 const ACTIONS_GAP_SELECTOR = 'div.actions-gap';
+const QUESTION_BLOCK_SELECTOR = '.question-block';
+const CHAT_LANDING_SELECTOR = 'ucs-chat-landing';
+const PROSEMIRROR_MATCH_SELECTOR = 'div.ProseMirror[contenteditable="true"], div.ProseMirror';
+const SUBMIT_BUTTON_MATCH_SELECTOR =
+  'md-filled-tonal-icon-button.send-button.submit, .send-button.submit, md-filled-tonal-icon-button[aria-label="Submit"]';
 const NON_SEND_ARIA_RE = /stop|pause|mic|voice/i;
 const SUBMIT_WAIT_TIMEOUT_MS = 4000;
 const SUBMIT_POLL_INTERVAL_MS = 100;
 const PASTE_VERIFY_DELAY_MS = 60;
 const EXEC_COMMAND_VERIFY_DELAY_MS = 50;
+const AUTO_INJECT_SELECTION_SYNC_MS = 20;
+const AUTO_INJECT_RECONCILE_DELAY_MS = 80;
+const AUTO_INJECT_SUBMIT_WAIT_MS = 600;
 const PERIODIC_POPOVER_CHECK_MS = 4000;
 const OBSERVER_REINJECT_DEBOUNCE_MS = 150;
 
@@ -91,6 +105,18 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
   private domObserversSetup: boolean = false;
   private uiIntegrationSetup: boolean = false;
   private submitInFlight: boolean = false;
+
+  // First-turn MCP auto-inject state & capture listeners
+  private autoInjectFirstTurn: boolean = true;
+  private isAutoInjectingFirstTurn: boolean = false;
+  private injectedFirstTurnUrl: string | null = null;
+  private injectedLandingElement: Element | null = null;
+  private firstTurnListenersSetup: boolean = false;
+  private firstTurnKeydownHandler: ((event: KeyboardEvent) => void) | null = null;
+  private firstTurnClickHandler: ((event: MouseEvent) => void) | null = null;
+  private storageChangeHandler:
+    | ((changes: Record<string, chrome.storage.StorageChange>, areaName: string) => void)
+    | null = null;
 
   // Instance tracking for debugging
   private static instanceCount = 0;
@@ -140,6 +166,7 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
     this.setupDOMObservers();
     this.setupUIIntegration();
     this.setupPeriodicPopoverCheck();
+    this.setupFirstTurnAutoInject();
 
     this.context.eventBus.emit('adapter:activated', {
       pluginName: this.name,
@@ -157,6 +184,7 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
     this.context.logger.debug('Deactivating GeminiBusiness adapter...');
 
     this.clearAllTimers();
+    this.cleanupFirstTurnAutoInject();
     this.cleanupDOMObservers();
     this.cleanupUIIntegration();
     this.removeInjectedStyles();
@@ -177,6 +205,7 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
     this.context.logger.debug('Cleaning up GeminiBusiness adapter...');
 
     this.clearAllTimers();
+    this.cleanupFirstTurnAutoInject();
     this.cleanupDOMObservers();
     this.cleanupUIIntegration();
     this.removeInjectedStyles();
@@ -507,6 +536,8 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
   onPageChanged?(url: string, oldUrl?: string): void {
     this.context.logger.debug(`GeminiBusiness page changed: from ${oldUrl || 'N/A'} to ${url}`);
     this.lastUrl = url;
+    this.injectedFirstTurnUrl = null;
+    this.injectedLandingElement = null;
 
     if (this.currentStatus !== 'active') return;
 
@@ -657,6 +688,365 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
           winSelection.addRange(range);
         }
       }
+    }
+  }
+
+  private selectAllContent(element: HTMLElement): void {
+    element.focus();
+    const range = document.createRange();
+    range.selectNodeContents(element);
+
+    const root = element.getRootNode();
+    const shadowWithSelection = root as ShadowRoot & { getSelection?: () => Selection | null };
+    const selection =
+      typeof shadowWithSelection?.getSelection === 'function'
+        ? shadowWithSelection.getSelection()
+        : window.getSelection();
+
+    if (selection) {
+      try {
+        selection.removeAllRanges();
+        selection.addRange(range);
+      } catch {
+        const winSelection = window.getSelection();
+        if (winSelection) {
+          winSelection.removeAllRanges();
+          winSelection.addRange(range);
+        }
+      }
+    }
+  }
+
+  // --- First-turn MCP auto-inject ---
+
+  private setupFirstTurnAutoInject(): void {
+    if (this.firstTurnListenersSetup) return;
+
+    // Hydrate toggle preference from chrome.storage.local (default true)
+    try {
+      if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+        chrome.storage.local
+          .get(AUTO_INJECT_FIRST_TURN_KEY)
+          .then(result => {
+            this.autoInjectFirstTurn = result?.[AUTO_INJECT_FIRST_TURN_KEY] !== false;
+          })
+          .catch(() => {
+            this.autoInjectFirstTurn = true;
+          });
+      }
+    } catch {
+      this.autoInjectFirstTurn = true;
+    }
+
+    if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
+      this.storageChangeHandler = (changes, areaName) => {
+        if (areaName === 'local' && changes[AUTO_INJECT_FIRST_TURN_KEY]) {
+          this.autoInjectFirstTurn = changes[AUTO_INJECT_FIRST_TURN_KEY].newValue !== false;
+        }
+      };
+      try {
+        chrome.storage.onChanged.addListener(this.storageChangeHandler);
+      } catch {
+        this.storageChangeHandler = null;
+      }
+    }
+
+    // Capture-phase listeners on document pierce open ShadowRoots via composedPath()
+    this.firstTurnKeydownHandler = (event: KeyboardEvent) => {
+      if (
+        event.key !== 'Enter' ||
+        event.shiftKey ||
+        event.ctrlKey ||
+        event.altKey ||
+        event.metaKey ||
+        event.isComposing ||
+        event.keyCode === 229
+      ) {
+        return;
+      }
+
+      const path = typeof event.composedPath === 'function' ? event.composedPath() : [event.target];
+      const editor = path.find(
+        (node): node is HTMLElement => node instanceof HTMLElement && node.matches(PROSEMIRROR_MATCH_SELECTOR),
+      );
+      if (!editor) return;
+
+      this.maybeInterceptFirstTurnSend(event, editor);
+    };
+
+    this.firstTurnClickHandler = (event: MouseEvent) => {
+      if (event.button !== 0) return;
+
+      const path = typeof event.composedPath === 'function' ? event.composedPath() : [event.target];
+      const submitBtn = path.find(
+        (node): node is MdIconButtonElement =>
+          node instanceof HTMLElement &&
+          node.matches(SUBMIT_BUTTON_MATCH_SELECTOR) &&
+          !node.classList.contains('microphone') &&
+          !node.classList.contains('stop'),
+      );
+      if (!submitBtn) return;
+
+      if (this.isSendButtonDisabled(submitBtn, this.getInnerMdButton(submitBtn))) return;
+
+      const editor = this.findChatInput();
+      if (!editor) return;
+
+      this.maybeInterceptFirstTurnSend(event, editor);
+    };
+
+    document.addEventListener('keydown', this.firstTurnKeydownHandler, true);
+    document.addEventListener('click', this.firstTurnClickHandler, true);
+    this.firstTurnListenersSetup = true;
+    this.context.logger.debug('First-turn MCP auto-inject capture listeners attached');
+  }
+
+  private cleanupFirstTurnAutoInject(): void {
+    if (this.firstTurnKeydownHandler) {
+      document.removeEventListener('keydown', this.firstTurnKeydownHandler, true);
+      this.firstTurnKeydownHandler = null;
+    }
+    if (this.firstTurnClickHandler) {
+      document.removeEventListener('click', this.firstTurnClickHandler, true);
+      this.firstTurnClickHandler = null;
+    }
+    if (this.storageChangeHandler && typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
+      try {
+        chrome.storage.onChanged.removeListener(this.storageChangeHandler);
+      } catch {
+        // ignore invalidated extension context
+      }
+      this.storageChangeHandler = null;
+    }
+    this.firstTurnListenersSetup = false;
+    this.isAutoInjectingFirstTurn = false;
+    this.injectedFirstTurnUrl = null;
+    this.injectedLandingElement = null;
+  }
+
+  private hasAlreadyInjectedCurrentSession(): boolean {
+    if (this.injectedFirstTurnUrl !== window.location.href) {
+      return false;
+    }
+    // If Lit swapped in a brand-new ucs-chat-landing at the same URL (e.g. New Chat), allow injection
+    if (this.injectedLandingElement) {
+      const currentLanding = querySelectorDeep(CHAT_LANDING_SELECTOR);
+      if (currentLanding && currentLanding !== this.injectedLandingElement) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private isFirstTurnChat(): boolean {
+    if (this.hasAlreadyInjectedCurrentSession()) {
+      return false;
+    }
+    return querySelectorAllDeep(QUESTION_BLOCK_SELECTOR).length === 0;
+  }
+
+  private getComposerText(editor: HTMLElement): string {
+    const raw =
+      this.isContentEditableElement(editor) && typeof editor.innerText === 'string'
+        ? editor.innerText
+        : this.getElementContent(editor);
+    return raw.replace(/\u200B/g, '').trim();
+  }
+
+  private hasExistingMcpInstructions(text: string): boolean {
+    return (
+      text.includes('[SuperAssistant tools') ||
+      text.includes('<system>') ||
+      text.includes('[SuperAssistant Operational Instructions]')
+    );
+  }
+
+  private buildCurrentMcpInstructions(): string {
+    const toolState = useToolStore.getState();
+    const enabledTools = toolState.availableTools
+      .filter(tool => toolState.enabledTools.has(tool.name))
+      .map(tool => {
+        const rawSchema = (tool as unknown as { schema?: unknown }).schema;
+        return {
+          name: tool.name,
+          description: tool.description || '',
+          schema:
+            typeof rawSchema === 'string' ? rawSchema : JSON.stringify(tool.input_schema || rawSchema || {}),
+        };
+      });
+
+    if (enabledTools.length === 0) {
+      return '';
+    }
+
+    const prefs = useUIStore.getState().preferences;
+    return generateInstructionsForPreferences(
+      {
+        promptMode: prefs.promptMode || 'compact',
+        customInstructions: prefs.customInstructions,
+        customInstructionsEnabled: prefs.customInstructionsEnabled,
+        useRtkWithWebCodex: prefs.useRtkWithWebCodex || false,
+      },
+      enabledTools,
+    ).trim();
+  }
+
+  private maybeInterceptFirstTurnSend(event: Event, editor: HTMLElement): void {
+    if (this.currentStatus !== 'active' || this.isAutoInjectingFirstTurn || this.submitInFlight) {
+      return;
+    }
+
+    // Condition 1: user preference enabled (default true)
+    if (this.autoInjectFirstTurn === false) {
+      return;
+    }
+
+    // Condition 2: MCP connected AND at least 1 tool enabled
+    if (useConnectionStore.getState().status !== 'connected') {
+      return;
+    }
+    const toolState = useToolStore.getState();
+    const enabledCount = toolState.availableTools.filter(t => toolState.enabledTools.has(t.name)).length;
+    if (enabledCount === 0) {
+      return;
+    }
+
+    // Skip if composer is disabled or actively streaming
+    const searchBar = this.findSearchBar();
+    if (searchBar?.isDisabled || this.hasStopButton(searchBar)) {
+      return;
+    }
+
+    // Condition 3: first turn of this conversation & not already injected in this session
+    if (!this.isFirstTurnChat()) {
+      return;
+    }
+
+    // Condition 4: non-empty user text without existing MCP instructions
+    const existingUserText = this.getComposerText(editor);
+    if (!existingUserText || this.hasExistingMcpInstructions(existingUserText)) {
+      return;
+    }
+
+    // Build exact current instructions synchronously before cancelling the raw send
+    const instructions = this.buildCurrentMcpInstructions();
+    if (!instructions) {
+      return;
+    }
+
+    event.preventDefault();
+    event.stopImmediatePropagation();
+
+    const combinedText = `${instructions}\n\n${existingUserText}`;
+    void this.performFirstTurnAutoInjectAndSend(editor, combinedText);
+  }
+
+  private hasInstructionsAtStart(text: string): boolean {
+    return (
+      text.startsWith('[SuperAssistant tools') ||
+      text.startsWith('[SuperAssistant Operational Instructions]') ||
+      text.startsWith('<system>')
+    );
+  }
+
+  private async replaceProseMirrorContent(editor: HTMLElement, combinedText: string): Promise<boolean> {
+    // 1. Select all & notify ProseMirror selection observer before dispatching paste
+    this.selectAllContent(editor);
+    document.dispatchEvent(new Event('selectionchange'));
+    await this.delay(AUTO_INJECT_SELECTION_SYNC_MS);
+
+    const dataTransfer = new DataTransfer();
+    dataTransfer.setData('text/plain', combinedText);
+    editor.dispatchEvent(
+      new ClipboardEvent('paste', {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        clipboardData: dataTransfer,
+      }),
+    );
+
+    await this.delay(AUTO_INJECT_RECONCILE_DELAY_MS);
+    let after = this.getComposerText(editor);
+    if (this.hasInstructionsAtStart(after)) {
+      return true;
+    }
+
+    // 2. Fallback: native execCommand('insertText') replaces the active selection cleanly
+    this.context.logger.debug(
+      'First-turn auto-inject paste did not replace ProseMirror content cleanly, falling back to execCommand',
+    );
+    this.selectAllContent(editor);
+    document.execCommand('insertText', false, combinedText);
+    editor.dispatchEvent(
+      new InputEvent('input', {
+        bubbles: true,
+        composed: true,
+        inputType: 'insertText',
+        data: combinedText,
+      }),
+    );
+
+    await this.delay(AUTO_INJECT_RECONCILE_DELAY_MS);
+    after = this.getComposerText(editor);
+    return this.hasExistingMcpInstructions(after);
+  }
+
+  private async performFirstTurnAutoInjectAndSend(editor: HTMLElement, combinedText: string): Promise<void> {
+    this.isAutoInjectingFirstTurn = true;
+    try {
+      const targetEditor = editor.isConnected ? editor : this.findChatInput();
+      if (!targetEditor) {
+        this.context.logger.warn('First-turn auto-inject aborted: ProseMirror editor disconnected');
+        return;
+      }
+
+      const replaced = await this.replaceProseMirrorContent(targetEditor, combinedText);
+      if (replaced) {
+        this.injectedFirstTurnUrl = window.location.href;
+        this.injectedLandingElement = querySelectorDeep(CHAT_LANDING_SELECTOR);
+        this.context.logger.debug('First-turn MCP instructions prepended successfully');
+      } else {
+        this.context.logger.warn('First-turn MCP instruction prepend did not verify; sending current prompt');
+      }
+
+      // Wait briefly if .send-button.submit is still reconciling after content replacement
+      const deadline = Date.now() + AUTO_INJECT_SUBMIT_WAIT_MS;
+      let searchBar = this.findSearchBar();
+      let sendBtn = this.findSendButton(searchBar);
+      while (
+        Date.now() < deadline &&
+        (!sendBtn ||
+          sendBtn.classList.contains('microphone') ||
+          sendBtn.classList.contains('stop') ||
+          this.isSendButtonDisabled(sendBtn, this.getInnerMdButton(sendBtn)))
+      ) {
+        await this.delay(40);
+        searchBar = this.findSearchBar();
+        sendBtn = this.findSendButton(searchBar);
+      }
+
+      if (
+        sendBtn &&
+        !sendBtn.classList.contains('microphone') &&
+        !sendBtn.classList.contains('stop') &&
+        !NON_SEND_ARIA_RE.test(this.getControlAriaLabel(sendBtn))
+      ) {
+        const innerBtn = this.getInnerMdButton(sendBtn);
+        if (!this.isSendButtonDisabled(sendBtn, innerBtn)) {
+          (innerBtn ?? sendBtn).click();
+          return;
+        }
+      }
+
+      // Fallback to Enter key if no enabled submit button was resolved
+      await this.submitWithEnterKey(searchBar);
+    } catch (error) {
+      this.context.logger.error(
+        `Error during first-turn MCP auto-inject: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    } finally {
+      this.isAutoInjectingFirstTurn = false;
     }
   }
 

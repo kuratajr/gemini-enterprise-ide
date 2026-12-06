@@ -66,7 +66,7 @@ interface ToolResult {
 }
 
 const HUB_SERVER_NAME = 'gemini-enterprise-ide';
-const HUB_SERVER_VERSION = '0.2.0';
+const HUB_SERVER_VERSION = '0.2.2';
 
 const DEFAULT_RETRY_INTERVAL_MS = 5000;
 const MAX_READ_FILE_BYTES = 5 * 1024 * 1024;
@@ -990,7 +990,8 @@ export class McpHubLeader {
   private boundPort: number;
   private role: 'leader' | 'standby' | 'stopped' = 'stopped';
   private lastError: string | null = null;
-  private httpServer: http.Server | null = null;
+  private httpServerV4: http.Server | null = null;
+  private httpServerV6: http.Server | null = null;
   private retryTimer: ReturnType<typeof setInterval> | null = null;
   private readonly sessions = new Map<string, SessionEntry>();
   private promotionInFlight = false;
@@ -1016,7 +1017,7 @@ export class McpHubLeader {
     this.stopped = false;
     this.clearRetryTimer();
 
-    if (this.role === 'leader' && this.httpServer) {
+    if (this.role === 'leader' && this.httpServerV4) {
       return this.getStatus();
     }
 
@@ -1045,24 +1046,43 @@ export class McpHubLeader {
       }),
     );
 
-    const srv = this.httpServer;
-    this.httpServer = null;
-    if (srv) {
-      await new Promise<void>(resolve => {
-        try {
-          srv.close(() => resolve());
-          if (typeof srv.closeAllConnections === 'function') {
-            srv.closeAllConnections();
-          }
-        } catch {
-          resolve();
-        }
-      });
-    }
+    const srvV6 = this.httpServerV6;
+    const srvV4 = this.httpServerV4;
+    this.httpServerV6 = null;
+    this.httpServerV4 = null;
+    // Close IPv6 companion before IPv4 leader-lock socket so standby failover
+    // never acquires 127.0.0.1 while [::1] is still bound by the outgoing leader.
+    await this.closeHttpServer(srvV6);
+    await this.closeHttpServer(srvV4);
 
     this.role = 'stopped';
     this.lastError = null;
     this.emitState();
+  }
+
+  private closeHttpServer(srv: http.Server | null): Promise<void> {
+    if (!srv) return Promise.resolve();
+    return new Promise<void>(resolve => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      try {
+        if (!srv.listening) {
+          srv.close(() => finish());
+          finish();
+          return;
+        }
+        srv.close(() => finish());
+        if (typeof srv.closeAllConnections === 'function') {
+          srv.closeAllConnections();
+        }
+      } catch {
+        finish();
+      }
+    });
   }
 
   public async updatePort(port: number): Promise<McpHubStatus> {
@@ -1110,56 +1130,100 @@ export class McpHubLeader {
     if (this.stopped || this.promotionInFlight) return;
     this.promotionInFlight = true;
 
-    const srv = http.createServer((req, res) => {
+    const srvV4 = http.createServer((req, res) => {
       void this.handleHttpRequest(req, res);
     });
 
     try {
       await new Promise<void>((resolve, reject) => {
         const onError = (err: NodeJS.ErrnoException) => {
-          srv.removeListener('listening', onListening);
+          srvV4.removeListener('listening', onListening);
           reject(err);
         };
         const onListening = () => {
-          srv.removeListener('error', onError);
+          srvV4.removeListener('error', onError);
           resolve();
         };
-        srv.once('error', onError);
-        srv.once('listening', onListening);
-        srv.listen(this.port, '127.0.0.1');
+        srvV4.once('error', onError);
+        srvV4.once('listening', onListening);
+        srvV4.listen({ host: '127.0.0.1', port: this.port });
       });
 
       if (this.stopped) {
-        await new Promise<void>(resolve => srv.close(() => resolve()));
+        await this.closeHttpServer(srvV4);
         return;
       }
 
-      const addr = srv.address();
+      const addr = srvV4.address();
       if (addr && typeof addr === 'object') {
         this.boundPort = addr.port;
       } else {
         this.boundPort = this.port;
       }
 
-      srv.on('error', (err: Error) => {
+      // Bind companion IPv6 loopback listener (::1) on the exact same port so
+      // Windows clients resolving `localhost` to ::1 connect immediately.
+      let srvV6: http.Server | null = null;
+      const candidateV6 = http.createServer((req, res) => {
+        void this.handleHttpRequest(req, res);
+      });
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const onError = (err: NodeJS.ErrnoException) => {
+            candidateV6.removeListener('listening', onListening);
+            reject(err);
+          };
+          const onListening = () => {
+            candidateV6.removeListener('error', onError);
+            resolve();
+          };
+          candidateV6.once('error', onError);
+          candidateV6.once('listening', onListening);
+          candidateV6.listen({ host: '::1', port: this.boundPort, ipv6Only: true });
+        });
+        srvV6 = candidateV6;
+      } catch (v6Err: unknown) {
+        const v6Code = (v6Err as NodeJS.ErrnoException)?.code;
+        const v6Msg = (v6Err as Error)?.message || String(v6Err);
+        await this.closeHttpServer(candidateV6);
+        if (!this.stopped) {
+          this.logMsg(
+            `IPv6 loopback bind on [::1]:${this.boundPort} skipped (${v6Code || 'error'}: ${v6Msg}); continuing on 127.0.0.1 only.`,
+          );
+        }
+      }
+
+      if (this.stopped) {
+        await this.closeHttpServer(srvV6);
+        await this.closeHttpServer(srvV4);
+        return;
+      }
+
+      srvV4.on('error', (err: Error) => {
         this.lastError = err.message;
-        this.logMsg(`MCP Hub server error: ${err.message}`);
+        this.logMsg(`MCP Hub IPv4 server error: ${err.message}`);
         this.emitState();
       });
+      if (srvV6) {
+        srvV6.on('error', (err: Error) => {
+          this.logMsg(`MCP Hub IPv6 server error: ${err.message}`);
+        });
+      }
 
-      this.httpServer = srv;
+      this.httpServerV4 = srvV4;
+      this.httpServerV6 = srvV6;
       this.role = 'leader';
       this.lastError = null;
       this.clearRetryTimer();
-      this.logMsg(`MCP Hub promoted to leader on http://127.0.0.1:${this.boundPort}`);
+      this.logMsg(
+        srvV6
+          ? `MCP Hub promoted to leader on http://127.0.0.1:${this.boundPort} and http://[::1]:${this.boundPort}`
+          : `MCP Hub promoted to leader on http://127.0.0.1:${this.boundPort} (IPv4 only)`,
+      );
       this.emitState();
     } catch (err: unknown) {
       const code = (err as NodeJS.ErrnoException)?.code;
-      try {
-        srv.close();
-      } catch {
-        // ignore
-      }
+      await this.closeHttpServer(srvV4);
       if (this.stopped) return;
 
       if (code === 'EADDRINUSE') {
