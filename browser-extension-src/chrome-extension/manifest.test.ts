@@ -75,3 +75,10 @@ test('manifest enables toolbar action popup with existing popup assets and icons
     assert.equal(existsSync(join(publicDir, relPath)), true, `Missing public asset: ${relPath}`);
   }
 });
+
+test('manifest host_permissions include local loopback MCP Hub origins (localhost, 127.0.0.1, [::1])', () => {
+  const perms = buildHostPermissions(false);
+  assert.ok(perms.includes('http://localhost/*'));
+  assert.ok(perms.includes('http://127.0.0.1/*'));
+  assert.ok(perms.includes('http://[::1]/*'));
+});

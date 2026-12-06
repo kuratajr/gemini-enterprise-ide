@@ -4,9 +4,13 @@ import * as http from 'http';
 import * as net from 'net';
 import * as vscode from 'vscode';
 import {
+  DEFAULT_CHAT_SPLIT_RATIO,
   MAX_DIAGNOSTICS_ITEMS,
   MAX_REQUEST_BODY_BYTES,
   MAX_TEXT_SNIPPET_CHARS,
+  buildWindowsAutoSnapScript,
+  clampChatSplitRatio,
+  encodePowerShellCommand,
   findChatBrowserExecutable,
   findUniqueReplacement,
   generateAuthToken,
@@ -48,6 +52,8 @@ interface ExtensionSettings {
   ssePort: number;
   chatUrl: string;
   autoScanRoots: string[];
+  autoSnapSideBySide: boolean;
+  chatSplitRatio: number;
 }
 
 class BridgeController {
@@ -102,6 +108,7 @@ class BridgeController {
       this.statusBarItem,
       this.chatStatusBarItem,
       vscode.commands.registerCommand('vscodeMcpBridge.openGeminiChat', () => this.openGeminiChat()),
+      vscode.commands.registerCommand('vscodeMcpBridge.snapLayout', () => this.snapLayout()),
       vscode.commands.registerCommand('vscodeMcpBridge.showStatus', () => void this.showStatus()),
       vscode.commands.registerCommand('vscodeMcpBridge.restart', () => void this.restart()),
       vscode.workspace.onDidChangeWorkspaceFolders(() => {
@@ -238,12 +245,16 @@ class BridgeController {
           .map(item => item.trim())
           .filter(Boolean)
       : [];
+    const autoSnapSideBySide = cfg.get<boolean>('autoSnapSideBySide', true);
+    const chatSplitRatio = clampChatSplitRatio(cfg.get<number>('chatSplitRatio', DEFAULT_CHAT_SPLIT_RATIO));
 
     return {
       enableEmbeddedMcpServer,
       ssePort,
       chatUrl,
       autoScanRoots,
+      autoSnapSideBySide,
+      chatSplitRatio,
     };
   }
 
@@ -291,9 +302,110 @@ class BridgeController {
       await this.applyHubConfiguration();
     } else if (
       event.affectsConfiguration('geminiIde.chatUrl') ||
-      event.affectsConfiguration('geminiIde.autoScanRoots')
+      event.affectsConfiguration('geminiIde.autoScanRoots') ||
+      event.affectsConfiguration('geminiIde.autoSnapSideBySide') ||
+      event.affectsConfiguration('geminiIde.chatSplitRatio')
     ) {
       this.updateStatusBar();
+    }
+  }
+
+  private getPrimaryWorkspaceHint(): string {
+    const folders = this.getWorkspaceFolders();
+    if (folders.length > 0 && folders[0].name) {
+      return folders[0].name;
+    }
+    return vscode.workspace.name || '';
+  }
+
+  private launchBrowserDirectly(browser: { name: string; executable: string }, chatUrl: string): void {
+    try {
+      this.log(`Launching ${browser.name} App Mode: ${browser.executable} --app=${chatUrl}`);
+      const child = childProcess.spawn(browser.executable, [`--app=${chatUrl}`], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: false,
+      });
+      child.on('error', err => {
+        this.log(`Failed to launch ${browser.name}: ${err.message}`);
+        void vscode.window.showErrorMessage(`Failed to open ${browser.name}: ${err.message}`);
+      });
+      child.unref();
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.log(`Failed to spawn ${browser.name}: ${msg}`);
+      void vscode.window.showErrorMessage(`Failed to open ${browser.name}: ${msg}`);
+    }
+  }
+
+  private spawnWindowsAutoSnap(options: {
+    launchIfMissing: boolean;
+    browser?: { name: string; executable: string };
+    chatUrl?: string;
+    notifyResult?: boolean;
+  }): void {
+    const settings = this.getSettings();
+    const workspaceHint = this.getPrimaryWorkspaceHint();
+    const script = buildWindowsAutoSnapScript(settings.chatSplitRatio, workspaceHint);
+    const encoded = encodePowerShellCommand(script);
+
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      GEMINI_IDE_SNAP_HINT: workspaceHint,
+      GEMINI_IDE_LAUNCH_IF_MISSING: options.launchIfMissing ? '1' : '0',
+      ...(options.launchIfMissing
+        ? {
+            GEMINI_IDE_BROWSER_EXE: options.browser?.executable ?? '',
+            GEMINI_IDE_CHAT_URL: options.chatUrl ?? '',
+          }
+        : {
+            GEMINI_IDE_SNAP_POLL_ATTEMPTS: '4',
+          }),
+    };
+
+    try {
+      this.log(
+        `Running Windows side-by-side auto-snap (ratio=${settings.chatSplitRatio.toFixed(2)}, launchIfMissing=${options.launchIfMissing}, hint=${workspaceHint || '(none)'})`,
+      );
+      const child = childProcess.spawn(
+        'powershell.exe',
+        ['-NoProfile', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
+        {
+          detached: !options.notifyResult,
+          stdio: 'ignore',
+          windowsHide: true,
+          env,
+        },
+      );
+
+      child.on('error', err => {
+        this.log(`Windows auto-snap helper failed to start: ${err.message}`);
+        if (options.launchIfMissing && options.browser && options.chatUrl) {
+          this.launchBrowserDirectly(options.browser, options.chatUrl);
+        } else if (options.notifyResult) {
+          void vscode.window.showWarningMessage(`Failed to snap windows: ${err.message}`);
+        }
+      });
+
+      if (options.notifyResult) {
+        child.on('exit', code => {
+          if (code === 2) {
+            void vscode.window.showInformationMessage(
+              'No open Gemini Chat window found to snap. Click "Gemini Chat" on the Status Bar first.',
+            );
+          } else if (code !== 0) {
+            this.log(`Windows auto-snap exited with code ${code ?? 'null'}`);
+          }
+        });
+      } else {
+        child.unref();
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.log(`Failed to spawn Windows auto-snap helper: ${msg}`);
+      if (options.launchIfMissing && options.browser && options.chatUrl) {
+        this.launchBrowserDirectly(options.browser, options.chatUrl);
+      }
     }
   }
 
@@ -310,23 +422,30 @@ class BridgeController {
       return;
     }
 
-    try {
-      this.log(`Launching ${browser.name} App Mode: ${browser.executable} --app=${settings.chatUrl}`);
-      const child = childProcess.spawn(browser.executable, [`--app=${settings.chatUrl}`], {
-        detached: true,
-        stdio: 'ignore',
-        windowsHide: false,
+    if (process.platform === 'win32' && settings.autoSnapSideBySide) {
+      this.spawnWindowsAutoSnap({
+        launchIfMissing: true,
+        browser,
+        chatUrl: settings.chatUrl,
+        notifyResult: false,
       });
-      child.on('error', err => {
-        this.log(`Failed to launch ${browser.name}: ${err.message}`);
-        void vscode.window.showErrorMessage(`Failed to open ${browser.name}: ${err.message}`);
-      });
-      child.unref();
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.log(`Failed to spawn ${browser.name}: ${msg}`);
-      void vscode.window.showErrorMessage(`Failed to open ${browser.name}: ${msg}`);
+      return;
     }
+
+    this.launchBrowserDirectly(browser, settings.chatUrl);
+  }
+
+  private snapLayout(): void {
+    if (process.platform !== 'win32') {
+      void vscode.window.showInformationMessage(
+        'Side-by-side Auto-Snap is currently supported on Windows only.',
+      );
+      return;
+    }
+    this.spawnWindowsAutoSnap({
+      launchIfMissing: false,
+      notifyResult: true,
+    });
   }
 
   private async stopServerOnly(): Promise<void> {
@@ -361,14 +480,22 @@ class BridgeController {
         : `Not running${this.bridgeError ? ` (${this.bridgeError})` : ''}`;
 
     interface StatusPickItem extends vscode.QuickPickItem {
-      action?: 'chat' | 'restart' | 'settings' | 'output';
+      action?: 'chat' | 'snap' | 'restart' | 'settings' | 'output';
     }
+
+    const codePct = Math.round((1 - settings.chatSplitRatio) * 100);
+    const chatPct = Math.round(settings.chatSplitRatio * 100);
 
     const items: StatusPickItem[] = [
       {
         label: '$(sparkle) Open Gemini Chat Window',
         description: settings.chatUrl,
         action: 'chat',
+      },
+      {
+        label: '$(split-horizontal) Snap VS Code & Gemini Side-by-Side',
+        description: `${codePct}/${chatPct} layout (Windows)`,
+        action: 'snap',
       },
       {
         label: '$(refresh) Restart Bridge & MCP Hub',
@@ -409,6 +536,9 @@ class BridgeController {
     switch (picked.action) {
       case 'chat':
         this.openGeminiChat();
+        break;
+      case 'snap':
+        this.snapLayout();
         break;
       case 'restart':
         await this.restart();
@@ -455,7 +585,11 @@ class BridgeController {
     this.statusBarItem.tooltip = tooltipLines.join('\n');
 
     this.chatStatusBarItem.text = '$(sparkle) Gemini Chat';
-    this.chatStatusBarItem.tooltip = `Open Gemini Enterprise Chat in Edge App Mode\n${settings.chatUrl}`;
+    const snapHint =
+      process.platform === 'win32' && settings.autoSnapSideBySide
+        ? `\nAuto-Snap: ${Math.round((1 - settings.chatSplitRatio) * 100)}/${Math.round(settings.chatSplitRatio * 100)} side-by-side`
+        : '';
+    this.chatStatusBarItem.tooltip = `Open Gemini Enterprise Chat in Edge App Mode\n${settings.chatUrl}${snapHint}`;
   }
 
   private scheduleRegistrySync(): void {

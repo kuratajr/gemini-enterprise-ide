@@ -53,6 +53,9 @@ export function buildHostPermissions(hasGa: boolean): string[] {
     '*://*.chat.z.ai/*',
     '*://*.chat.qwen.ai/*',
     '*://*.claude.ai/*',
+    'http://localhost/*',
+    'http://127.0.0.1/*',
+    'http://[::1]/*',
   ];
 }
 

@@ -6,6 +6,11 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { McpHubLeader, type McpHubStatus } from './mcpHub.ts';
+import {
+  buildWindowsAutoSnapScript,
+  clampChatSplitRatio,
+  encodePowerShellCommand,
+} from './helpers.ts';
 
 function isIpv6LoopbackAvailable(): Promise<boolean> {
   return new Promise(resolve => {
@@ -578,7 +583,7 @@ test('dual-stack loopback: /health and /sse work on 127.0.0.1, localhost, and [:
       clientInfo: { name: 'dual-stack-localhost-client', version: '1.0.0' },
     });
     assert.equal((localhostInit.serverInfo as { name: string; version: string }).name, 'gemini-enterprise-ide');
-    assert.equal((localhostInit.serverInfo as { name: string; version: string }).version, '0.2.2');
+    assert.equal((localhostInit.serverInfo as { name: string; version: string }).version, '0.2.3');
     localhostClient.close();
     localhostClient = null;
 
@@ -591,7 +596,7 @@ test('dual-stack loopback: /health and /sse work on 127.0.0.1, localhost, and [:
         clientInfo: { name: 'dual-stack-ipv6-client', version: '1.0.0' },
       });
       assert.equal((ipv6Init.serverInfo as { name: string; version: string }).name, 'gemini-enterprise-ide');
-      assert.equal((ipv6Init.serverInfo as { name: string; version: string }).version, '0.2.2');
+      assert.equal((ipv6Init.serverInfo as { name: string; version: string }).version, '0.2.3');
       ipv6Client.close();
       ipv6Client = null;
     }
@@ -600,4 +605,93 @@ test('dual-stack loopback: /health and /sse work on 127.0.0.1, localhost, and [:
     if (ipv6Client) ipv6Client.close();
     await hub.stop();
   }
+});
+
+test('CORS preflight reflects mcp-protocol-version and allows Private Network Access', async () => {
+  const hub = new McpHubLeader({
+    port: 0,
+    getAutoScanRoots: () => [],
+    retryIntervalMs: 100,
+  });
+
+  try {
+    const status = await hub.start();
+    assert.equal(status.role, 'leader');
+    const port = status.port;
+
+    const preflightRes = await fetch(`http://127.0.0.1:${port}/message?sessionId=test`, {
+      method: 'OPTIONS',
+      headers: {
+        Origin: 'chrome-extension://abcdef',
+        'Access-Control-Request-Method': 'POST',
+        'Access-Control-Request-Headers': 'content-type, mcp-protocol-version',
+        'Access-Control-Request-Private-Network': 'true',
+      },
+    });
+
+    assert.equal(preflightRes.status, 204);
+    assert.equal(preflightRes.headers.get('access-control-allow-origin'), '*');
+    assert.equal(preflightRes.headers.get('access-control-allow-private-network'), 'true');
+    assert.match(preflightRes.headers.get('access-control-allow-methods') || '', /\bPOST\b/);
+    assert.match(preflightRes.headers.get('access-control-allow-methods') || '', /\bDELETE\b/);
+    assert.match(
+      (preflightRes.headers.get('access-control-allow-headers') || '').toLowerCase(),
+      /mcp-protocol-version/,
+    );
+    assert.match(
+      (preflightRes.headers.get('access-control-expose-headers') || '').toLowerCase(),
+      /mcp-session-id/,
+    );
+    assert.match(
+      (preflightRes.headers.get('access-control-expose-headers') || '').toLowerCase(),
+      /mcp-protocol-version/,
+    );
+
+    // Without Access-Control-Request-Headers, fallback list still includes mcp-protocol-version
+    const defaultPreflight = await fetch(`http://127.0.0.1:${port}/message?sessionId=test`, {
+      method: 'OPTIONS',
+      headers: {
+        Origin: 'chrome-extension://abcdef',
+        'Access-Control-Request-Method': 'POST',
+      },
+    });
+    assert.equal(defaultPreflight.status, 204);
+    assert.match(
+      (defaultPreflight.headers.get('access-control-allow-headers') || '').toLowerCase(),
+      /mcp-protocol-version/,
+    );
+    assert.match(
+      (defaultPreflight.headers.get('access-control-allow-headers') || '').toLowerCase(),
+      /mcp-session-id/,
+    );
+  } finally {
+    await hub.stop();
+  }
+});
+
+test('buildWindowsAutoSnapScript produces pure ASCII PS 5.1 without interpolating workspaceHint', () => {
+  assert.equal(clampChatSplitRatio(undefined), 0.35);
+  assert.equal(clampChatSplitRatio(Number.NaN), 0.35);
+  assert.equal(clampChatSplitRatio(0.1), 0.25);
+  assert.equal(clampChatSplitRatio(0.9), 0.55);
+  assert.equal(clampChatSplitRatio(0.4), 0.4);
+
+  const maliciousHint = "my-repo'; Start-Process calc.exe; # $(whoami) `id`";
+  const script = buildWindowsAutoSnapScript(0.35, maliciousHint);
+
+  // Pure ASCII check
+  assert.equal(/[^\x00-\x7F]/.test(script), false);
+  // Security: workspaceHint must NEVER appear in the generated PowerShell source
+  assert.equal(script.includes(maliciousHint), false);
+  assert.equal(script.includes('calc.exe'), false);
+  assert.match(script, /\$env:GEMINI_IDE_SNAP_HINT/);
+  assert.match(script, /\$chatRatio = 0\.3500/);
+
+  // Ratio clamping embedded properly
+  assert.match(buildWindowsAutoSnapScript(0.1, 'a'), /\$chatRatio = 0\.2500/);
+  assert.match(buildWindowsAutoSnapScript(0.9, 'a'), /\$chatRatio = 0\.5500/);
+
+  // UTF-16LE base64 encoding round-trips cleanly
+  const encoded = encodePowerShellCommand(script);
+  assert.equal(Buffer.from(encoded, 'base64').toString('utf16le'), script);
 });

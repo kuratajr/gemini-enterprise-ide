@@ -66,7 +66,9 @@ interface ToolResult {
 }
 
 const HUB_SERVER_NAME = 'gemini-enterprise-ide';
-const HUB_SERVER_VERSION = '0.2.2';
+const HUB_SERVER_VERSION = '0.2.3';
+const DEFAULT_CORS_ALLOW_HEADERS =
+  'Content-Type, Authorization, Accept, Cache-Control, Last-Event-ID, mcp-protocol-version, mcp-session-id';
 
 const DEFAULT_RETRY_INTERVAL_MS = 5000;
 const MAX_READ_FILE_BYTES = 5 * 1024 * 1024;
@@ -1248,14 +1250,28 @@ export class McpHubLeader {
     }
   }
 
-  private setCorsHeaders(res: ServerResponse): void {
+  private setCorsHeaders(req: IncomingMessage, res: ServerResponse): void {
     res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+
+    const rawRequested = req.headers['access-control-request-headers'];
+    const requestedHeaders =
+      typeof rawRequested === 'string'
+        ? rawRequested
+            .replace(/[^A-Za-z0-9!#$%&'*+\-.^_`|~,\s]/g, '')
+            .trim()
+            .slice(0, 512)
+        : '';
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      requestedHeaders.length > 0 ? requestedHeaders : DEFAULT_CORS_ALLOW_HEADERS,
+    );
+    res.setHeader('Access-Control-Allow-Private-Network', 'true');
+    res.setHeader('Access-Control-Expose-Headers', 'mcp-session-id, mcp-protocol-version');
   }
 
   private async handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    this.setCorsHeaders(res);
+    this.setCorsHeaders(req, res);
 
     const method = (req.method || 'GET').toUpperCase();
     if (method === 'OPTIONS') {

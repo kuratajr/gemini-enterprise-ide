@@ -17,7 +17,7 @@ irm https://raw.githubusercontent.com/kuratajr/gemini-enterprise-ide/main/instal
 Sau khi script hoàn tất:
 1. Trong **Microsoft Edge** (`edge://extensions/` vừa tự mở): bật **Developer mode** → bấm **Load unpacked** → chọn đúng thư mục `%LOCALAPPDATA%\GeminiEnterpriseIDE\browser-extension` vừa mở trong Explorer.
 2. Trong **VS Code**: nhấn `Ctrl+Shift+P` → chạy **`Developer: Reload Window`**.
-3. Bấm nút **`Gemini Chat`** ở góc dưới thanh Status Bar VS Code để mở cửa sổ `https://business.gemini.google` và sử dụng ngay!
+3. Bấm nút **`Gemini Chat`** ở góc dưới thanh Status Bar VS Code để mở cửa sổ `https://business.gemini.google` — trên Windows, VS Code và Gemini Chat tự động **Auto-Snap 65/35** song song ngay trên màn hình hiện tại!
 
 ## Gỡ cài đặt 1 dòng (One-Line Uninstall)
 
@@ -29,7 +29,7 @@ $env:GEMINI_IDE_UNINSTALL='1'; irm https://raw.githubusercontent.com/kuratajr/ge
 
 | Biến môi trường | Mặc định | Mô tả |
 | --- | --- | --- |
-| `GEMINI_IDE_VERSION` | `latest` | Phiên bản release cần cài (ví dụ `v0.2.2` hoặc `latest`). |
+| `GEMINI_IDE_VERSION` | `latest` | Phiên bản release cần cài (ví dụ `v0.2.3` hoặc `latest`). |
 | `GEMINI_IDE_NO_OPEN_BROWSER` | `0` | Đặt `1` để không tự mở `edge://extensions/` và Explorer sau khi cài. |
 | `GEMINI_IDE_UNINSTALL` | `0` | Đặt `1` để gỡ cài đặt VS Code extension và thư mục dữ liệu cục bộ. |
 | `GEMINI_IDE_DRY_RUN` | `0` | Đặt `1` để tải về, xác thực SHA256 và giải nén kiểm thử mà không thay đổi máy. |
@@ -38,12 +38,16 @@ $env:GEMINI_IDE_UNINSTALL='1'; irm https://raw.githubusercontent.com/kuratajr/ge
 
 ---
 
-## Tính năng nổi bật (Highlights — v0.2.2)
+## Tính năng nổi bật (Highlights — v0.2.3)
 
+- **Kết nối `localhost:3006` không vướng CORS / Private Network Access:**
+  Embedded MCP SSE Hub lắng nghe dual-stack loopback (`127.0.0.1:3006` + `[::1]:3006`), hỗ trợ đầy đủ CORS preflight (`mcp-protocol-version`, `Access-Control-Allow-Private-Network`), và browser extension cấp sẵn host permission cho `http://localhost/*`, `http://127.0.0.1/*`, `http://[::1]/*` — kết nối ngay không cần Node.js hay proxy ngoài.
+- **Auto-Snap 65/35 song song trên Windows (Multi-Monitor):**
+  Bấm **`Gemini Chat`** trên thanh Status Bar VS Code (hoặc chạy **`Gemini IDE: Snap VS Code & Gemini Side-by-Side`**) để tự động căn VS Code bên trái (**65%**) và cửa sổ Gemini Chat bên phải (**35%**) đúng trên màn hình đang làm việc (tự trừ taskbar). Tuỳ chỉnh qua VS Code Settings:
+  - `geminiIde.autoSnapSideBySide` (`boolean`, mặc định `true`)
+  - `geminiIde.chatSplitRatio` (`number`, mặc định `0.35`, từ `0.25` đến `0.55`)
 - **Zero-Friction First-Turn MCP Auto-Inject:**
   Tự động chèn hướng dẫn công cụ MCP ở lượt chat đầu tiên trên `business.gemini.google` khi đã kết nối (mặc định bật, cấu hình trong Settings → `Tự chèn MCP ở lượt chat đầu`) — không cần bấm Insert thủ công trước khi hỏi!
-- **All-in-One `.vsix` tích hợp Dual-Stack `localhost` MCP SSE Hub (`127.0.0.1:3006` + `[::1]:3006`):**
-  Lắng nghe đồng thời IPv4 và IPv6 loopback trên Windows để Edge/Chrome kết nối ngay lập tức tới `http://localhost:3006/sse` không bị timeout; không cần cài Node.js hay chạy proxy ngoài.
 - **Draggable Floating Orb (`44x44px`) & Compact Floating Panel:**
   Giao diện **Luxury Obsidian Glass** gọn sạch — mặc định thu gọn thành **Icon nổi** kéo thả tự do, ghi nhớ vị trí, bấm để mở bảng điều khiển nổi không che khung chat, và đặt lại vị trí 1 chạm từ Toolbar Popup hoặc Settings.
 - **1-Click `Mở VS Code` & `Tự mở VS Code`:**
