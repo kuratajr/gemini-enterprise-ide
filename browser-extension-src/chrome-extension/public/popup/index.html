@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>MCP SuperAssistant G</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <main class="popup-shell">
+      <header class="popup-header">
+        <div class="brand">
+          <span class="brand-emblem" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+              <defs>
+                <linearGradient id="sa-diamond" x1="3" y1="2" x2="21" y2="22" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stop-color="#f3deb8" />
+                  <stop offset="52%" stop-color="#d4af72" />
+                  <stop offset="100%" stop-color="#34d399" />
+                </linearGradient>
+              </defs>
+              <path
+                d="M12 2.25L15.15 8.85L21.75 12L15.15 15.15L12 21.75L8.85 15.15L2.25 12L8.85 8.85L12 2.25Z"
+                fill="url(#sa-diamond)"
+                fill-opacity="0.18"
+                stroke="url(#sa-diamond)"
+                stroke-width="1.5"
+                stroke-linejoin="round"
+              />
+              <circle cx="12" cy="12" r="2.2" fill="#f3deb8" />
+            </svg>
+          </span>
+          <div class="brand-text">
+            <h1 class="brand-title">SuperAssistant G</h1>
+            <span id="version-label" class="brand-version"></span>
+          </div>
+        </div>
+
+        <div id="status-badge" class="status-badge status-standby" role="status" aria-live="polite">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="status-text" class="status-text">Standby</span>
+        </div>
+      </header>
+
+      <div id="context-bar" class="context-bar context-inactive">
+        <span class="context-dot" aria-hidden="true"></span>
+        <span id="context-text" class="context-text">Đang kiểm tra tab hiện tại…</span>
+      </div>
+
+      <section class="cta-section">
+        <button id="toggle-sidebar-btn" type="button" class="cta-btn" disabled>
+          <span class="cta-left">
+            <span id="cta-icon-show" class="cta-icon" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0" />
+                <circle cx="12" cy="12" r="3" />
+              </svg>
+            </span>
+            <span id="cta-icon-hide" class="cta-icon is-hidden" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49" />
+                <path d="M14.084 14.158a3 3 0 0 1-4.242-4.242" />
+                <path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143" />
+                <path d="m2 2 20 20" />
+              </svg>
+            </span>
+            <span id="cta-label" class="cta-label">Hiện Sidebar</span>
+          </span>
+          <span id="cta-pill" class="cta-pill">OFF</span>
+        </button>
+      </section>
+
+      <section class="glass-card" aria-labelledby="display-mode-heading">
+        <div class="card-header">
+          <span id="display-mode-heading" class="card-label">Chế độ hiển thị</span>
+          <span class="card-badge">Mặc định</span>
+        </div>
+        <div class="segmented-grid" role="radiogroup" aria-labelledby="display-mode-heading">
+          <button
+            id="mode-always-btn"
+            type="button"
+            class="seg-option"
+            role="radio"
+            aria-checked="true"
+            data-mode="always"
+          >
+            <span class="seg-title">Luôn hiện</span>
+            <span class="seg-desc">Tự mở trên trang AI</span>
+          </button>
+          <button
+            id="mode-onclick-btn"
+            type="button"
+            class="seg-option"
+            role="radio"
+            aria-checked="false"
+            data-mode="on-click"
+          >
+            <span class="seg-title">Chỉ khi bấm</span>
+            <span class="seg-desc">Ẩn mặc định, mở khi bấm</span>
+          </button>
+        </div>
+      </section>
+
+      <section class="glass-card layout-card" aria-labelledby="layout-heading">
+        <div class="layout-row">
+          <div class="layout-meta">
+            <span id="layout-heading" class="card-label">Bố cục trang</span>
+            <span id="layout-hint" class="layout-hint">Đẩy gọn nội dung</span>
+          </div>
+          <div class="segmented-inline" role="radiogroup" aria-labelledby="layout-heading">
+            <button
+              id="layout-push-btn"
+              type="button"
+              class="seg-pill"
+              role="radio"
+              aria-checked="true"
+              data-push="true"
+              title="Đẩy trang gọn sang trái"
+              disabled
+            >
+              Push
+            </button>
+            <button
+              id="layout-overlay-btn"
+              type="button"
+              class="seg-pill"
+              role="radio"
+              aria-checked="false"
+              data-push="false"
+              title="Hiển thị nổi bên trên trang"
+              disabled
+            >
+              Overlay
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <footer class="popup-footer">
+        <button id="open-options-btn" type="button" class="footer-btn">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" />
+            <circle cx="12" cy="12" r="3" />
+          </svg>
+          <span>Cài đặt nâng cao</span>
+        </button>
+        <span class="footer-hint" title="Phím tắt gửi trang hiện tại vào AI">Alt+Shift+A</span>
+      </footer>
+    </main>
+
+    <script src="popup.js" defer></script>
+  </body>
+</html>

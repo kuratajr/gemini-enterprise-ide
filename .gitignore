@@ -1,0 +1,20 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+out/
+release/
+.turbo/
+
+# Environment & secrets
+.env
+.env.*
+!.example.env
+
+# Packages & archives
+*.vsix
+*.zip
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.log

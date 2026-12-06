@@ -1,0 +1,153 @@
+name: Verify on macOS & Package Release Zip
+
+on:
+  pull_request:
+    branches:
+      - custom
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+jobs:
+  macos-verify:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build production extension bundle
+        run: pnpm build
+
+      - name: Type-check
+        run: pnpm type-check
+
+      - name: Run unit tests
+        run: pnpm test:unit
+
+      - name: Run DOM integration tests in macOS Chrome
+        run: pnpm test:dom
+
+      - name: Determine release label and package cross-platform Chrome zip
+        shell: bash
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            LABEL="${GITHUB_REF_NAME}"
+          else
+            SHORT_SHA="${GITHUB_SHA::7}"
+            LABEL="custom-${SHORT_SHA}"
+          fi
+          mkdir -p release-artifacts
+          ZIP_NAME="mcp-superassistant-g-${LABEL}-chrome.zip"
+          (cd dist && zip -qr "../release-artifacts/${ZIP_NAME}" .)
+          echo "RELEASE_TAG=${GITHUB_REF_NAME}" >> "$GITHUB_ENV"
+          echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
+
+      - name: Inspect zip for bundled license notices
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob, json, re, zipfile
+
+          zips = glob.glob('release-artifacts/*.zip')
+          assert len(zips) == 1, f'expected one zip, found {zips}'
+          with zipfile.ZipFile(zips[0]) as zf:
+              names = set(zf.namelist())
+              for required in ('LICENSE', 'LICENSE-UPSTREAM-MIT', 'THIRD_PARTY_NOTICES.txt'):
+                  assert required in names, f'{required} missing from the zip'
+                  assert zf.read(required).strip(), f'{required} is empty in the zip'
+              license_text = zf.read('LICENSE').decode('utf-8')
+              upstream = zf.read('LICENSE-UPSTREAM-MIT').decode('utf-8')
+              notices = zf.read('THIRD_PARTY_NOTICES.txt').decode('utf-8')
+              assert 'Saurabh Patel' in upstream, 'upstream MIT copyright missing'
+              assert 'Saurabh Patel' in notices, 'notices must preserve the upstream copyright'
+              assert 'MPL-2.0' in notices, 'MPL-2.0 notice missing'
+              assert 'https://github.com/mozilla/webextension-polyfill/tree/0.12.0' in notices, 'MPL source link missing'
+              assert 'GNU GENERAL PUBLIC LICENSE' in license_text, 'full GPL text missing'
+              assert 'Mozilla Public License Version 2.0' in notices, 'full MPL text missing'
+              assert 'Permission is hereby granted, free of charge' in notices, 'full MIT text missing'
+              css_text = re.sub(r'\s+', '', '\n'.join(
+                  zf.read(name).decode('utf-8', 'ignore') for name in names if name.endswith('.css')
+              ))
+              assert '-webkit-text-size-adjust:100%' in css_text, 'distributed CSS must include Tailwind Preflight'
+              installed_tailwind = json.loads(open('node_modules/tailwindcss/package.json', encoding='utf-8').read())
+              heading = f"### tailwindcss {installed_tailwind['version']}\n"
+              normalized_notices = notices.replace('\r\n', '\n')
+              assert heading in normalized_notices, 'installed Tailwind version missing from notices'
+              tailwind_notice = normalized_notices.split(heading, 1)[1].split('\n### ', 1)[0]
+              with open('node_modules/tailwindcss/LICENSE', encoding='utf-8') as license_file:
+                  assert license_file.read().strip() in tailwind_notice, 'full Tailwind license missing from its ZIP notice'
+              covers = sorted(n for n in names if n.startswith('Cover'))
+              assert not covers, f'upstream Cover images must not ship: {covers}'
+          print('zip license inspection passed')
+          PY
+
+      - name: Verify tag version and source links inside the zip
+        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob, json, os, zipfile
+
+          ref = os.environ['GITHUB_REF_NAME']
+          zips = glob.glob('release-artifacts/*.zip')
+          assert len(zips) == 1, f'expected one zip, found {zips}'
+          with zipfile.ZipFile(zips[0]) as zf:
+              manifest = json.loads(zf.read('manifest.json').decode('utf-8'))
+              notices = zf.read('THIRD_PARTY_NOTICES.txt').decode('utf-8')
+              assert manifest.get('version') == ref[1:], f"manifest version {manifest.get('version')} != {ref[1:]}"
+              assert manifest.get('version_name') == ref, f"manifest version_name {manifest.get('version_name')} != {ref}"
+              assert f'https://github.com/andrewngcanton-gif/MCP-SuperAssistant-G/tree/{ref}' in notices, 'tagged source URL missing'
+          print('tag version/source inspection passed')
+          PY
+
+      - name: Upload extension zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: extension-chrome-zip
+          path: release-artifacts/*.zip
+
+  publish-release:
+    needs: macos-verify
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download packaged extension zip
+        uses: actions/download-artifact@v4
+        with:
+          name: extension-chrome-zip
+          path: release-artifacts
+
+      - name: Attach zip to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          ZIP_FILE="$(find release-artifacts -maxdepth 1 -name '*.zip' -print -quit)"
+          if gh release view "$TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ZIP_FILE" --repo "${GITHUB_REPOSITORY}" --clobber
+          else
+            gh release create "$TAG" "$ZIP_FILE" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "MCP SuperAssistant G ${TAG}" \
+              --generate-notes
+          fi

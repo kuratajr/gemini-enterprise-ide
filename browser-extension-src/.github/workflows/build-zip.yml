@@ -1,0 +1,47 @@
+name: Build And Upload Extension Zip Via Artifact
+
+on:
+  push:
+    branches: [ main, dev ]
+  pull_request:
+
+jobs:
+  build:
+
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile --prefer-offline
+
+      - run: pnpm build
+
+      - name: Verify bundled license notices and removed upstream images
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in dist/LICENSE dist/LICENSE-UPSTREAM-MIT dist/THIRD_PARTY_NOTICES.txt; do
+            if [ ! -s "$f" ]; then
+              echo "::error::Missing or empty $f"
+              exit 1
+            fi
+          done
+          grep -q "Saurabh Patel" dist/LICENSE-UPSTREAM-MIT dist/THIRD_PARTY_NOTICES.txt
+          grep -q "MPL-2.0" dist/THIRD_PARTY_NOTICES.txt
+          grep -q "https://github.com/mozilla/webextension-polyfill/tree/0.12.0" dist/THIRD_PARTY_NOTICES.txt
+          grep -q "GNU GENERAL PUBLIC LICENSE" dist/LICENSE
+          grep -q "Mozilla Public License Version 2.0" dist/THIRD_PARTY_NOTICES.txt
+          if compgen -G "dist/Cover*" > /dev/null; then
+            echo "::error::Upstream Cover images must not be shipped in dist/"
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          path: dist/*

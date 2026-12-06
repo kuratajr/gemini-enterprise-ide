@@ -1,0 +1,651 @@
+// Copyright (c) 2026 andrewngcanton-gif
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Run: pnpm dlx tsx --test pages/content/src/components/sidebar/Instructions/instructionGeneratorCompact.test.ts
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import {
+  formatCompactParamSignature,
+  generateInstructionReminder,
+  generateInstructionsCompact,
+  oneLiner,
+  partitionToolsForCompactIndex,
+} from './instructionGeneratorCompact';
+import { buildRtkInstructions } from './rtkInstructions';
+import { buildWebCodexFileEditGuidance } from './webcodexInstructions';
+import { generateInstructionsForMode } from './instructionPipeline';
+
+const makeWebCodexTools = () => [
+  {
+    name: 'webcodex.list_projects',
+    schema: '{}',
+    description: 'List configured projects and resolve their exact project IDs for subsequent tool calls.',
+  },
+  {
+    name: 'webcodex.work_on_project',
+    schema: '{}',
+    description: 'Bootstrap a workflow session for a registered project and inspect repository conventions.',
+  },
+  {
+    name: 'webcodex.search_project_texts',
+    schema: '{}',
+    description: 'Search literal strings or regular expressions across project files in parallel batches.',
+  },
+  {
+    name: 'webcodex.read_files',
+    schema: '{}',
+    description: 'Read bounded line ranges from one or more project files with line numbers.',
+  },
+  {
+    name: 'webcodex.list_project_files',
+    schema: '{}',
+    description: 'List files inside a project directory respecting ignore rules.',
+  },
+  {
+    name: 'webcodex.run_shell',
+    schema: '{}',
+    description: 'Run shell grammar or a short related command chain inside the project.',
+  },
+  {
+    name: 'webcodex.edit_project_files',
+    schema: '{}',
+    description: 'Apply structured JSON file edits to project paths.',
+  },
+  { name: 'webcodex.find_definition', schema: '{}', description: 'Locate symbol definitions.' },
+  { name: 'webcodex.find_references', schema: '{}', description: 'Locate symbol references.' },
+  { name: 'webcodex.observe_jobs', schema: '{}', description: 'Observe background jobs.' },
+  { name: 'webcodex.wait_for_job_readiness', schema: '{}', description: 'Wait until a job is ready.' },
+  { name: 'webcodex.run_process', schema: '{}', description: 'Run a process with literal argv.' },
+  { name: 'webcodex.run_script', schema: '{}', description: 'Run a typed script.' },
+  { name: 'webcodex.read_workspace_changes', schema: '{}', description: 'Read workspace git status and diff summary.' },
+  { name: 'webcodex.call_runtime_tool', schema: '{}', description: 'Call runtime tool.' },
+  { name: 'webcodex.read_tool_manifest', schema: '{}', description: 'Read tool manifest.' },
+  { name: 'webcodex.search_file_context', schema: '{}', description: 'Search context around lines.' },
+];
+
+test('oneLiner truncates cleanly at word boundary without dangling punctuation', () => {
+  const text = 'Read a structured workspace summary with protected-files handling and long trailing details.';
+  const out = oneLiner(text, 48);
+  assert.ok(out.length <= 48);
+  assert.ok(out.endsWith('…'));
+  assert.ok(!out.endsWith('-…'));
+});
+
+test('partitionToolsForCompactIndex keeps high-frequency WebCodex core and defers the rest', () => {
+  const tools = makeWebCodexTools();
+  const { core, deferredGroups } = partitionToolsForCompactIndex(tools);
+  assert.deepEqual(
+    core.map(t => t.name),
+    [
+      'webcodex.list_projects',
+      'webcodex.work_on_project',
+      'webcodex.search_project_texts',
+      'webcodex.read_files',
+      'webcodex.run_shell',
+    ],
+  );
+  assert.equal(deferredGroups.length, 1);
+  assert.equal(deferredGroups[0].prefix, 'webcodex.');
+  assert.equal(deferredGroups[0].names.length, 12);
+  assert.ok(deferredGroups[0].names.includes('edit_project_files'));
+});
+
+test('generateInstructionsCompact stays lean on Gemini and avoids legacy json fence conflicts', () => {
+  const prevLocation = (globalThis as any).location;
+  (globalThis as any).location = { hostname: 'gemini.google.com' };
+  try {
+    const out = generateInstructionsCompact(makeWebCodexTools(), '', false, false);
+    assert.ok(out.length < 3020, `expected compact prompt < 3020 chars, got ${out.length}`);
+    assert.ok(out.includes('WEBCODEX RULES'));
+    assert.ok(
+      out.includes(
+        'In `webcodex.search_project_texts`, start from `{project, queries: [{pattern, path?}]}` (keep `path` inside `queries[]`; use only schema-declared top-level fields; omit `context_before`/`context_after`',
+      ),
+    );
+    assert.ok(out.includes('Combine needed file ranges into one `webcodex.read_files` call'));
+    assert.ok(out.includes('use `start_line`+`limit`, not `end_line`'));
+    assert.ok(out.includes('Large/nested-quote scripts (read/parse/edit): `webcodex.run_script`'));
+    assert.ok(out.includes("`r'...'`") && out.includes('verify edits in same call'));
+    assert.ok(out.includes('Gemini note: Never use Python'));
+    assert.ok(out.includes('Avoid long/nested-quote inline commands (especially on Windows)'));
+    assert.ok(!out.includes('prefer python -c'));
+    assert.ok(!out.includes('```json\n'));
+    assert.ok(out.includes('listed or tool_lookup tools'));
+    assert.ok(out.includes('DISCOVERY (bare names only—no server prefix)'));
+    assert.ok(out.includes('get_tool_schema(names: ["webcodex.run_shell"])'));
+    assert.ok(out.includes("omit optional params you don't need (e.g. purpose)"));
+    assert.ok(out.includes('More webcodex.* (12):'));
+    assert.ok(out.includes('`shell:"bash"`+`<<\'EOF\'`'));
+    assert.ok(out.includes('Default PowerShell: omit `shell`, pipe a multiline here-string to `python -`'));
+  } finally {
+    (globalThis as any).location = prevLocation;
+  }
+});
+
+test('generateInstructionReminder is ultra-compact and includes core tools and WebCodex hint', () => {
+  const out = generateInstructionReminder(makeWebCodexTools(), false);
+  assert.ok(out.length < 760, `expected reminder < 760 chars, got ${out.length}`);
+  assert.ok(out.includes('[MCP SuperAssistant reminder]'));
+  assert.ok(out.includes('webcodex.list_projects'));
+  assert.ok(out.includes('(+12 more via tool_lookup)'));
+  assert.ok(out.includes('webcodex.run_shell'));
+  assert.ok(out.includes('webcodex.run_script'));
+  assert.ok(out.includes('large/nested-quote'));
+  assert.ok(out.includes('shell:"bash"+<<\'EOF\''));
+  assert.ok(out.includes('Bare tool_lookup/get_tool_schema'));
+  assert.ok(!out.includes('python -c'));
+
+  const withoutRunScript = makeWebCodexTools().filter(t => t.name !== 'webcodex.run_script');
+  const prevLocation = (globalThis as any).location;
+  (globalThis as any).location = { hostname: 'gemini.google.com' };
+  try {
+    const geminiOut = generateInstructionReminder(withoutRunScript, false);
+    assert.ok(!geminiOut.includes('webcodex.run_script'), 'disabled run_script must not be referenced');
+    assert.ok(!geminiOut.includes('python -c'), 'Gemini reminder should no longer encourage python -c');
+    assert.ok(geminiOut.includes('shell:"bash"+<<\'EOF\'') && geminiOut.includes('no long/quoted cmd'));
+    assert.ok(!geminiOut.includes("@'...'@"));
+    assert.ok(geminiOut.length < 760, `expected Gemini reminder < 760 chars, got ${geminiOut.length}`);
+  } finally {
+    (globalThis as any).location = prevLocation;
+  }
+});
+
+test('generateInstructionReminder handles empty tools and optional RTK hint', () => {
+  assert.equal(generateInstructionReminder([], false), '');
+  const withRtk = generateInstructionReminder(makeWebCodexTools(), true);
+  assert.ok(withRtk.includes('RTK:'));
+  assert.ok(withRtk.includes('webcodex.run_shell'));
+  assert.ok(withRtk.includes('never wrap edits or scripts'));
+  assert.ok(withRtk.length < 850, `expected reminder with RTK < 850 chars, got ${withRtk.length}`);
+
+  // Long namespace (`mcp__webcodex__`) must still stay strictly under the 850-char budget.
+  const longPrefixTools = makeWebCodexTools().map(t => ({
+    ...t,
+    name: t.name.replace(/^webcodex\./, 'mcp__webcodex__'),
+  }));
+  const longWithRtk = generateInstructionReminder(longPrefixTools, true);
+  assert.ok(longWithRtk.length < 850, `expected mcp__webcodex__ reminder with RTK < 850 chars, got ${longWithRtk.length}`);
+  assert.ok(longWithRtk.includes('RTK:'));
+  assert.ok(longWithRtk.includes('mcp__webcodex__run_shell'));
+  assert.ok(longWithRtk.includes('mcp__webcodex__run_script'));
+  assert.ok(longWithRtk.includes('large/nested-quote'));
+  assert.ok(longWithRtk.includes('shell:"bash"+<<\'EOF\''));
+  assert.ok(longWithRtk.includes('skip tree/grep & slow builds'));
+
+  const longNoRtk = generateInstructionReminder(longPrefixTools, false);
+  assert.ok(longNoRtk.length < 760, `expected mcp__webcodex__ reminder without RTK < 760 chars, got ${longNoRtk.length}`);
+  assert.ok(longNoRtk.includes('mcp__webcodex__run_script'));
+
+  // Extreme 150-char single tool name must still stay strictly under budget by folding all core names.
+  const veryLongName = 'custom_server.' + 'a'.repeat(136);
+  const extremeTools = [
+    { name: veryLongName, schema: '{}', description: 'Extreme long tool name.' },
+    ...makeWebCodexTools(),
+  ];
+  const extremeWithRtk = generateInstructionReminder(extremeTools, true);
+  assert.ok(extremeWithRtk.length < 850, `expected 150-char tool reminder with RTK < 850 chars, got ${extremeWithRtk.length}`);
+  assert.ok(extremeWithRtk.includes('available via tool_lookup') || extremeWithRtk.includes('more via tool_lookup'));
+
+  const extremeOnlyOne = [{ name: 's.' + 'z'.repeat(148), schema: '{}', description: 'Single 150-char tool.' }];
+  const extremeNoRtk = generateInstructionReminder(extremeOnlyOne, false);
+  assert.ok(extremeNoRtk.length < 760, `expected single 150-char tool reminder < 760 chars, got ${extremeNoRtk.length}`);
+});
+
+test('formatCompactParamSignature extracts concise required signatures while stripping _wc', () => {
+  assert.equal(formatCompactParamSignature(''), '');
+  assert.equal(formatCompactParamSignature('{}'), '');
+  assert.equal(formatCompactParamSignature('invalid json'), '');
+  assert.equal(
+    formatCompactParamSignature(JSON.stringify({ type: 'object', properties: { query: { type: 'string' } } })),
+    '()',
+  );
+  assert.equal(
+    formatCompactParamSignature(
+      JSON.stringify({
+        type: 'object',
+        properties: {
+          project: { type: 'string' },
+          command: { type: ['string', 'null'] },
+          _wc: { type: 'object' },
+        },
+        required: ['project', 'command', '_wc'],
+      }),
+    ),
+    '(project, command)',
+  );
+  assert.equal(
+    formatCompactParamSignature(
+      JSON.stringify({
+        type: 'object',
+        properties: {
+          files: { type: 'array', items: { type: 'object' } },
+          paths: { type: 'array', items: { type: 'string' } },
+          limit: { type: 'integer' },
+          dry_run: { type: 'boolean' },
+          opts: { type: 'object' },
+          extra: { type: 'number' },
+        },
+        required: ['files', 'paths', 'limit', 'dry_run', 'opts', 'extra'],
+      }),
+    ),
+    '(files: object[], paths: string[], limit: int, dry_run: bool, opts: object, …)',
+  );
+  assert.equal(
+    formatCompactParamSignature(
+      JSON.stringify({
+        type: 'object',
+        properties: {
+          project: { type: 'string' },
+          client_id: { type: 'string' },
+          path: { type: 'string' },
+          session_id: { type: 'string' },
+          instruction: { type: 'string' },
+          _wc: { type: 'object' },
+        },
+        required: ['instruction'],
+      }),
+    ),
+    '(project | client_id+path | session_id, instruction)',
+  );
+  assert.equal(
+    formatCompactParamSignature(
+      JSON.stringify({
+        type: 'object',
+        properties: {
+          id: { type: 'string' },
+          owner: { type: 'string' },
+          repo: { type: 'string' },
+          action: { type: 'string' },
+        },
+        required: ['action'],
+        oneOf: [{ required: ['id'] }, { required: ['owner', 'repo'] }],
+      }),
+    ),
+    '(id | owner+repo, action)',
+  );
+  assert.equal(
+    formatCompactParamSignature(
+      JSON.stringify({
+        type: 'object',
+        properties: {
+          project: { type: 'string' },
+          queries: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: { pattern: { type: 'string' }, path: { type: 'string' } },
+              required: ['pattern'],
+            },
+          },
+        },
+        required: ['project', 'queries'],
+      }),
+    ),
+    '(project, queries: {pattern}[])',
+  );
+  assert.equal(
+    formatCompactParamSignature(
+      JSON.stringify({
+        type: 'object',
+        properties: {
+          items: {
+            type: 'array',
+            items: {
+              type: 'object',
+              required: ['a', 'b', 'c', 'd'],
+            },
+          },
+          target: {
+            type: 'object',
+            required: ['path', 'content'],
+          },
+        },
+        required: ['items', 'target'],
+      }),
+    ),
+    '(items: {a, b, c, …}[], target: {path, content})',
+  );
+});
+
+test('generateInstructionsCompact includes inline core signatures to skip Turn-1 schema lookup', () => {
+  const tools = makeWebCodexTools().map(tool => {
+    if (tool.name === 'webcodex.list_projects') {
+      return { ...tool, schema: JSON.stringify({ type: 'object', properties: { query: { type: 'string' } } }) };
+    }
+    if (tool.name === 'webcodex.work_on_project') {
+      return {
+        ...tool,
+        schema: JSON.stringify({ type: 'object', properties: { project: { type: 'string' } }, required: ['project'] }),
+      };
+    }
+    if (tool.name === 'webcodex.search_project_texts') {
+      return {
+        ...tool,
+        schema: JSON.stringify({
+          type: 'object',
+          properties: {
+            project: { type: 'string' },
+            queries: { type: 'array', items: { type: 'object', required: ['pattern'] } },
+          },
+          required: ['project', 'queries'],
+        }),
+      };
+    }
+    if (tool.name === 'webcodex.run_shell') {
+      return {
+        ...tool,
+        schema: JSON.stringify({
+          type: 'object',
+          properties: { project: { type: 'string' }, command: { type: 'string' }, _wc: { type: 'object' } },
+          required: ['project', 'command', '_wc'],
+        }),
+      };
+    }
+    if (tool.name === 'webcodex.read_files') {
+      return {
+        ...tool,
+        schema: JSON.stringify({
+          type: 'object',
+          properties: { project: { type: 'string' }, files: { type: 'array', items: { type: 'object' } } },
+          required: ['project', 'files'],
+        }),
+      };
+    }
+    return tool;
+  });
+  const out = generateInstructionsCompact(tools, '', false, false);
+  assert.ok(out.includes('webcodex.list_projects() —'));
+  assert.ok(out.includes('webcodex.work_on_project(project) —'));
+  assert.ok(out.includes('webcodex.search_project_texts(project, queries: {pattern}[]) —'));
+  assert.ok(out.includes('webcodex.run_shell(project, command) —'));
+  assert.ok(out.includes('webcodex.read_files(project, files: object[]) —'));
+  assert.ok(out.includes('Call core tools directly when shown params suffice'));
+  assert.ok(out.includes('get_tool_schema(names: ["webcodex.run_shell"])'));
+  assert.ok(out.length < 3000, `expected compact prompt with signatures < 3000 chars, got ${out.length}`);
+});
+
+const makeWebCodex051CliTools = (prefix = 'webcodex.') => [
+  { name: `${prefix}list_projects`, schema: '{}', description: 'List configured projects.' },
+  { name: `${prefix}run_shell`, schema: '{}', description: 'Run shell command inside the project.' },
+  { name: `${prefix}observe_jobs`, schema: '{}', description: 'Observe background jobs.' },
+  { name: `${prefix}stop_job`, schema: '{}', description: 'Stop a running background job.' },
+  { name: `${prefix}search_project_texts`, schema: '{}', description: 'Search text across project files.' },
+  { name: `${prefix}read_files`, schema: '{}', description: 'Read line ranges from project files.' },
+  { name: `${prefix}edit_project_files`, schema: '{}', description: 'Apply structured JSON file edits.' },
+  { name: `${prefix}read_tool_manifest`, schema: '{}', description: 'Read runtime tool manifest.' },
+  { name: `${prefix}call_runtime_tool`, schema: '{}', description: 'Invoke a runtime tool by name.' },
+];
+
+test('WebCodex v0.5.1 cli 9-tool surface injects run_shell RTK guidance and reminder', () => {
+  const tools = makeWebCodex051CliTools();
+  const rtk = buildRtkInstructions(tools);
+  assert.ok(rtk.includes('RTK OUTPUT COMPRESSION (WebCodex `webcodex.run_shell`)'));
+  assert.ok(rtk.includes('`rtk git` (`status`/`diff`/`log`)'));
+  assert.ok(rtk.includes('`rtk rg`, `rtk find "*" <dir>`'));
+  assert.ok(rtk.includes('on macOS/Linux `rtk ls` also works'));
+  assert.ok(rtk.includes('avoid `rtk tree`/`grep`'));
+  assert.ok(rtk.includes('`rtk test <cmd>`'));
+  assert.ok(rtk.includes('slow multi-package builds (like `pnpm build`) in `rtk`/`rtk err`'));
+  assert.ok(rtk.includes('NEVER wrap file edits'));
+  assert.ok(rtk.includes('First: discover project via `webcodex.list_projects`.'));
+  assert.ok(rtk.includes('Windows pip: `rtk python -m pip`'));
+
+  const compact = generateInstructionsCompact(tools, '', false, true);
+  assert.ok(compact.includes('RTK OUTPUT COMPRESSION (WebCodex `webcodex.run_shell`)'));
+
+  const reminder = generateInstructionReminder(tools, true);
+  assert.ok(reminder.includes('skip tree/grep & slow builds'));
+  assert.ok(reminder.includes('never wrap edits or scripts'));
+  assert.ok(reminder.length < 850, `expected reminder with RTK < 850 chars, got ${reminder.length}`);
+});
+
+test('WebCodex v0.5.0 surface prefers run_shell over run_process and falls back when run_shell is disabled', () => {
+  const rtk = buildRtkInstructions(makeWebCodexTools());
+  assert.ok(rtk.includes('RTK OUTPUT COMPRESSION (WebCodex `webcodex.run_shell`)'));
+  assert.ok(rtk.includes('`rtk rg`, `rtk find "*" <dir>`'));
+  assert.ok(rtk.includes('NEVER wrap file edits'));
+  assert.ok(rtk.includes('First: discover project via `webcodex.list_projects`.'));
+  assert.ok(!rtk.includes('call `webcodex.work_on_project` before the first command'));
+
+  const processOnly = makeWebCodexTools().filter(t => t.name !== 'webcodex.run_shell');
+  const fallbackRtk = buildRtkInstructions(processOnly);
+  assert.ok(fallbackRtk.includes('RTK OUTPUT COMPRESSION (WebCodex `webcodex.run_process` only)'));
+  assert.ok(fallbackRtk.includes('Use executable `rtk` with original args'));
+  assert.ok(fallbackRtk.includes('slow multi-package builds (like `pnpm build`'));
+  assert.ok(fallbackRtk.includes('call `webcodex.work_on_project` before the first command'));
+
+  const fallbackReminder = generateInstructionReminder(processOnly, true);
+  assert.ok(fallbackReminder.includes('webcodex.run_process'));
+  assert.ok(fallbackReminder.includes('executable "rtk"'));
+  assert.ok(fallbackReminder.includes('skip slow builds/scripts'));
+  assert.ok(fallbackReminder.length < 850, `expected run_process reminder < 850 chars, got ${fallbackReminder.length}`);
+});
+
+test('Unqualified WebCodex v0.5.1 9-tool surface enables RTK, file-edit guidance, and compact partition', () => {
+  const tools = makeWebCodex051CliTools('');
+  const rtk = buildRtkInstructions(tools);
+  assert.ok(rtk.includes('RTK OUTPUT COMPRESSION (WebCodex `run_shell`)'));
+
+  const fileEdit = buildWebCodexFileEditGuidance(tools);
+  assert.ok(fileEdit.includes('WEBCODEX RULES'));
+  assert.ok(fileEdit.includes('search_project_texts'));
+  assert.ok(fileEdit.includes('read_files'));
+  assert.ok(fileEdit.includes('edit_project_files'));
+  assert.ok(fileEdit.includes('run_shell'));
+
+  const { core, deferredGroups } = partitionToolsForCompactIndex(tools);
+  assert.deepEqual(
+    core.map(t => t.name),
+    ['list_projects', 'search_project_texts', 'read_files', 'run_shell'],
+  );
+  assert.equal(deferredGroups.length, 1);
+  assert.equal(deferredGroups[0].names.length, 5);
+  assert.ok(deferredGroups[0].names.includes('edit_project_files'));
+});
+
+test('Non-WebCodex server with generic run_shell does not receive WebCodex RTK guidance', () => {
+  assert.equal(
+    buildRtkInstructions([
+      { name: 'run_shell', schema: '{}', description: 'Run a shell command.' },
+      { name: 'read_file', schema: '{}', description: 'Read a file.' },
+    ]),
+    '',
+  );
+});
+
+test('WebCodex search/read/edit rules adapt independently to disabled tools and ignore non-WebCodex servers', () => {
+  const withoutEdit = makeWebCodexTools().filter(t => t.name !== 'webcodex.edit_project_files');
+  const guidanceNoEdit = buildWebCodexFileEditGuidance(withoutEdit);
+  assert.ok(guidanceNoEdit.includes('WEBCODEX RULES'));
+  assert.ok(guidanceNoEdit.includes('webcodex.search_project_texts'));
+  assert.ok(guidanceNoEdit.includes('webcodex.read_files'));
+  assert.ok(!guidanceNoEdit.includes('edit_project_files'));
+
+  const reminderNoEdit = generateInstructionReminder(withoutEdit, false);
+  assert.ok(!reminderNoEdit.includes('undefined'));
+  assert.ok(!reminderNoEdit.includes('WebCodex edits:'));
+  assert.ok(reminderNoEdit.includes('WebCodex scripts:') && reminderNoEdit.includes('webcodex.run_script') && reminderNoEdit.includes('large/nested-quote'));
+
+  // Even when edit, search, and read are all disabled, run_script + run_shell guidance stays active.
+  const scriptsOnly = makeWebCodexTools().filter(
+    t => t.name === 'webcodex.run_shell' || t.name === 'webcodex.run_script' || t.name === 'webcodex.list_projects',
+  );
+  const guidanceScriptsOnly = buildWebCodexFileEditGuidance(scriptsOnly);
+  assert.ok(guidanceScriptsOnly.includes('WEBCODEX RULES'));
+  assert.ok(guidanceScriptsOnly.includes('webcodex.run_script'));
+  assert.ok(guidanceScriptsOnly.includes('webcodex.run_shell'));
+  assert.ok(!guidanceScriptsOnly.includes('edit_project_files'));
+  const reminderScriptsOnly = generateInstructionReminder(scriptsOnly, false);
+  assert.ok(
+    reminderScriptsOnly.includes('webcodex.run_script') &&
+      reminderScriptsOnly.includes('webcodex.run_shell') &&
+      reminderScriptsOnly.includes('large/nested-quote'),
+  );
+
+  const searchOnly = withoutEdit.filter(t => t.name !== 'webcodex.read_files');
+  const guidanceSearchOnly = buildWebCodexFileEditGuidance(searchOnly);
+  assert.ok(guidanceSearchOnly.includes('webcodex.search_project_texts'));
+  assert.ok(!guidanceSearchOnly.includes('read_files'));
+
+  const readOnly = withoutEdit.filter(t => t.name !== 'webcodex.search_project_texts');
+  const guidanceReadOnly = buildWebCodexFileEditGuidance(readOnly);
+  assert.ok(guidanceReadOnly.includes('webcodex.read_files'));
+  assert.ok(!guidanceReadOnly.includes('search_project_texts'));
+
+  const withoutRunScript = makeWebCodexTools().filter(t => t.name !== 'webcodex.run_script');
+  const guidanceNoScript = buildWebCodexFileEditGuidance(withoutRunScript);
+  assert.ok(!guidanceNoScript.includes('run_script'), 'disabled run_script must not be referenced');
+  assert.ok(guidanceNoScript.includes('Split long scripts.'));
+  assert.ok(guidanceNoScript.includes('`shell:"bash"`+`<<\'EOF\'`'));
+  assert.ok(guidanceNoScript.includes('Default PowerShell: omit `shell`, pipe a multiline here-string to `python -`'));
+  assert.ok(guidanceNoScript.includes('verify edits in same call') && !guidanceNoScript.includes("@'...'@"));
+
+  assert.equal(
+    buildWebCodexFileEditGuidance([
+      { name: 'run_shell', schema: '{}', description: 'Run a shell command.' },
+      { name: 'read_files', schema: '{}', description: 'Read files.' },
+    ]),
+    '',
+  );
+});
+
+// The Full prompt is built by instructionGeneratorJson.ts, which reads window.location.hostname.
+// Minimal browser shim: production code is the real pipeline; only the host lookup is provided.
+const withHost = <T>(host: string, fn: () => T): T => {
+  const prevLocation = (globalThis as any).location;
+  const prevWindow = (globalThis as any).window;
+  const location = { hostname: host, href: `https://${host}/`, origin: `https://${host}` };
+  (globalThis as any).location = location;
+  (globalThis as any).window = { ...(prevWindow && typeof prevWindow === 'object' ? prevWindow : {}), location };
+  try {
+    return fn();
+  } finally {
+    (globalThis as any).location = prevLocation;
+    if (prevWindow === undefined) delete (globalThis as any).window;
+    else (globalThis as any).window = prevWindow;
+  }
+};
+
+const fullModeTools = () =>
+  makeWebCodexTools().map(tool =>
+    tool.name === 'webcodex.run_shell'
+      ? {
+          ...tool,
+          schema: JSON.stringify({
+            type: 'object',
+            properties: {
+              project: { type: 'string', description: 'Project id.' },
+              command: { type: 'string', description: 'Shell command.' },
+            },
+            required: ['project', 'command'],
+          }),
+        }
+      : tool,
+  );
+
+test('generateInstructionsForMode(full) emits Full-only structure and per-tool schemas that compact never emits', () => {
+  const tools = fullModeTools();
+  const full = withHost('gemini.google.com', () => generateInstructionsForMode('full', tools, '', false, false));
+  const compact = withHost('gemini.google.com', () => generateInstructionsForMode('compact', tools, '', false, false));
+
+  // A mode switch regression drops the full tool catalogue or its parameter schemas.
+  assert.ok(full.includes('## AVAILABLE TOOLS FOR SUPERASSISTANT'));
+
+  // Full lists every advertised tool with its schema-derived parameters.
+  assert.ok(full.includes(' - webcodex.run_shell'));
+  assert.ok(full.includes('**Description**: List configured projects'));
+  assert.ok(full.includes('**Parameters**:'));
+  assert.ok(full.includes('- `project`: Project id. (string) (required)'));
+  assert.ok(full.includes('- `command`: Shell command. (string) (required)'));
+  assert.ok(full.includes(' - webcodex.read_workspace_changes'));
+
+  assert.ok(!compact.includes('## AVAILABLE TOOLS FOR SUPERASSISTANT'));
+  assert.ok(!compact.includes('**Parameters**:'));
+});
+
+test('Full prompt run_script guidance switches with availability and keeps long/nested-quote script rules', () => {
+  const withScript = withHost('gemini.google.com', () => generateInstructionsForMode('full', fullModeTools(), '', false, false));
+  assert.ok(withScript.includes('Large/nested-quote scripts (read/parse/edit): `webcodex.run_script`.'));
+  assert.ok(withScript.includes('`shell:"bash"`+`<<\'EOF\'`'));
+  assert.ok(withScript.includes('Default PowerShell: omit `shell`, pipe a multiline here-string to `python -`'));
+  assert.ok(withScript.includes('No long/quoted `python -c`'));
+  assert.ok(withScript.includes("`replace/split/join` or `r'...'`; verify edits in same call"));
+  assert.ok(!withScript.includes('prefer python -c'));
+
+  const withoutScript = withHost('gemini.google.com', () =>
+    generateInstructionsForMode(
+      'full',
+      fullModeTools().filter(t => t.name !== 'webcodex.run_script'),
+      '',
+      false,
+      false,
+    ),
+  );
+  assert.ok(withoutScript.includes('Split long scripts.'));
+  assert.ok(!withoutScript.includes('webcodex.run_script'), 'disabled run_script must never be named');
+  assert.ok(withoutScript.includes('`shell:"bash"`+`<<\'EOF\'`'));
+  assert.ok(withoutScript.includes('Default PowerShell: omit `shell`, pipe a multiline here-string to `python -`'));
+});
+
+test('Full prompt RTK section follows the RTK toggle and the run_process-only / slow-build / failure-log rules', () => {
+  const tools = fullModeTools();
+
+  const rtkOff = withHost('gemini.google.com', () => generateInstructionsForMode('full', tools, '', false, false));
+  assert.ok(!rtkOff.includes('RTK OUTPUT COMPRESSION'));
+
+  const rtkOn = withHost('gemini.google.com', () => generateInstructionsForMode('full', tools, '', false, true));
+  assert.ok(rtkOn.includes('RTK OUTPUT COMPRESSION (WebCodex `webcodex.run_shell`)'));
+  assert.ok(rtkOn.includes('Always prefix verbose read-only/test CLI commands with `rtk`'));
+  assert.ok(rtkOn.includes('`rtk git` (`status`/`diff`/`log`)'));
+  assert.ok(rtkOn.includes('NEVER wrap file edits, `python -c`, heredocs, redirects, pipes'));
+  assert.ok(rtkOn.includes('slow multi-package builds (like `pnpm build`) in `rtk`/`rtk err`'));
+  assert.ok(rtkOn.includes('capture stdout/stderr to a temp log and inspect that log on failure'));
+  assert.ok(rtkOn.includes('Windows pip: `rtk python -m pip`'));
+
+  const processOnly = tools.filter(t => t.name !== 'webcodex.run_shell');
+  const processRtkOff = withHost('gemini.google.com', () =>
+    generateInstructionsForMode('full', processOnly, '', false, false),
+  );
+  assert.ok(!processRtkOff.includes('RTK OUTPUT COMPRESSION'));
+  assert.ok(processRtkOff.includes('Scripts/edits via `webcodex.run_script`'));
+
+  const processRtkOn = withHost('gemini.google.com', () =>
+    generateInstructionsForMode('full', processOnly, '', false, true),
+  );
+  assert.ok(processRtkOn.includes('RTK OUTPUT COMPRESSION (WebCodex `webcodex.run_process` only)'));
+  assert.ok(processRtkOn.includes('Use executable `rtk` with original args'));
+  assert.ok(processRtkOn.includes('call `webcodex.work_on_project` before the first command'));
+  assert.ok(processRtkOn.includes('slow multi-package builds (like `pnpm build`;'));
+  assert.ok(processRtkOn.includes('Windows pip: `rtk python -m pip`'));
+
+  const noShellNoScript = processOnly.filter(t => t.name !== 'webcodex.run_script');
+  const noRunner = withHost('gemini.google.com', () =>
+    generateInstructionsForMode('full', noShellNoScript, '', false, true),
+  );
+  assert.ok(noRunner.includes('No WebCodex `run_shell` is available; stop and report instead of inventing tools'));
+  assert.ok(noRunner.includes('RTK OUTPUT COMPRESSION (WebCodex `webcodex.run_process` only)'));
+
+  const noRunners = withHost('gemini.google.com', () =>
+    generateInstructionsForMode(
+      'full',
+      noShellNoScript.filter(t => t.name !== 'webcodex.run_process'),
+      '',
+      false,
+      true,
+    ),
+  );
+  assert.ok(!noRunners.includes('RTK OUTPUT COMPRESSION'), 'no runner tool must produce no RTK section');
+});
+
+test('Full prompt keeps WebCodex-only rules out of non-WebCodex servers even when RTK is opted in', () => {
+  const generic = [
+    { name: 'run_shell', schema: '{"type":"object","properties":{"command":{"type":"string"}}}', description: 'Run a shell command.' },
+    { name: 'read_file', schema: '{"type":"object","properties":{"path":{"type":"string"}}}', description: 'Read a file.' },
+  ];
+  const full = withHost('gemini.google.com', () => generateInstructionsForMode('full', generic, '', false, true));
+  assert.ok(full.includes('## AVAILABLE TOOLS FOR SUPERASSISTANT'));
+  assert.ok(full.includes(' - run_shell'));
+  assert.ok(!full.includes('WEBCODEX RULES'));
+  assert.ok(!full.includes('RTK OUTPUT COMPRESSION'));
+  assert.ok(!full.includes('webcodex.'));
+});

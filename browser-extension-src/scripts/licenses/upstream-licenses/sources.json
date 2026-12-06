@@ -1,0 +1,12 @@
+{
+  "@cfworker/json-schema@4.1.6": {
+    "package": "@cfworker/json-schema",
+    "version": "4.1.6",
+    "repository": "https://github.com/cfworker/cfworker",
+    "commit": "1a0aa37471850c28a4673e12e871e010ea6c26e0",
+    "npmGitHead": "1a0aa37471850c28a4673e12e871e010ea6c26e0",
+    "path": "LICENSE.md",
+    "url": "https://raw.githubusercontent.com/cfworker/cfworker/1a0aa37471850c28a4673e12e871e010ea6c26e0/LICENSE.md",
+    "retrieved": "2026-12-02"
+  }
+}

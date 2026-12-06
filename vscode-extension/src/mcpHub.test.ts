@@ -1,0 +1,509 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { McpHubLeader, type McpHubStatus } from './mcpHub.ts';
+
+function makeTempDir(prefix: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+interface SseClient {
+  endpoint: string;
+  request: (method: string, params?: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  notify: (method: string, params?: Record<string, unknown>) => Promise<void>;
+  close: () => void;
+}
+
+async function connectSseClient(port: number): Promise<SseClient> {
+  return new Promise((resolve, reject) => {
+    const req = http.get(
+      {
+        hostname: '127.0.0.1',
+        port,
+        path: '/sse',
+        headers: { Accept: 'text/event-stream' },
+      },
+      res => {
+        if (res.statusCode !== 200) {
+          reject(new Error(`GET /sse returned HTTP ${res.statusCode}`));
+          return;
+        }
+        assert.equal(res.headers['access-control-allow-origin'], '*');
+
+        let buffer = '';
+        let endpointResolved = false;
+        let endpointPath = '';
+        let nextId = 1;
+        const pending = new Map<
+          number,
+          {
+            resolve: (val: Record<string, unknown>) => void;
+            reject: (err: Error) => void;
+          }
+        >();
+
+        const handleEventBlock = (block: string) => {
+          const lines = block.split(/\r?\n/);
+          let eventType = 'message';
+          const dataLines: string[] = [];
+          for (const line of lines) {
+            if (line.startsWith('event:')) {
+              eventType = line.slice(6).trim();
+            } else if (line.startsWith('data:')) {
+              dataLines.push(line.slice(5).trim());
+            }
+          }
+          const data = dataLines.join('\n');
+          if (!data) return;
+
+          if (eventType === 'endpoint' && !endpointResolved) {
+            endpointResolved = true;
+            endpointPath = data;
+            resolve({
+              endpoint: endpointPath,
+              request: async (method: string, params: Record<string, unknown> = {}) => {
+                const id = nextId++;
+                const waitPromise = new Promise<Record<string, unknown>>((resP, rejP) => {
+                  const timer = setTimeout(() => {
+                    pending.delete(id);
+                    rejP(new Error(`Timeout waiting for SSE response to ${method} (id=${id})`));
+                  }, 10000);
+                  pending.set(id, {
+                    resolve: val => {
+                      clearTimeout(timer);
+                      resP(val);
+                    },
+                    reject: err => {
+                      clearTimeout(timer);
+                      rejP(err);
+                    },
+                  });
+                });
+
+                const postRes = await fetch(`http://127.0.0.1:${port}${endpointPath}`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
+                });
+                if (!postRes.ok) {
+                  const text = await postRes.text();
+                  pending.delete(id);
+                  throw new Error(`POST ${endpointPath} failed (${postRes.status}): ${text}`);
+                }
+                return waitPromise;
+              },
+              notify: async (method: string, params: Record<string, unknown> = {}) => {
+                const postRes = await fetch(`http://127.0.0.1:${port}${endpointPath}`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ jsonrpc: '2.0', method, params }),
+                });
+                if (!postRes.ok) {
+                  const text = await postRes.text();
+                  throw new Error(`POST notify ${method} failed (${postRes.status}): ${text}`);
+                }
+              },
+              close: () => {
+                req.destroy();
+                res.destroy();
+              },
+            });
+            return;
+          }
+
+          if (eventType === 'message') {
+            const msg = JSON.parse(data) as {
+              id?: number;
+              result?: Record<string, unknown>;
+              error?: { code: number; message: string };
+            };
+            if (msg.id !== undefined && pending.has(msg.id)) {
+              const entry = pending.get(msg.id)!;
+              pending.delete(msg.id);
+              if (msg.error) {
+                entry.reject(new Error(`JSON-RPC ${msg.error.code}: ${msg.error.message}`));
+              } else {
+                entry.resolve(msg.result ?? {});
+              }
+            }
+          }
+        };
+
+        res.setEncoding('utf8');
+        res.on('data', (chunk: string) => {
+          buffer += chunk;
+          let sepIdx: number;
+          while ((sepIdx = buffer.indexOf('\n\n')) !== -1) {
+            const block = buffer.slice(0, sepIdx);
+            buffer = buffer.slice(sepIdx + 2);
+            if (block.trim()) handleEventBlock(block);
+          }
+        });
+      },
+    );
+
+    req.on('error', err => reject(err));
+  });
+}
+
+test('SSE MCP Hub serves /health, /sse -> /message, all 10 tools, Bearer bridge, and path-jailed repo_write_file', async () => {
+  const baseDir = makeTempDir('mcp-hub-e2e-');
+  const workspaceDir = path.join(baseDir, 'workspace');
+  const siblingEvilDir = path.join(baseDir, 'workspace-evil');
+  const autoScanDir = path.join(baseDir, 'scan-root');
+  const regDir = path.join(baseDir, 'registry');
+
+  fs.mkdirSync(workspaceDir, { recursive: true });
+  fs.mkdirSync(siblingEvilDir, { recursive: true });
+  fs.mkdirSync(path.join(autoScanDir, 'extra-repo', '.git'), { recursive: true });
+  fs.mkdirSync(regDir, { recursive: true });
+
+  const realWorkspaceDir = fs.realpathSync(workspaceDir);
+  const realSiblingEvilDir = fs.realpathSync(siblingEvilDir);
+  const realAutoScanDir = fs.realpathSync(autoScanDir);
+
+  const sampleFile = path.join(realWorkspaceDir, 'index.ts');
+  fs.writeFileSync(sampleFile, 'export const version = "0.2.0";\n', 'utf8');
+  fs.writeFileSync(
+    path.join(realAutoScanDir, 'extra-repo', 'readme.txt'),
+    'hello from extra-repo\n',
+    'utf8',
+  );
+
+  const token = 'hub-test-token-abcdef0123456789';
+  const instanceId = 'vscode-win-1';
+
+  // Mock Bearer-protected VS Code Bridge HTTP server
+  const mockBridge = http.createServer((req, res) => {
+    if (req.headers.authorization !== `Bearer ${token}`) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Unauthorized' }));
+      return;
+    }
+
+    const url = new URL(req.url || '/', 'http://127.0.0.1');
+    const chunks: Buffer[] = [];
+    req.on('data', c => chunks.push(c as Buffer));
+    req.on('end', () => {
+      const bodyStr = Buffer.concat(chunks).toString('utf8');
+      const body = bodyStr ? (JSON.parse(bodyStr) as Record<string, unknown>) : null;
+
+      if (req.method === 'GET' && url.pathname === '/health') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            id: instanceId,
+            pid: process.pid,
+            folders: [{ name: path.basename(realWorkspaceDir), path: realWorkspaceDir }],
+          }),
+        );
+        return;
+      }
+
+      if (req.method === 'GET' && url.pathname === '/state') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: instanceId,
+            focused: true,
+            folders: [{ name: path.basename(realWorkspaceDir), path: realWorkspaceDir }],
+            activeEditor: {
+              path: sampleFile,
+              languageId: 'typescript',
+              lineCount: 1,
+              selection: {
+                startLine: 1,
+                endLine: 1,
+                startCol: 1,
+                endCol: 31,
+                text: 'export const version = "0.2.0";',
+              },
+              contextSnippet: 'export const version = "0.2.0";',
+            },
+            openTabs: [sampleFile],
+          }),
+        );
+        return;
+      }
+
+      if (req.method === 'POST' && url.pathname === '/apply-edit') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, applied: true, oldText: body?.oldText }));
+        return;
+      }
+
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Not found' }));
+    });
+  });
+
+  await new Promise<void>(resolve => mockBridge.listen(0, '127.0.0.1', resolve));
+  const bridgeAddr = mockBridge.address() as { port: number };
+
+  const registryPath = path.join(regDir, 'registry.json');
+  fs.writeFileSync(
+    registryPath,
+    JSON.stringify({
+      version: 1,
+      instances: {
+        [instanceId]: {
+          id: instanceId,
+          pid: process.pid,
+          port: bridgeAddr.port,
+          token,
+          folders: [{ name: path.basename(realWorkspaceDir), path: realWorkspaceDir }],
+          activeFile: sampleFile,
+          focused: true,
+          updatedAt: Date.now(),
+        },
+      },
+    }),
+    'utf8',
+  );
+
+  const hub = new McpHubLeader({
+    port: 0,
+    registryPath,
+    getAutoScanRoots: () => [realAutoScanDir],
+    retryIntervalMs: 100,
+  });
+
+  let client: SseClient | null = null;
+
+  try {
+    const status = await hub.start();
+    assert.equal(status.role, 'leader');
+    assert.ok(status.port > 0);
+
+    // Check OPTIONS CORS preflight
+    const optRes = await fetch(`http://127.0.0.1:${status.port}/sse`, { method: 'OPTIONS' });
+    assert.equal(optRes.status, 204);
+    assert.equal(optRes.headers.get('access-control-allow-origin'), '*');
+
+    // Check GET /health
+    const healthRes = await fetch(`http://127.0.0.1:${status.port}/health`);
+    assert.equal(healthRes.status, 200);
+    const healthJson = (await healthRes.json()) as Record<string, unknown>;
+    assert.equal(healthJson.ok, true);
+    assert.equal(healthJson.role, 'leader');
+    assert.equal(healthJson.tools, 10);
+
+    // Unknown sessionId returns 404
+    const badMsgRes = await fetch(`http://127.0.0.1:${status.port}/message?sessionId=does-not-exist`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 99, method: 'ping' }),
+    });
+    assert.equal(badMsgRes.status, 404);
+
+    // Connect real SSE client
+    client = await connectSseClient(status.port);
+    assert.match(client.endpoint, /^\/message\?sessionId=/);
+
+    // 1. initialize
+    const initRes = await client.request('initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'hub-test-client', version: '1.0.0' },
+    });
+    assert.equal((initRes.serverInfo as { name: string }).name, 'gemini-enterprise-ide');
+    await client.notify('notifications/initialized');
+
+    // 2. resources/list
+    const resourcesRes = await client.request('resources/list');
+    assert.deepEqual(resourcesRes.resources, []);
+
+    // 3. tools/list -> all 10 tools
+    const listRes = await client.request('tools/list');
+    const toolNames = (listRes.tools as Array<{ name: string }>).map(t => t.name).sort();
+    assert.deepEqual(toolNames, [
+      'repo_list_files',
+      'repo_read_file',
+      'repo_search_text',
+      'repo_write_file',
+      'vscode_apply_edit',
+      'vscode_get_active_selection',
+      'vscode_get_diagnostics',
+      'vscode_get_open_tabs',
+      'vscode_list_workspaces',
+      'vscode_open_file',
+    ]);
+
+    // 4. vscode_list_workspaces (never exposes token)
+    const wsCall = await client.request('tools/call', {
+      name: 'vscode_list_workspaces',
+      arguments: {},
+    });
+    assert.ok(!wsCall.isError);
+    const wsData = JSON.parse((wsCall.content as Array<{ text: string }>)[0].text) as {
+      liveInstances: Array<Record<string, unknown>>;
+      autoDiscoveredRepos: Array<{ name: string }>;
+    };
+    assert.equal(wsData.liveInstances.length, 1);
+    assert.equal(wsData.liveInstances[0].id, instanceId);
+    assert.equal('token' in wsData.liveInstances[0], false);
+    assert.ok(wsData.autoDiscoveredRepos.some(r => r.name === 'extra-repo'));
+
+    // 5. vscode_get_active_selection
+    const selCall = await client.request('tools/call', {
+      name: 'vscode_get_active_selection',
+      arguments: {},
+    });
+    assert.ok(!selCall.isError);
+    const selData = JSON.parse((selCall.content as Array<{ text: string }>)[0].text) as {
+      activeEditor: { languageId: string; selection: { text: string } };
+    };
+    assert.equal(selData.activeEditor.languageId, 'typescript');
+    assert.equal(selData.activeEditor.selection.text, 'export const version = "0.2.0";');
+
+    // 6. vscode_apply_edit with folder-name workspaceId + conflict rejection
+    const editCall = await client.request('tools/call', {
+      name: 'vscode_apply_edit',
+      arguments: {
+        path: 'index.ts',
+        oldText: '0.2.0',
+        newText: '0.2.1',
+        workspaceId: path.basename(realWorkspaceDir).toUpperCase(),
+      },
+    });
+    assert.ok(!editCall.isError);
+    const conflictEdit = await client.request('tools/call', {
+      name: 'vscode_apply_edit',
+      arguments: {
+        path: 'index.ts',
+        oldText: '0.2.0',
+        startLine: 1,
+        endLine: 1,
+        newText: '0.2.1',
+      },
+    });
+    assert.equal(conflictEdit.isError, true);
+
+    // 7. repo_write_file creates nested file inside allowed root
+    const writeCall = await client.request('tools/call', {
+      name: 'repo_write_file',
+      arguments: {
+        path: path.join('nested', 'created.txt'),
+        content: 'line one\nsecret-needle-42\n',
+      },
+    });
+    assert.ok(!writeCall.isError);
+    const writeData = JSON.parse((writeCall.content as Array<{ text: string }>)[0].text) as {
+      ok: boolean;
+      path: string;
+    };
+    assert.equal(writeData.ok, true);
+    assert.equal(fs.readFileSync(writeData.path, 'utf8'), 'line one\nsecret-needle-42\n');
+
+    // 8. repo_write_file rejects traversal ../evil.txt and sibling-prefix root-evil
+    const traversalWrite = await client.request('tools/call', {
+      name: 'repo_write_file',
+      arguments: {
+        path: path.join('..', 'evil.txt'),
+        content: 'nope',
+      },
+    });
+    assert.equal(traversalWrite.isError, true);
+    assert.match((traversalWrite.content as Array<{ text: string }>)[0].text, /Access denied/);
+
+    const siblingWrite = await client.request('tools/call', {
+      name: 'repo_write_file',
+      arguments: {
+        path: path.join(realSiblingEvilDir, 'escape.txt'),
+        content: 'nope',
+      },
+    });
+    assert.equal(siblingWrite.isError, true);
+    assert.match((siblingWrite.content as Array<{ text: string }>)[0].text, /Access denied/);
+    assert.equal(fs.existsSync(path.join(realSiblingEvilDir, 'escape.txt')), false);
+
+    // 9. repo_read_file reads created file
+    const readCall = await client.request('tools/call', {
+      name: 'repo_read_file',
+      arguments: { path: path.join('nested', 'created.txt'), startLine: 1, endLine: 2 },
+    });
+    assert.ok(!readCall.isError);
+    const readData = JSON.parse((readCall.content as Array<{ text: string }>)[0].text) as {
+      content: string;
+    };
+    assert.equal(readData.content, 'line one\nsecret-needle-42');
+
+    // 10. repo_search_text finds needle
+    const searchCall = await client.request('tools/call', {
+      name: 'repo_search_text',
+      arguments: { query: 'SECRET-NEEDLE-42' },
+    });
+    assert.ok(!searchCall.isError);
+    const searchData = JSON.parse((searchCall.content as Array<{ text: string }>)[0].text) as {
+      matchCount: number;
+      matches: Array<{ path: string; line: number }>;
+    };
+    assert.equal(searchData.matchCount, 1);
+    assert.equal(searchData.matches[0].path, 'nested/created.txt');
+    assert.equal(searchData.matches[0].line, 2);
+  } finally {
+    client?.close();
+    await hub.stop();
+    await new Promise<void>(resolve => mockBridge.close(() => resolve()));
+    fs.rmSync(baseDir, { recursive: true, force: true });
+  }
+});
+
+test('multi-window leader election: hub2 starts standby and promotes when hub1 stops', async () => {
+  const hub1 = new McpHubLeader({
+    port: 0,
+    getAutoScanRoots: () => [],
+    retryIntervalMs: 80,
+  });
+
+  let hub2: McpHubLeader | null = null;
+
+  try {
+    const s1 = await hub1.start();
+    assert.equal(s1.role, 'leader');
+    const port = s1.port;
+    assert.ok(port > 0);
+
+    const hub2Transitions: McpHubStatus['role'][] = [];
+    hub2 = new McpHubLeader({
+      port,
+      getAutoScanRoots: () => [],
+      retryIntervalMs: 80,
+      onStateChange: st => hub2Transitions.push(st.role),
+    });
+
+    const s2 = await hub2.start();
+    assert.equal(s2.role, 'standby');
+    assert.equal(s2.port, port);
+    assert.equal(s2.lastError, null);
+
+    // Stop hub1 -> port is released -> hub2 automatically promotes to leader
+    await hub1.stop();
+    assert.equal(hub1.getStatus().role, 'stopped');
+
+    const deadline = Date.now() + 3000;
+    while (hub2.getStatus().role !== 'leader' && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 40));
+    }
+
+    assert.equal(hub2.getStatus().role, 'leader');
+    assert.ok(hub2Transitions.includes('standby'));
+    assert.ok(hub2Transitions.includes('leader'));
+
+    // Verify hub2 answers GET /health on the same port
+    const healthRes = await fetch(`http://127.0.0.1:${port}/health`);
+    assert.equal(healthRes.status, 200);
+    const health = (await healthRes.json()) as { ok: boolean; role: string; port: number; tools: number };
+    assert.equal(health.ok, true);
+    assert.equal(health.role, 'leader');
+    assert.equal(health.port, port);
+    assert.equal(health.tools, 10);
+  } finally {
+    await hub1.stop();
+    if (hub2) await hub2.stop();
+  }
+});

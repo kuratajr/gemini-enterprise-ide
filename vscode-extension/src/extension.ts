@@ -1,0 +1,985 @@
+import * as childProcess from 'child_process';
+import * as fs from 'fs';
+import * as http from 'http';
+import * as net from 'net';
+import * as vscode from 'vscode';
+import {
+  MAX_DIAGNOSTICS_ITEMS,
+  MAX_REQUEST_BODY_BYTES,
+  MAX_TEXT_SNIPPET_CHARS,
+  findChatBrowserExecutable,
+  findUniqueReplacement,
+  generateAuthToken,
+  generateInstanceId,
+  getDefaultRegistryPath,
+  isPathWithinOrEqual,
+  normalizeLineEndings,
+  readJsonBody,
+  resolvePathInWorkspace,
+  resolveRealPathBestEffort,
+  truncateText,
+  updateRegistryAtomically,
+  updateRegistryAtomicallySync,
+  validateChatUrl,
+  verifyBearerToken,
+  type RegistryFolder,
+  type RegistryInstanceEntry,
+} from './helpers';
+import { McpHubLeader, type McpHubStatus } from './mcpHub';
+
+const CONTEXT_SNIPPET_PADDING_LINES = 40;
+const EDITOR_REGISTRY_DEBOUNCE_MS = 250;
+const DEFAULT_SSE_PORT = 3006;
+const DEFAULT_CHAT_URL = 'https://business.gemini.google';
+
+type DiagnosticSeverityName = 'error' | 'warning' | 'info' | 'hint';
+
+interface DiagnosticItem {
+  path: string;
+  line: number;
+  col: number;
+  severity: DiagnosticSeverityName;
+  source: string;
+  message: string;
+}
+
+interface ExtensionSettings {
+  enableEmbeddedMcpServer: boolean;
+  ssePort: number;
+  chatUrl: string;
+  autoScanRoots: string[];
+}
+
+class BridgeController {
+  private readonly registryPath: string = getDefaultRegistryPath();
+  private instanceId: string = generateInstanceId();
+  private token: string = generateAuthToken();
+  private server: http.Server | null = null;
+  private port: number | null = null;
+  private hub: McpHubLeader;
+  private hubStatus: McpHubStatus;
+  private bridgeError: string | null = null;
+  private statusBarItem: vscode.StatusBarItem;
+  private chatStatusBarItem: vscode.StatusBarItem;
+  private outputChannel: vscode.OutputChannel;
+  private editorDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private registryWriteChain: Promise<void> = Promise.resolve();
+  private hubOpChain: Promise<void> = Promise.resolve();
+  private disposed: boolean = false;
+
+  constructor(context: vscode.ExtensionContext) {
+    this.outputChannel = vscode.window.createOutputChannel('Gemini Enterprise IDE Bridge');
+
+    // Status bar item #1: Embedded MCP Hub & Bridge status
+    this.statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 101);
+    this.statusBarItem.command = 'vscodeMcpBridge.showStatus';
+
+    // Status bar item #2: One-click Gemini Chat App Mode launcher
+    this.chatStatusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
+    this.chatStatusBarItem.command = 'vscodeMcpBridge.openGeminiChat';
+
+    const initialSettings = this.getSettings();
+    this.hubStatus = {
+      role: 'stopped',
+      port: initialSettings.ssePort,
+      activeSessions: 0,
+      lastError: null,
+    };
+
+    this.hub = new McpHubLeader({
+      port: initialSettings.ssePort,
+      registryPath: this.registryPath,
+      getAutoScanRoots: () => this.getSettings().autoScanRoots,
+      onStateChange: state => {
+        this.hubStatus = state;
+        this.updateStatusBar();
+      },
+      log: msg => this.log(`[McpHub] ${msg}`),
+    });
+
+    context.subscriptions.push(
+      this.outputChannel,
+      this.statusBarItem,
+      this.chatStatusBarItem,
+      vscode.commands.registerCommand('vscodeMcpBridge.openGeminiChat', () => this.openGeminiChat()),
+      vscode.commands.registerCommand('vscodeMcpBridge.showStatus', () => void this.showStatus()),
+      vscode.commands.registerCommand('vscodeMcpBridge.restart', () => void this.restart()),
+      vscode.workspace.onDidChangeWorkspaceFolders(() => {
+        this.updateStatusBar();
+        void this.syncRegistry();
+      }),
+      vscode.window.onDidChangeWindowState(() => {
+        void this.syncRegistry();
+      }),
+      vscode.window.onDidChangeActiveTextEditor(() => {
+        this.scheduleRegistrySync();
+      }),
+      vscode.workspace.onDidChangeConfiguration(event => {
+        if (event.affectsConfiguration('geminiIde')) {
+          void this.handleConfigurationChanged(event);
+        }
+      }),
+    );
+
+    this.updateStatusBar();
+    this.statusBarItem.show();
+    this.chatStatusBarItem.show();
+  }
+
+  async start(): Promise<void> {
+    if (this.disposed) return;
+
+    this.bridgeError = null;
+    await this.stopServerOnly();
+
+    this.token = generateAuthToken();
+    const srv = http.createServer((req, res) => {
+      void this.handleRequest(req, res);
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      const onError = (err: Error) => {
+        srv.removeListener('listening', onListening);
+        reject(err);
+      };
+      const onListening = () => {
+        srv.removeListener('error', onError);
+        resolve();
+      };
+      srv.once('error', onError);
+      srv.once('listening', onListening);
+      srv.listen(0, '127.0.0.1');
+    });
+
+    const address = srv.address() as net.AddressInfo | null;
+    if (!address || typeof address.port !== 'number') {
+      srv.close();
+      throw new Error('Failed to obtain ephemeral port for MCP Bridge server');
+    }
+
+    this.server = srv;
+    this.port = address.port;
+    this.log(`Per-window bridge listening on http://127.0.0.1:${this.port} (instance=${this.instanceId}, pid=${process.pid})`);
+
+    await this.syncRegistry();
+    await this.applyHubConfiguration();
+    this.updateStatusBar();
+  }
+
+  async restart(): Promise<void> {
+    try {
+      await this.enqueueHubOp(async () => {
+        await this.hub.stop();
+        this.hubStatus = this.hub.getStatus();
+      });
+      await this.start();
+
+      const settings = this.getSettings();
+      const hubSummary = !settings.enableEmbeddedMcpServer
+        ? 'MCP Hub disabled'
+        : this.hubStatus.role === 'leader'
+          ? `MCP Hub leader on 127.0.0.1:${this.hubStatus.port}`
+          : this.hubStatus.role === 'standby'
+            ? `MCP Hub standby worker (watching :${this.hubStatus.port})`
+            : 'MCP Hub stopped';
+
+      void vscode.window.showInformationMessage(
+        `Gemini Enterprise IDE Bridge restarted (Bridge 127.0.0.1:${this.port ?? 'unknown'} | ${hubSummary}).`,
+      );
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.reportError(msg);
+      void vscode.window.showErrorMessage(`Gemini Enterprise IDE Bridge failed to restart: ${msg}`);
+    }
+  }
+
+  async dispose(): Promise<void> {
+    this.disposed = true;
+    if (this.editorDebounceTimer) {
+      clearTimeout(this.editorDebounceTimer);
+      this.editorDebounceTimer = null;
+    }
+
+    // Stop embedded MCP Hub first so standby windows can promote cleanly
+    try {
+      await this.hub.stop();
+      this.hubStatus = this.hub.getStatus();
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.log(`Failed to stop MCP Hub on deactivate: ${msg}`);
+    }
+
+    // Remove own instance entry synchronously so VS Code shutdown does not leave stale state
+    try {
+      updateRegistryAtomicallySync(this.registryPath, registry => {
+        delete registry.instances[this.instanceId];
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.log(`Failed to remove registry entry on deactivate: ${msg}`);
+    }
+
+    await this.stopServerOnly();
+  }
+
+  private getSettings(): ExtensionSettings {
+    const cfg = vscode.workspace.getConfiguration('geminiIde');
+    const enableEmbeddedMcpServer = cfg.get<boolean>('enableEmbeddedMcpServer', true);
+    const rawPort = cfg.get<number>('ssePort', DEFAULT_SSE_PORT);
+    const ssePort =
+      typeof rawPort === 'number' && Number.isInteger(rawPort) && rawPort >= 1024 && rawPort <= 65535
+        ? rawPort
+        : DEFAULT_SSE_PORT;
+    const chatUrl = validateChatUrl(cfg.get<string>('chatUrl', DEFAULT_CHAT_URL), DEFAULT_CHAT_URL);
+    const rawRoots = cfg.get<unknown>('autoScanRoots', []);
+    const autoScanRoots = Array.isArray(rawRoots)
+      ? rawRoots
+          .filter((item): item is string => typeof item === 'string')
+          .map(item => item.trim())
+          .filter(Boolean)
+      : [];
+
+    return {
+      enableEmbeddedMcpServer,
+      ssePort,
+      chatUrl,
+      autoScanRoots,
+    };
+  }
+
+  private enqueueHubOp(op: () => Promise<void>): Promise<void> {
+    this.hubOpChain = this.hubOpChain
+      .then(op)
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.log(`[McpHub] Operation error: ${msg}`);
+      });
+    return this.hubOpChain;
+  }
+
+  private async applyHubConfiguration(): Promise<void> {
+    await this.enqueueHubOp(async () => {
+      if (this.disposed) return;
+
+      const settings = this.getSettings();
+      if (!settings.enableEmbeddedMcpServer) {
+        if (this.hub.getStatus().role !== 'stopped') {
+          this.log('[McpHub] Stopping embedded MCP Hub (disabled in settings)');
+          await this.hub.stop();
+        }
+        this.hubStatus = this.hub.getStatus();
+        this.updateStatusBar();
+        return;
+      }
+
+      const current = this.hub.getStatus();
+      if (current.role === 'stopped') {
+        this.hubStatus = await this.hub.updatePort(settings.ssePort);
+      } else if (current.port !== settings.ssePort) {
+        this.log(`[McpHub] Updating SSE port from ${current.port} to ${settings.ssePort}`);
+        this.hubStatus = await this.hub.updatePort(settings.ssePort);
+      }
+      this.updateStatusBar();
+    });
+  }
+
+  private async handleConfigurationChanged(event: vscode.ConfigurationChangeEvent): Promise<void> {
+    if (
+      event.affectsConfiguration('geminiIde.enableEmbeddedMcpServer') ||
+      event.affectsConfiguration('geminiIde.ssePort')
+    ) {
+      await this.applyHubConfiguration();
+    } else if (
+      event.affectsConfiguration('geminiIde.chatUrl') ||
+      event.affectsConfiguration('geminiIde.autoScanRoots')
+    ) {
+      this.updateStatusBar();
+    }
+  }
+
+  private openGeminiChat(): void {
+    const settings = this.getSettings();
+    const browser = findChatBrowserExecutable();
+    if (!browser) {
+      this.log('Could not find Microsoft Edge or Google Chrome to launch Gemini Chat');
+      void vscode.window.showWarningMessage(
+        'Could not find Microsoft Edge or Google Chrome. Install Edge/Chrome or open ' +
+          settings.chatUrl +
+          ' manually in your browser.',
+      );
+      return;
+    }
+
+    try {
+      this.log(`Launching ${browser.name} App Mode: ${browser.executable} --app=${settings.chatUrl}`);
+      const child = childProcess.spawn(browser.executable, [`--app=${settings.chatUrl}`], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: false,
+      });
+      child.on('error', err => {
+        this.log(`Failed to launch ${browser.name}: ${err.message}`);
+        void vscode.window.showErrorMessage(`Failed to open ${browser.name}: ${err.message}`);
+      });
+      child.unref();
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.log(`Failed to spawn ${browser.name}: ${msg}`);
+      void vscode.window.showErrorMessage(`Failed to open ${browser.name}: ${msg}`);
+    }
+  }
+
+  private async stopServerOnly(): Promise<void> {
+    const srv = this.server;
+    this.server = null;
+    this.port = null;
+    if (!srv) return;
+
+    await new Promise<void>(resolve => {
+      if (typeof srv.closeAllConnections === 'function') {
+        srv.closeAllConnections();
+      }
+      srv.close(() => resolve());
+    });
+  }
+
+  private async showStatus(): Promise<void> {
+    const settings = this.getSettings();
+    const folders = this.getWorkspaceFolders();
+    const folderNames = folders.length > 0 ? folders.map(f => f.name).join(', ') : '(none)';
+    const hubLine = !settings.enableEmbeddedMcpServer
+      ? 'Disabled (geminiIde.enableEmbeddedMcpServer = false)'
+      : this.hubStatus.role === 'leader'
+        ? `Leader on http://127.0.0.1:${this.hubStatus.port}/sse (${this.hubStatus.activeSessions} active SSE session${this.hubStatus.activeSessions === 1 ? '' : 's'})`
+        : this.hubStatus.role === 'standby'
+          ? `Standby Worker (another VS Code window owns :${this.hubStatus.port}; auto-failover active)`
+          : `Stopped${this.hubStatus.lastError ? ` (${this.hubStatus.lastError})` : ''}`;
+
+    const bridgeLine =
+      this.port !== null
+        ? `Listening on 127.0.0.1:${this.port} (PID ${process.pid})`
+        : `Not running${this.bridgeError ? ` (${this.bridgeError})` : ''}`;
+
+    interface StatusPickItem extends vscode.QuickPickItem {
+      action?: 'chat' | 'restart' | 'settings' | 'output';
+    }
+
+    const items: StatusPickItem[] = [
+      {
+        label: '$(sparkle) Open Gemini Chat Window',
+        description: settings.chatUrl,
+        action: 'chat',
+      },
+      {
+        label: '$(refresh) Restart Bridge & MCP Hub',
+        description: 'Rebind localhost ports and refresh registry',
+        action: 'restart',
+      },
+      {
+        label: '$(gear) Configure Gemini IDE Settings',
+        description: `autoScanRoots: ${settings.autoScanRoots.length} | port: ${settings.ssePort}`,
+        action: 'settings',
+      },
+      {
+        label: '$(output) Show Extension Output Log',
+        description: 'View bridge and MCP Hub diagnostics',
+        action: 'output',
+      },
+      {
+        label: 'Status Summary',
+        kind: vscode.QuickPickItemKind.Separator,
+      },
+      {
+        label: `$(radio-tower) MCP Hub: ${hubLine}`,
+      },
+      {
+        label: `$(plug) Window Bridge: ${bridgeLine}`,
+      },
+      {
+        label: `$(folder-opened) Workspace Folders (${folders.length}): ${folderNames}`,
+      },
+    ];
+
+    const picked = await vscode.window.showQuickPick(items, {
+      title: 'Gemini Enterprise IDE Bridge Status',
+      placeHolder: 'Choose an action or inspect live Hub & Bridge status',
+    });
+
+    if (!picked?.action) return;
+    switch (picked.action) {
+      case 'chat':
+        this.openGeminiChat();
+        break;
+      case 'restart':
+        await this.restart();
+        break;
+      case 'settings':
+        await vscode.commands.executeCommand('workbench.action.openSettings', 'geminiIde');
+        break;
+      case 'output':
+        this.outputChannel.show(true);
+        break;
+    }
+  }
+
+  private updateStatusBar(): void {
+    const settings = this.getSettings();
+    const folderCount = this.getWorkspaceFolders().length;
+
+    if (!settings.enableEmbeddedMcpServer) {
+      this.statusBarItem.text = '$(plug) MCP Off';
+    } else if (this.hubStatus.role === 'leader') {
+      this.statusBarItem.text = `$(plug) MCP :${this.hubStatus.port}`;
+    } else if (this.hubStatus.role === 'standby') {
+      this.statusBarItem.text = '$(plug) MCP Worker';
+    } else {
+      this.statusBarItem.text = '$(plug) MCP Off';
+    }
+
+    const tooltipLines = [
+      'Gemini Enterprise IDE Bridge',
+      !settings.enableEmbeddedMcpServer
+        ? 'MCP Hub: Disabled'
+        : this.hubStatus.role === 'leader'
+          ? `MCP Hub: Leader (http://127.0.0.1:${this.hubStatus.port}/sse)`
+          : this.hubStatus.role === 'standby'
+            ? `MCP Hub: Standby Worker (watching :${this.hubStatus.port})`
+            : `MCP Hub: Stopped${this.hubStatus.lastError ? ` (${this.hubStatus.lastError})` : ''}`,
+      `Active SSE sessions: ${this.hubStatus.activeSessions}`,
+      this.port !== null
+        ? `Window Bridge: 127.0.0.1:${this.port}`
+        : `Window Bridge: ${this.bridgeError ? `Error (${this.bridgeError})` : 'Starting...'}`,
+      `Workspace folders: ${folderCount}${settings.autoScanRoots.length > 0 ? ` (+${settings.autoScanRoots.length} scan root${settings.autoScanRoots.length === 1 ? '' : 's'})` : ''}`,
+      'Click for status and actions',
+    ];
+    this.statusBarItem.tooltip = tooltipLines.join('\n');
+
+    this.chatStatusBarItem.text = '$(sparkle) Gemini Chat';
+    this.chatStatusBarItem.tooltip = `Open Gemini Enterprise Chat in Edge App Mode\n${settings.chatUrl}`;
+  }
+
+  private scheduleRegistrySync(): void {
+    if (this.disposed) return;
+    if (this.editorDebounceTimer) {
+      clearTimeout(this.editorDebounceTimer);
+    }
+    this.editorDebounceTimer = setTimeout(() => {
+      this.editorDebounceTimer = null;
+      void this.syncRegistry();
+    }, EDITOR_REGISTRY_DEBOUNCE_MS);
+  }
+
+  private syncRegistry(): Promise<void> {
+    if (this.disposed || this.port === null) {
+      return Promise.resolve();
+    }
+
+    const entry: RegistryInstanceEntry = {
+      id: this.instanceId,
+      pid: process.pid,
+      port: this.port,
+      token: this.token,
+      folders: this.getWorkspaceFolders(),
+      activeFile: this.getActiveFilePath(),
+      focused: vscode.window.state.focused,
+      updatedAt: Date.now(),
+    };
+
+    this.registryWriteChain = this.registryWriteChain
+      .then(async () => {
+        if (this.disposed) return;
+        await updateRegistryAtomically(this.registryPath, registry => {
+          registry.instances[this.instanceId] = entry;
+        });
+      })
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.log(`Registry update failed: ${msg}`);
+      });
+
+    return this.registryWriteChain;
+  }
+
+  private getWorkspaceFolders(): RegistryFolder[] {
+    const folders = vscode.workspace.workspaceFolders ?? [];
+    return folders
+      .filter(folder => folder.uri.scheme === 'file')
+      .map(folder => ({
+        name: folder.name,
+        path: folder.uri.fsPath,
+      }));
+  }
+
+  private getWorkspaceFolderPaths(): string[] {
+    return this.getWorkspaceFolders().map(folder => folder.path);
+  }
+
+  private getActiveFilePath(): string | null {
+    const editor = vscode.window.activeTextEditor;
+    if (!editor || editor.document.uri.scheme !== 'file') {
+      return null;
+    }
+    return editor.document.uri.fsPath;
+  }
+
+  private getOpenTabPaths(): string[] {
+    const seen = new Set<string>();
+    const tabs: string[] = [];
+
+    for (const group of vscode.window.tabGroups.all) {
+      for (const tab of group.tabs) {
+        let uri: vscode.Uri | undefined;
+        if (tab.input instanceof vscode.TabInputText) {
+          uri = tab.input.uri;
+        } else if (tab.input instanceof vscode.TabInputTextDiff) {
+          uri = tab.input.modified;
+        }
+
+        if (uri && uri.scheme === 'file' && !seen.has(uri.fsPath)) {
+          seen.add(uri.fsPath);
+          tabs.push(uri.fsPath);
+        }
+      }
+    }
+
+    return tabs;
+  }
+
+  // --- HTTP request dispatcher ---
+
+  private async handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    try {
+      // Reject any browser cross-origin request immediately
+      if (req.headers.origin !== undefined) {
+        this.sendJson(res, 403, { error: 'Origin header is not allowed' });
+        return;
+      }
+
+      // Enforce per-instance Bearer token on every endpoint
+      if (!verifyBearerToken(req.headers.authorization, this.token)) {
+        this.sendJson(res, 401, { error: 'Unauthorized' });
+        return;
+      }
+
+      const method = (req.method || 'GET').toUpperCase();
+      const parsedUrl = new URL(req.url || '/', `http://127.0.0.1:${this.port ?? 0}`);
+      const pathname = parsedUrl.pathname;
+
+      if (method === 'GET' && pathname === '/health') {
+        this.handleHealth(res);
+        return;
+      }
+      if (method === 'GET' && pathname === '/state') {
+        this.handleState(res);
+        return;
+      }
+      if (method === 'GET' && pathname === '/diagnostics') {
+        this.handleDiagnostics(parsedUrl, res);
+        return;
+      }
+      if (method === 'POST' && pathname === '/open-file') {
+        await this.handleOpenFile(req, res);
+        return;
+      }
+      if (method === 'POST' && pathname === '/apply-edit') {
+        await this.handleApplyEdit(req, res);
+        return;
+      }
+
+      this.sendJson(res, 404, { error: `Unknown endpoint: ${method} ${pathname}` });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.log(`Unhandled HTTP error: ${msg}`);
+      if (!res.headersSent) {
+        this.sendJson(res, 500, { error: 'Internal server error' });
+      }
+    }
+  }
+
+  private handleHealth(res: http.ServerResponse): void {
+    this.sendJson(res, 200, {
+      ok: true,
+      id: this.instanceId,
+      pid: process.pid,
+      folders: this.getWorkspaceFolders(),
+    });
+  }
+
+  private handleState(res: http.ServerResponse): void {
+    const editor = vscode.window.activeTextEditor;
+    let activeEditor: {
+      path: string;
+      languageId: string;
+      lineCount: number;
+      selection: {
+        startLine: number;
+        endLine: number;
+        startCol: number;
+        endCol: number;
+        text: string;
+      };
+      contextSnippet: string;
+    } | null = null;
+
+    if (editor && editor.document.uri.scheme === 'file') {
+      const doc = editor.document;
+      const sel = editor.selection;
+      const selectedText = truncateText(doc.getText(sel), MAX_TEXT_SNIPPET_CHARS);
+
+      const snippetStartLine = Math.max(0, sel.start.line - CONTEXT_SNIPPET_PADDING_LINES);
+      const snippetEndLine = Math.max(
+        0,
+        Math.min(doc.lineCount - 1, sel.end.line + CONTEXT_SNIPPET_PADDING_LINES),
+      );
+      const snippetRange = new vscode.Range(
+        snippetStartLine,
+        0,
+        snippetEndLine,
+        doc.lineAt(snippetEndLine).text.length,
+      );
+      const contextSnippet = truncateText(doc.getText(snippetRange), MAX_TEXT_SNIPPET_CHARS);
+
+      activeEditor = {
+        path: doc.uri.fsPath,
+        languageId: doc.languageId,
+        lineCount: doc.lineCount,
+        selection: {
+          startLine: sel.start.line + 1,
+          endLine: sel.end.line + 1,
+          startCol: sel.start.character + 1,
+          endCol: sel.end.character + 1,
+          text: selectedText,
+        },
+        contextSnippet,
+      };
+    }
+
+    this.sendJson(res, 200, {
+      id: this.instanceId,
+      focused: vscode.window.state.focused,
+      folders: this.getWorkspaceFolders(),
+      activeEditor,
+      openTabs: this.getOpenTabPaths(),
+    });
+  }
+
+  private handleDiagnostics(parsedUrl: URL, res: http.ServerResponse): void {
+    const severityParam = (parsedUrl.searchParams.get('severity') || 'all').toLowerCase();
+    if (severityParam !== 'all' && severityParam !== 'error' && severityParam !== 'warning') {
+      this.sendJson(res, 400, { error: 'severity must be one of: all, error, warning' });
+      return;
+    }
+
+    const folderPaths = this.getWorkspaceFolderPaths();
+    const realWorkspaceRoots = folderPaths.map(folder => resolveRealPathBestEffort(folder));
+
+    const pathFilterRaw = parsedUrl.searchParams.get('path');
+    let resolvedFilterPath: string | null = null;
+    if (pathFilterRaw !== null && pathFilterRaw.trim().length > 0) {
+      const jailed = resolvePathInWorkspace(pathFilterRaw, folderPaths);
+      if (!jailed.ok) {
+        this.sendJson(res, jailed.statusCode, { error: jailed.error });
+        return;
+      }
+      resolvedFilterPath = jailed.resolvedPath;
+    }
+
+    const openTabRealPaths =
+      realWorkspaceRoots.length === 0
+        ? new Set(this.getOpenTabPaths().map(tabPath => resolveRealPathBestEffort(tabPath)))
+        : null;
+
+    const matched: DiagnosticItem[] = [];
+    for (const [uri, diagnostics] of vscode.languages.getDiagnostics()) {
+      if (uri.scheme !== 'file') continue;
+
+      const fileRealPath = resolveRealPathBestEffort(uri.fsPath);
+      if (resolvedFilterPath) {
+        if (!isPathWithinOrEqual(fileRealPath, resolvedFilterPath)) {
+          continue;
+        }
+      } else if (realWorkspaceRoots.length > 0) {
+        const insideWorkspace = realWorkspaceRoots.some(root => isPathWithinOrEqual(fileRealPath, root));
+        if (!insideWorkspace) continue;
+      } else if (openTabRealPaths && !openTabRealPaths.has(fileRealPath)) {
+        continue;
+      }
+
+      for (const diag of diagnostics) {
+        const severity = this.mapSeverity(diag.severity);
+        if (severityParam === 'error' && severity !== 'error') continue;
+        if (severityParam === 'warning' && severity !== 'warning') continue;
+
+        matched.push({
+          path: uri.fsPath,
+          line: diag.range.start.line + 1,
+          col: diag.range.start.character + 1,
+          severity,
+          source: diag.source || '',
+          message: diag.message,
+        });
+      }
+    }
+
+    const severityRank: Record<DiagnosticSeverityName, number> = {
+      error: 0,
+      warning: 1,
+      info: 2,
+      hint: 3,
+    };
+    matched.sort((a, b) => {
+      const rankDiff = severityRank[a.severity] - severityRank[b.severity];
+      if (rankDiff !== 0) return rankDiff;
+      const pathDiff = a.path.localeCompare(b.path);
+      if (pathDiff !== 0) return pathDiff;
+      return a.line - b.line || a.col - b.col;
+    });
+
+    this.sendJson(res, 200, {
+      total: matched.length,
+      items: matched.slice(0, MAX_DIAGNOSTICS_ITEMS),
+    });
+  }
+
+  private async handleOpenFile(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const bodyResult = await readJsonBody(req, MAX_REQUEST_BODY_BYTES);
+    if (!bodyResult.ok) {
+      this.sendJson(res, bodyResult.statusCode, { error: bodyResult.error });
+      return;
+    }
+
+    const { path: rawPath, line, column } = bodyResult.data;
+    if (typeof rawPath !== 'string' || rawPath.trim().length === 0) {
+      this.sendJson(res, 400, { error: 'path must be a non-empty string' });
+      return;
+    }
+
+    if (line !== undefined && (typeof line !== 'number' || !Number.isInteger(line) || line < 1)) {
+      this.sendJson(res, 400, { error: 'line must be a positive 1-based integer' });
+      return;
+    }
+    if (column !== undefined && (typeof column !== 'number' || !Number.isInteger(column) || column < 1)) {
+      this.sendJson(res, 400, { error: 'column must be a positive 1-based integer' });
+      return;
+    }
+
+    const jailed = resolvePathInWorkspace(rawPath, this.getWorkspaceFolderPaths());
+    if (!jailed.ok) {
+      this.sendJson(res, jailed.statusCode, { error: jailed.error });
+      return;
+    }
+
+    if (!this.isExistingRegularFile(jailed.resolvedPath)) {
+      this.sendJson(res, 404, { error: 'Target file does not exist' });
+      return;
+    }
+
+    const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(jailed.resolvedPath));
+    const editor = await vscode.window.showTextDocument(doc, { preview: false });
+
+    if (typeof line === 'number') {
+      const zeroLine = Math.min(Math.max(1, line), doc.lineCount) - 1;
+      const lineLen = doc.lineAt(zeroLine).text.length;
+      const zeroCol = typeof column === 'number' ? Math.min(Math.max(1, column) - 1, lineLen) : 0;
+      const pos = new vscode.Position(zeroLine, zeroCol);
+      editor.selection = new vscode.Selection(pos, pos);
+      editor.revealRange(new vscode.Range(pos, pos), vscode.TextEditorRevealType.InCenter);
+    }
+
+    this.sendJson(res, 200, {
+      ok: true,
+      path: jailed.resolvedPath,
+      line: editor.selection.active.line + 1,
+      column: editor.selection.active.character + 1,
+    });
+  }
+
+  private async handleApplyEdit(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const bodyResult = await readJsonBody(req, MAX_REQUEST_BODY_BYTES);
+    if (!bodyResult.ok) {
+      this.sendJson(res, bodyResult.statusCode, { error: bodyResult.error });
+      return;
+    }
+
+    const { path: rawPath, oldText, newText, startLine, endLine, save } = bodyResult.data;
+
+    if (typeof rawPath !== 'string' || rawPath.trim().length === 0) {
+      this.sendJson(res, 400, { error: 'path must be a non-empty string' });
+      return;
+    }
+    if (typeof newText !== 'string') {
+      this.sendJson(res, 400, { error: 'newText must be a string' });
+      return;
+    }
+    if (save !== undefined && typeof save !== 'boolean') {
+      this.sendJson(res, 400, { error: 'save must be a boolean when provided' });
+      return;
+    }
+
+    const hasOldText = oldText !== undefined;
+    const hasLineRange = startLine !== undefined || endLine !== undefined;
+
+    if (hasOldText && hasLineRange) {
+      this.sendJson(res, 400, { error: 'Provide either oldText or startLine/endLine, not both' });
+      return;
+    }
+    if (!hasOldText && !hasLineRange) {
+      this.sendJson(res, 400, { error: 'Provide either oldText or startLine/endLine' });
+      return;
+    }
+
+    const jailed = resolvePathInWorkspace(rawPath, this.getWorkspaceFolderPaths());
+    if (!jailed.ok) {
+      this.sendJson(res, jailed.statusCode, { error: jailed.error });
+      return;
+    }
+
+    if (!this.isExistingRegularFile(jailed.resolvedPath)) {
+      this.sendJson(res, 404, { error: 'Target file does not exist' });
+      return;
+    }
+
+    const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(jailed.resolvedPath));
+    const isCrlf = doc.eol === vscode.EndOfLine.CRLF;
+
+    let targetRange: vscode.Range;
+    let replacementText: string;
+    let mode: 'oldText' | 'lineRange';
+
+    if (hasOldText) {
+      if (typeof oldText !== 'string' || oldText.length === 0) {
+        this.sendJson(res, 400, { error: 'oldText must be a non-empty string' });
+        return;
+      }
+
+      const match = findUniqueReplacement(doc.getText(), oldText, newText, isCrlf);
+      if (!match.ok) {
+        this.sendJson(res, 400, { error: match.error });
+        return;
+      }
+
+      targetRange = new vscode.Range(
+        doc.positionAt(match.startOffset),
+        doc.positionAt(match.endOffset),
+      );
+      replacementText = match.normalizedNewText;
+      mode = 'oldText';
+    } else {
+      if (
+        typeof startLine !== 'number' ||
+        typeof endLine !== 'number' ||
+        !Number.isInteger(startLine) ||
+        !Number.isInteger(endLine)
+      ) {
+        this.sendJson(res, 400, { error: 'startLine and endLine must both be 1-based integers' });
+        return;
+      }
+      if (startLine < 1 || endLine < startLine || endLine > doc.lineCount) {
+        this.sendJson(res, 400, {
+          error: `Line range [${startLine}, ${endLine}] is out of bounds (file has ${doc.lineCount} lines)`,
+        });
+        return;
+      }
+
+      const startPos = new vscode.Position(startLine - 1, 0);
+      const endPos = new vscode.Position(endLine - 1, doc.lineAt(endLine - 1).text.length);
+      targetRange = new vscode.Range(startPos, endPos);
+      replacementText = normalizeLineEndings(newText, isCrlf);
+      mode = 'lineRange';
+    }
+
+    const workspaceEdit = new vscode.WorkspaceEdit();
+    workspaceEdit.replace(doc.uri, targetRange, replacementText);
+    const applied = await vscode.workspace.applyEdit(workspaceEdit);
+
+    if (!applied) {
+      this.sendJson(res, 500, { error: 'VS Code failed to apply workspace edit' });
+      return;
+    }
+
+    const shouldSave = save !== false;
+    const saved = shouldSave ? await doc.save() : false;
+
+    this.sendJson(res, 200, {
+      ok: true,
+      path: jailed.resolvedPath,
+      applied: true,
+      saved,
+      mode,
+      replacedRange: {
+        startLine: targetRange.start.line + 1,
+        endLine: targetRange.end.line + 1,
+      },
+      lineCount: doc.lineCount,
+    });
+  }
+
+  private mapSeverity(severity: vscode.DiagnosticSeverity): DiagnosticSeverityName {
+    switch (severity) {
+      case vscode.DiagnosticSeverity.Error:
+        return 'error';
+      case vscode.DiagnosticSeverity.Warning:
+        return 'warning';
+      case vscode.DiagnosticSeverity.Information:
+        return 'info';
+      case vscode.DiagnosticSeverity.Hint:
+      default:
+        return 'hint';
+    }
+  }
+
+  private isExistingRegularFile(filePath: string): boolean {
+    try {
+      return fs.statSync(filePath).isFile();
+    } catch {
+      return false;
+    }
+  }
+
+  private sendJson(res: http.ServerResponse, statusCode: number, payload: unknown): void {
+    const body = JSON.stringify(payload);
+    const headers: http.OutgoingHttpHeaders = {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Content-Length': Buffer.byteLength(body, 'utf8'),
+    };
+    if (statusCode === 413) {
+      headers['Connection'] = 'close';
+    }
+    res.writeHead(statusCode, headers);
+    res.end(body);
+  }
+
+  public reportError(message: string): void {
+    this.bridgeError = message;
+    this.log(`Error: ${message}`);
+    this.updateStatusBar();
+  }
+
+  private log(message: string): void {
+    this.outputChannel.appendLine(`[${new Date().toISOString()}] ${message}`);
+  }
+}
+
+let activeController: BridgeController | null = null;
+
+export async function activate(context: vscode.ExtensionContext): Promise<void> {
+  const controller = new BridgeController(context);
+  activeController = controller;
+
+  try {
+    await controller.start();
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    controller.reportError(msg);
+    void vscode.window.showErrorMessage(`Gemini Enterprise IDE Bridge failed to start: ${msg}`);
+  }
+}
+
+export async function deactivate(): Promise<void> {
+  const controller = activeController;
+  activeController = null;
+  if (controller) {
+    await controller.dispose();
+  }
+}

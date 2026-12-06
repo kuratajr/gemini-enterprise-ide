@@ -1,0 +1,1942 @@
+import fs from 'node:fs';
+import http, { type IncomingMessage, type ServerResponse } from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
+import {
+  CallToolRequestSchema,
+  ListResourcesRequestSchema,
+  ListToolsRequestSchema,
+} from '@modelcontextprotocol/sdk/types.js';
+
+export interface McpHubOptions {
+  port: number;
+  registryPath?: string;
+  getAutoScanRoots: () => string[];
+  onStateChange?: (state: McpHubStatus) => void;
+  log?: (msg: string) => void;
+  retryIntervalMs?: number;
+}
+
+export interface McpHubStatus {
+  role: 'leader' | 'standby' | 'stopped';
+  port: number;
+  activeSessions: number;
+  lastError: string | null;
+}
+
+export interface WorkspaceFolderEntry {
+  name: string;
+  path: string;
+}
+
+export interface LiveBridgeInstance {
+  id: string;
+  pid: number;
+  port: number;
+  token: string;
+  folders: WorkspaceFolderEntry[];
+  activeFile: string | null;
+  focused: boolean;
+  updatedAt: number;
+}
+
+export interface DiscoveredRepo {
+  name: string;
+  path: string;
+  root: string;
+  isGitRepo: boolean;
+}
+
+interface RegistryFile {
+  version: number;
+  instances: Record<string, Partial<LiveBridgeInstance>>;
+}
+
+interface SessionEntry {
+  server: Server;
+  transport: SSEServerTransport;
+}
+
+interface ToolResult {
+  [key: string]: unknown;
+  isError?: boolean;
+  content: Array<{ type: 'text'; text: string }>;
+}
+
+const HUB_SERVER_NAME = 'gemini-enterprise-ide';
+const HUB_SERVER_VERSION = '0.2.0';
+
+const DEFAULT_RETRY_INTERVAL_MS = 5000;
+const MAX_READ_FILE_BYTES = 5 * 1024 * 1024;
+const MAX_READ_OUTPUT_BYTES = 32 * 1024;
+const MAX_READ_LINES = 400;
+const DEFAULT_READ_LINES = 250;
+const MAX_WRITE_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_SEARCH_FILE_BYTES = 512 * 1024;
+const MAX_SEARCH_MATCHES = 100;
+const MAX_LIST_ENTRIES = 500;
+const MAX_EDIT_TEXT_CHARS = 1_500_000;
+const MAX_SNIPPET_CHARS = 20_000;
+
+export const SKIP_DIR_NAMES = new Set([
+  'node_modules',
+  'dist',
+  '.git',
+  '.turbo',
+  '.next',
+  'target',
+]);
+
+function stripWinExtendedPrefix(p: string): string {
+  if (process.platform !== 'win32') return p;
+  if (p.startsWith('\\\\?\\UNC\\')) return '\\\\' + p.slice(8);
+  if (p.startsWith('\\\\?\\')) return p.slice(4);
+  return p;
+}
+
+export function normalizePathForCompare(p: string): string {
+  let resolved = stripWinExtendedPrefix(path.resolve(p));
+  const parsedRoot = path.parse(resolved).root;
+  while (
+    resolved.length > parsedRoot.length &&
+    (resolved.endsWith('\\') || resolved.endsWith('/'))
+  ) {
+    resolved = resolved.slice(0, -1);
+  }
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+export function resolveRealPathSafe(targetPath: string): string {
+  const absolute = path.resolve(targetPath);
+  try {
+    return stripWinExtendedPrefix(fs.realpathSync(absolute));
+  } catch {
+    const trailingSegments: string[] = [];
+    let current = absolute;
+    for (let guard = 0; guard < 128; guard++) {
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return stripWinExtendedPrefix(absolute);
+      }
+      trailingSegments.unshift(path.basename(current));
+      current = parent;
+      try {
+        const realParent = stripWinExtendedPrefix(fs.realpathSync(current));
+        return path.join(realParent, ...trailingSegments);
+      } catch {
+        // Keep walking up until an existing ancestor is found.
+      }
+    }
+    return stripWinExtendedPrefix(absolute);
+  }
+}
+
+export function isPathInsideRoot(candidatePath: string, rootPath: string): boolean {
+  const cand = normalizePathForCompare(candidatePath);
+  const root = normalizePathForCompare(rootPath);
+  if (cand === root) return true;
+  const prefix = root.endsWith(path.sep) ? root : root + path.sep;
+  return cand.startsWith(prefix);
+}
+
+export function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: unknown) {
+    return (err as NodeJS.ErrnoException)?.code === 'EPERM';
+  }
+}
+
+function getDefaultRegistryPath(overridePath?: string): string {
+  return (
+    overridePath ||
+    process.env.VSCODE_BRIDGE_REGISTRY ||
+    path.join(os.homedir(), '.vscode-mcp-bridge', 'registry.json')
+  );
+}
+
+function readRegistryFile(registryPath: string): RegistryFile {
+  try {
+    const raw = fs.readFileSync(registryPath, 'utf8');
+    const parsed = JSON.parse(raw) as Partial<RegistryFile>;
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      parsed.instances &&
+      typeof parsed.instances === 'object'
+    ) {
+      return {
+        version: typeof parsed.version === 'number' ? parsed.version : 1,
+        instances: parsed.instances,
+      };
+    }
+  } catch {
+    // Missing or unreadable registry is expected before any window registers.
+  }
+  return { version: 1, instances: {} };
+}
+
+function sanitizeFolders(folders: unknown): WorkspaceFolderEntry[] {
+  if (!Array.isArray(folders)) return [];
+  const clean: WorkspaceFolderEntry[] = [];
+  for (const item of folders) {
+    if (item && typeof item === 'object' && typeof (item as WorkspaceFolderEntry).path === 'string') {
+      const rawPath = (item as WorkspaceFolderEntry).path.trim();
+      if (!rawPath) continue;
+      const resolved = resolveRealPathSafe(rawPath);
+      const rawName = (item as WorkspaceFolderEntry).name;
+      clean.push({
+        name: typeof rawName === 'string' && rawName.trim().length > 0 ? rawName.trim() : path.basename(resolved),
+        path: resolved,
+      });
+    }
+  }
+  return clean;
+}
+
+async function probeInstanceHealth(
+  instance: LiveBridgeInstance,
+  timeoutMs = 1200,
+): Promise<{ alive: boolean; folders?: WorkspaceFolderEntry[] }> {
+  if (
+    !Number.isInteger(instance.port) ||
+    instance.port < 1 ||
+    instance.port > 65535 ||
+    !instance.token
+  ) {
+    return { alive: false };
+  }
+
+  try {
+    const res = await fetch(`http://127.0.0.1:${instance.port}/health`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${instance.token}` },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) return { alive: false };
+    const health = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      folders?: unknown;
+    } | null;
+    return {
+      alive: Boolean(health?.ok ?? true),
+      folders: Array.isArray(health?.folders) ? sanitizeFolders(health.folders) : undefined,
+    };
+  } catch {
+    return { alive: false };
+  }
+}
+
+async function loadLiveInstances(
+  registryPath: string,
+  probeHealth = true,
+  timeoutMs = 1200,
+): Promise<LiveBridgeInstance[]> {
+  const registry = readRegistryFile(registryPath);
+  const candidates: LiveBridgeInstance[] = [];
+
+  for (const [key, entry] of Object.entries(registry.instances)) {
+    if (!entry || typeof entry !== 'object') continue;
+    const id = typeof entry.id === 'string' && entry.id.length > 0 ? entry.id : key;
+    const pid = Number(entry.pid);
+    const port = Number(entry.port);
+    const token = typeof entry.token === 'string' ? entry.token : '';
+
+    if (!Number.isInteger(port) || port < 1 || port > 65535 || !token) continue;
+    if (!isPidAlive(pid)) continue;
+
+    candidates.push({
+      id,
+      pid,
+      port,
+      token,
+      folders: sanitizeFolders(entry.folders),
+      activeFile:
+        typeof entry.activeFile === 'string' && entry.activeFile.length > 0
+          ? entry.activeFile
+          : null,
+      focused: Boolean(entry.focused),
+      updatedAt: Number.isFinite(entry.updatedAt) ? Number(entry.updatedAt) : 0,
+    });
+  }
+
+  let live = candidates;
+  if (probeHealth && candidates.length > 0) {
+    const probed = await Promise.all(
+      candidates.map(async inst => {
+        const result = await probeInstanceHealth(inst, timeoutMs);
+        if (!result.alive) return null;
+        return result.folders ? { ...inst, folders: result.folders } : inst;
+      }),
+    );
+    live = probed.filter((x): x is LiveBridgeInstance => x !== null);
+  }
+
+  live.sort((a, b) => {
+    if (a.focused !== b.focused) return a.focused ? -1 : 1;
+    return (b.updatedAt || 0) - (a.updatedAt || 0);
+  });
+
+  return live;
+}
+
+function parseAutoScanRootsList(configured: string[]): string[] {
+  const rawParts: string[] = [];
+  for (const entry of configured) {
+    if (typeof entry !== 'string') continue;
+    for (const piece of entry.split(/[;,]/)) {
+      const cleaned = piece.trim().replace(/^["']|["']$/g, '');
+      if (cleaned) rawParts.push(cleaned);
+    }
+  }
+  const envRoots = process.env.AUTO_SCAN_ROOTS;
+  if (typeof envRoots === 'string' && envRoots.trim().length > 0) {
+    for (const piece of envRoots.split(/[;,]/)) {
+      const cleaned = piece.trim().replace(/^["']|["']$/g, '');
+      if (cleaned) rawParts.push(cleaned);
+    }
+  }
+
+  const seen = new Set<string>();
+  const roots: string[] = [];
+  for (const raw of rawParts) {
+    try {
+      const real = resolveRealPathSafe(raw);
+      const stat = fs.statSync(real);
+      if (!stat.isDirectory()) continue;
+      const key = normalizePathForCompare(real);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      roots.push(real);
+    } catch {
+      // Ignore missing or inaccessible roots.
+    }
+  }
+  return roots;
+}
+
+function hasGitMarker(dirPath: string): boolean {
+  try {
+    fs.accessSync(path.join(dirPath, '.git'));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function discoverAutoScanRepos(configuredRoots: string[]): DiscoveredRepo[] {
+  const roots = parseAutoScanRootsList(configuredRoots);
+  const discovered: DiscoveredRepo[] = [];
+  const seen = new Set<string>();
+
+  const addEntry = (dirPath: string, rootPath: string, isGitRepo: boolean): void => {
+    const key = normalizePathForCompare(dirPath);
+    if (seen.has(key)) return;
+    seen.add(key);
+    discovered.push({
+      name: path.basename(dirPath) || dirPath,
+      path: dirPath,
+      root: rootPath,
+      isGitRepo,
+    });
+  };
+
+  for (const root of roots) {
+    const rootIsGit = hasGitMarker(root);
+    let rootEntries: fs.Dirent[] = [];
+    try {
+      rootEntries = fs.readdirSync(root, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    const rootHasFiles = rootEntries.some(e => e.isFile());
+    if (rootIsGit || rootHasFiles) {
+      addEntry(root, root, rootIsGit);
+    }
+
+    const queue: Array<{ dir: string; depth: number }> = [];
+    for (const entry of rootEntries) {
+      if (!entry.isDirectory()) continue;
+      if (SKIP_DIR_NAMES.has(entry.name)) continue;
+      queue.push({ dir: path.join(root, entry.name), depth: 1 });
+    }
+
+    while (queue.length > 0) {
+      const next = queue.shift()!;
+      let realDir: string;
+      try {
+        realDir = resolveRealPathSafe(next.dir);
+        if (!isPathInsideRoot(realDir, root)) continue;
+      } catch {
+        continue;
+      }
+
+      if (hasGitMarker(realDir)) {
+        addEntry(realDir, root, true);
+      }
+
+      if (next.depth >= 2) continue;
+
+      let children: fs.Dirent[] = [];
+      try {
+        children = fs.readdirSync(realDir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const child of children) {
+        if (!child.isDirectory()) continue;
+        if (SKIP_DIR_NAMES.has(child.name)) continue;
+        queue.push({ dir: path.join(realDir, child.name), depth: next.depth + 1 });
+      }
+    }
+  }
+
+  return discovered;
+}
+
+function getAllowedRoots(
+  liveInstances: LiveBridgeInstance[],
+  autoScanRepos: DiscoveredRepo[],
+  configuredRoots: string[],
+): string[] {
+  const seen = new Set<string>();
+  const roots: string[] = [];
+
+  const pushRoot = (rawPath: string | undefined): void => {
+    if (typeof rawPath !== 'string' || rawPath.trim().length === 0) return;
+    const real = resolveRealPathSafe(rawPath);
+    const key = normalizePathForCompare(real);
+    if (seen.has(key)) return;
+    seen.add(key);
+    roots.push(real);
+  };
+
+  for (const inst of liveInstances) {
+    for (const folder of inst.folders) {
+      pushRoot(folder.path);
+    }
+  }
+  for (const root of configuredRoots) {
+    pushRoot(root);
+  }
+  for (const repo of autoScanRepos) {
+    pushRoot(repo.path);
+  }
+  return roots;
+}
+
+interface WorkspaceContext {
+  liveInstances: LiveBridgeInstance[];
+  autoScanRepos: DiscoveredRepo[];
+  configuredRoots: string[];
+  allowedRoots: string[];
+}
+
+function resolveWorkspaceBaseDir(
+  allowedRoots: string[],
+  workspaceId: string | undefined,
+  context: Partial<WorkspaceContext>,
+): string {
+  const liveInstances = context.liveInstances || [];
+  const autoScanRepos = context.autoScanRepos || [];
+
+  if (workspaceId) {
+    const trimmed = String(workspaceId).trim();
+    const trimmedLower = trimmed.toLowerCase();
+    const trimmedAbsNorm = path.isAbsolute(trimmed) ? normalizePathForCompare(trimmed) : null;
+
+    const byId = liveInstances.find(inst => inst.id === trimmed);
+    if (byId && byId.folders.length > 0) {
+      return resolveRealPathSafe(byId.folders[0].path);
+    }
+
+    for (const inst of liveInstances) {
+      for (const f of inst.folders) {
+        if (
+          f.name.toLowerCase() === trimmedLower ||
+          (trimmedAbsNorm !== null && normalizePathForCompare(f.path) === trimmedAbsNorm)
+        ) {
+          return resolveRealPathSafe(f.path);
+        }
+      }
+    }
+
+    for (const repo of autoScanRepos) {
+      if (
+        repo.name.toLowerCase() === trimmedLower ||
+        (trimmedAbsNorm !== null && normalizePathForCompare(repo.path) === trimmedAbsNorm)
+      ) {
+        return resolveRealPathSafe(repo.path);
+      }
+    }
+
+    for (const root of allowedRoots) {
+      if (
+        path.basename(root).toLowerCase() === trimmedLower ||
+        (trimmedAbsNorm !== null && normalizePathForCompare(root) === trimmedAbsNorm)
+      ) {
+        return resolveRealPathSafe(root);
+      }
+    }
+
+    throw new Error(
+      `Unknown workspaceId "${workspaceId}". Call vscode_list_workspaces to see available workspaces.`,
+    );
+  }
+
+  for (const inst of liveInstances) {
+    if (inst.folders.length > 0) {
+      return resolveRealPathSafe(inst.folders[0].path);
+    }
+  }
+
+  if (allowedRoots.length > 0) {
+    return resolveRealPathSafe(allowedRoots[0]);
+  }
+
+  throw new Error(
+    'No allowed workspace roots available. Open a folder in VS Code or configure geminiIde.autoScanRoots.',
+  );
+}
+
+export function resolveSafePath(
+  inputPath: string,
+  allowedRoots: string[],
+  workspaceId?: string,
+  context: Partial<WorkspaceContext> = {},
+): string {
+  if (typeof inputPath !== 'string' || inputPath.trim().length === 0) {
+    throw new Error('Path must be a non-empty string.');
+  }
+  if (inputPath.includes('\0')) {
+    throw new Error('Path contains invalid null byte.');
+  }
+  if (!Array.isArray(allowedRoots) || allowedRoots.length === 0) {
+    throw new Error(
+      'No allowed workspace roots available. Open a folder in VS Code or configure geminiIde.autoScanRoots.',
+    );
+  }
+
+  const canonicalRoots = allowedRoots.map(r => resolveRealPathSafe(r));
+  const candidate = path.isAbsolute(inputPath)
+    ? path.resolve(inputPath)
+    : path.resolve(resolveWorkspaceBaseDir(canonicalRoots, workspaceId, context), inputPath);
+
+  const realCandidate = resolveRealPathSafe(candidate);
+  const allowed = canonicalRoots.some(root => isPathInsideRoot(realCandidate, root));
+  if (!allowed) {
+    throw new Error(`Access denied: path "${inputPath}" resolves outside allowed workspace roots.`);
+  }
+  return realCandidate;
+}
+
+export function findInstanceForPath(
+  resolvedPath: string,
+  liveInstances: LiveBridgeInstance[],
+  workspaceId?: string,
+): LiveBridgeInstance | null {
+  if (!Array.isArray(liveInstances) || liveInstances.length === 0) return null;
+
+  let candidates = liveInstances;
+  if (workspaceId) {
+    const trimmed = String(workspaceId).trim();
+    const trimmedLower = trimmed.toLowerCase();
+    const trimmedAbsNorm = path.isAbsolute(trimmed) ? normalizePathForCompare(trimmed) : null;
+    candidates = liveInstances.filter(
+      inst =>
+        inst.id === trimmed ||
+        inst.folders.some(
+          f =>
+            f.name.toLowerCase() === trimmedLower ||
+            (trimmedAbsNorm !== null && normalizePathForCompare(f.path) === trimmedAbsNorm),
+        ),
+    );
+    if (candidates.length === 0) return null;
+  }
+
+  let best: LiveBridgeInstance | null = null;
+  let bestLen = -1;
+
+  for (const inst of candidates) {
+    for (const folder of inst.folders) {
+      if (!isPathInsideRoot(resolvedPath, folder.path)) continue;
+      const folderLen = normalizePathForCompare(folder.path).length;
+      if (
+        folderLen > bestLen ||
+        (folderLen === bestLen &&
+          best &&
+          ((inst.focused && !best.focused) ||
+            (inst.focused === best.focused && (inst.updatedAt || 0) > (best.updatedAt || 0))))
+      ) {
+        best = inst;
+        bestLen = folderLen;
+      }
+    }
+  }
+
+  return best;
+}
+
+function clampInt(value: unknown, min: number, max: number, fallback: number): number {
+  if (value === undefined || value === null || value === '') return fallback;
+  const num = Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(min, Math.min(max, Math.trunc(num)));
+}
+
+function toPosixRelative(baseDir: string, fullPath: string): string {
+  const rel = path.relative(baseDir, fullPath);
+  return rel === '' ? '.' : rel.split(path.sep).join('/');
+}
+
+function isLikelyBinaryBuffer(buf: Buffer): boolean {
+  const checkLen = Math.min(buf.length, 8192);
+  for (let i = 0; i < checkLen; i++) {
+    if (buf[i] === 0) return true;
+  }
+  return false;
+}
+
+function okResult(payload: unknown): ToolResult {
+  return {
+    content: [
+      {
+        type: 'text',
+        text: typeof payload === 'string' ? payload : JSON.stringify(payload, null, 2),
+      },
+    ],
+  };
+}
+
+function errorResult(message: string): ToolResult {
+  return {
+    isError: true,
+    content: [{ type: 'text', text: String(message) }],
+  };
+}
+
+function noVsCodeMessage(): string {
+  return (
+    'No live VS Code MCP Bridge instance is running. ' +
+    'Open VS Code with the Gemini Enterprise IDE Bridge extension active, then retry. ' +
+    'Note: repo_list_files, repo_read_file, repo_search_text, and repo_write_file still work on configured autoScanRoots.'
+  );
+}
+
+function sanitizeInstanceForOutput(inst: LiveBridgeInstance) {
+  return {
+    id: inst.id,
+    pid: inst.pid,
+    port: inst.port,
+    focused: inst.focused,
+    activeFile: inst.activeFile,
+    updatedAt: inst.updatedAt,
+    folders: inst.folders,
+  };
+}
+
+function selectVsCodeInstance(
+  liveInstances: LiveBridgeInstance[],
+  workspaceId?: string,
+): LiveBridgeInstance {
+  if (liveInstances.length === 0) {
+    throw new Error(noVsCodeMessage());
+  }
+  if (!workspaceId) {
+    return liveInstances[0];
+  }
+
+  const trimmed = String(workspaceId).trim();
+  const byId = liveInstances.find(inst => inst.id === trimmed);
+  if (byId) return byId;
+
+  const trimmedLower = trimmed.toLowerCase();
+  const trimmedAbsNorm = path.isAbsolute(trimmed) ? normalizePathForCompare(trimmed) : null;
+  const byFolder = liveInstances.find(inst =>
+    inst.folders.some(
+      f =>
+        f.name.toLowerCase() === trimmedLower ||
+        (trimmedAbsNorm !== null && normalizePathForCompare(f.path) === trimmedAbsNorm),
+    ),
+  );
+  if (byFolder) return byFolder;
+
+  const available = liveInstances
+    .map(i => `${i.id} (${i.folders.map(f => f.name).join(', ') || 'no folders'})`)
+    .join('; ');
+  throw new Error(`VS Code workspace "${workspaceId}" not found. Live instances: ${available}`);
+}
+
+async function callBridge(
+  instance: LiveBridgeInstance,
+  method: string,
+  urlPath: string,
+  body?: unknown,
+  timeoutMs = 15000,
+): Promise<Record<string, unknown>> {
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${instance.token}`,
+  };
+  const init: RequestInit = {
+    method,
+    headers,
+    signal: AbortSignal.timeout(timeoutMs),
+  };
+  if (body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    init.body = JSON.stringify(body);
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(`http://127.0.0.1:${instance.port}${urlPath}`, init);
+  } catch (err: unknown) {
+    throw new Error(
+      `Failed to contact VS Code Bridge "${instance.id}" on port ${instance.port}: ${(err as Error)?.message || err}`,
+    );
+  }
+
+  const text = await res.text();
+  let parsed: Record<string, unknown> | null = null;
+  try {
+    parsed = text ? (JSON.parse(text) as Record<string, unknown>) : null;
+  } catch {
+    parsed = null;
+  }
+
+  if (!res.ok) {
+    const detail =
+      (typeof parsed?.error === 'string' && parsed.error) ||
+      (typeof parsed?.message === 'string' && parsed.message) ||
+      text ||
+      `HTTP ${res.status}`;
+    throw new Error(`VS Code Bridge (${instance.id}) returned HTTP ${res.status}: ${detail}`);
+  }
+
+  return parsed ?? { ok: true };
+}
+
+export const HUB_TOOLS = [
+  {
+    name: 'vscode_list_workspaces',
+    description:
+      'List all live VS Code windows (focused status, active file, workspace folders) and all auto-discovered git repositories under configured autoScanRoots.',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'vscode_get_active_selection',
+    description:
+      'Get the active editor, cursor/selection range, selected text, and surrounding context snippet from a live VS Code window (defaults to the focused window).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspaceId: {
+          type: 'string',
+          description: 'Optional VS Code instance ID or workspace folder name.',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'vscode_get_diagnostics',
+    description:
+      'Get live compiler/linter diagnostics (errors and warnings) from a running VS Code window.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspaceId: {
+          type: 'string',
+          description: 'Optional VS Code instance ID or workspace folder name.',
+        },
+        severity: {
+          type: 'string',
+          enum: ['all', 'error', 'warning'],
+          description: 'Filter by severity (default: "all").',
+        },
+        path: {
+          type: 'string',
+          description: 'Optional file or directory path to filter diagnostics.',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'vscode_get_open_tabs',
+    description:
+      'List currently open editor tab file paths in a live VS Code window (defaults to the focused window).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspaceId: {
+          type: 'string',
+          description: 'Optional VS Code instance ID or workspace folder name.',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'vscode_open_file',
+    description:
+      'Open a workspace file in the owning VS Code window and optionally reveal a specific 1-based line and column.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: {
+          type: 'string',
+          description: 'Absolute path or path relative to the target workspace.',
+        },
+        line: {
+          type: 'integer',
+          minimum: 1,
+          description: 'Optional 1-based line number to reveal.',
+        },
+        column: {
+          type: 'integer',
+          minimum: 1,
+          description: 'Optional 1-based column number.',
+        },
+        workspaceId: {
+          type: 'string',
+          description: 'Optional VS Code instance ID or workspace folder name.',
+        },
+      },
+      required: ['path'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'vscode_apply_edit',
+    description:
+      'Apply an edit to a file through VS Code WorkspaceEdit (preserving native Ctrl+Z Undo). Provide either unique oldText + newText OR 1-based inclusive startLine + endLine + newText.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: {
+          type: 'string',
+          description: 'Absolute path or path relative to the target workspace.',
+        },
+        oldText: {
+          type: 'string',
+          description: 'Exact unique substring to replace with newText.',
+        },
+        newText: {
+          type: 'string',
+          description: 'Replacement text.',
+        },
+        startLine: {
+          type: 'integer',
+          minimum: 1,
+          description: '1-based inclusive start line when replacing by line range.',
+        },
+        endLine: {
+          type: 'integer',
+          minimum: 1,
+          description: '1-based inclusive end line when replacing by line range.',
+        },
+        save: {
+          type: 'boolean',
+          description: 'Save the document after applying the edit (default: true).',
+        },
+        workspaceId: {
+          type: 'string',
+          description: 'Optional VS Code instance ID or workspace folder name.',
+        },
+      },
+      required: ['path', 'newText'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'repo_list_files',
+    description:
+      'List files and directories inside any live VS Code workspace or autoScanRoots repository.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: {
+          type: 'string',
+          description: 'Optional directory path (absolute or relative to workspaceId).',
+        },
+        workspaceId: {
+          type: 'string',
+          description: 'Optional VS Code instance ID, workspace folder name, or repo name.',
+        },
+        maxDepth: {
+          type: 'integer',
+          minimum: 0,
+          maximum: 8,
+          description: 'Maximum recursion depth (default: 2, max: 8).',
+        },
+        maxEntries: {
+          type: 'integer',
+          minimum: 1,
+          maximum: MAX_LIST_ENTRIES,
+          description: 'Maximum entries to return (default: 200, max: 500).',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'repo_read_file',
+    description:
+      'Read a UTF-8 text file slice (default lines 1..250, capped at 400 lines / 32 KB) from any allowed VS Code workspace or autoScanRoots repository.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: {
+          type: 'string',
+          description: 'File path (absolute or relative to workspaceId).',
+        },
+        startLine: {
+          type: 'integer',
+          minimum: 1,
+          description: '1-based start line (default: 1).',
+        },
+        endLine: {
+          type: 'integer',
+          minimum: 1,
+          description: '1-based inclusive end line (default: startLine + 249, max 400 lines).',
+        },
+        workspaceId: {
+          type: 'string',
+          description: 'Optional VS Code instance ID, workspace folder name, or repo name.',
+        },
+      },
+      required: ['path'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'repo_search_text',
+    description:
+      'Fast recursive text search across any allowed VS Code workspace or autoScanRoots repository (skips .git, node_modules, dist, and binary/large files >512 KB; max 100 matches).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          description: 'Text substring to search for.',
+        },
+        path: {
+          type: 'string',
+          description: 'Optional file or directory path to scope the search.',
+        },
+        workspaceId: {
+          type: 'string',
+          description: 'Optional VS Code instance ID, workspace folder name, or repo name.',
+        },
+        maxMatches: {
+          type: 'integer',
+          minimum: 1,
+          maximum: MAX_SEARCH_MATCHES,
+          description: 'Maximum matches to return (default: 50, max: 100).',
+        },
+        caseSensitive: {
+          type: 'boolean',
+          description: 'Whether matching is case-sensitive (default: false).',
+        },
+      },
+      required: ['query'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'repo_write_file',
+    description:
+      'Create or overwrite a UTF-8 file inside an allowed VS Code workspace or autoScanRoots repository (max 2 MB, strict symlink-safe path jail).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: {
+          type: 'string',
+          description: 'File path (absolute or relative to workspaceId).',
+        },
+        content: {
+          type: 'string',
+          description: 'Full UTF-8 file content to write (max 2 MB).',
+        },
+        createDirs: {
+          type: 'boolean',
+          description: 'Create missing parent directories inside the workspace (default: true).',
+        },
+        workspaceId: {
+          type: 'string',
+          description: 'Optional VS Code instance ID, workspace folder name, or repo name.',
+        },
+      },
+      required: ['path', 'content'],
+      additionalProperties: false,
+    },
+  },
+] as const;
+
+export class McpHubLeader {
+  private readonly options: McpHubOptions;
+  private readonly retryIntervalMs: number;
+  private port: number;
+  private boundPort: number;
+  private role: 'leader' | 'standby' | 'stopped' = 'stopped';
+  private lastError: string | null = null;
+  private httpServer: http.Server | null = null;
+  private retryTimer: ReturnType<typeof setInterval> | null = null;
+  private readonly sessions = new Map<string, SessionEntry>();
+  private promotionInFlight = false;
+  private stopped = true;
+
+  constructor(options: McpHubOptions) {
+    this.options = options;
+    this.port = options.port;
+    this.boundPort = options.port;
+    this.retryIntervalMs = options.retryIntervalMs ?? DEFAULT_RETRY_INTERVAL_MS;
+  }
+
+  public getStatus(): McpHubStatus {
+    return {
+      role: this.role,
+      port: this.boundPort,
+      activeSessions: this.sessions.size,
+      lastError: this.lastError,
+    };
+  }
+
+  public async start(): Promise<McpHubStatus> {
+    this.stopped = false;
+    this.clearRetryTimer();
+
+    if (this.role === 'leader' && this.httpServer) {
+      return this.getStatus();
+    }
+
+    await this.tryAcquireLeader();
+    return this.getStatus();
+  }
+
+  public async stop(): Promise<void> {
+    this.stopped = true;
+    this.clearRetryTimer();
+
+    const active = Array.from(this.sessions.entries());
+    this.sessions.clear();
+    await Promise.allSettled(
+      active.map(async ([, entry]) => {
+        try {
+          await entry.transport.close();
+        } catch {
+          // ignore close errors during shutdown
+        }
+        try {
+          await entry.server.close();
+        } catch {
+          // ignore close errors during shutdown
+        }
+      }),
+    );
+
+    const srv = this.httpServer;
+    this.httpServer = null;
+    if (srv) {
+      await new Promise<void>(resolve => {
+        try {
+          srv.close(() => resolve());
+          if (typeof srv.closeAllConnections === 'function') {
+            srv.closeAllConnections();
+          }
+        } catch {
+          resolve();
+        }
+      });
+    }
+
+    this.role = 'stopped';
+    this.lastError = null;
+    this.emitState();
+  }
+
+  public async updatePort(port: number): Promise<McpHubStatus> {
+    await this.stop();
+    this.port = port;
+    this.boundPort = port;
+    return this.start();
+  }
+
+  private logMsg(msg: string): void {
+    if (this.options.log) {
+      this.options.log(msg);
+    }
+  }
+
+  private emitState(): void {
+    if (this.options.onStateChange) {
+      try {
+        this.options.onStateChange(this.getStatus());
+      } catch {
+        // Never let UI listener errors crash the hub.
+      }
+    }
+  }
+
+  private clearRetryTimer(): void {
+    if (this.retryTimer) {
+      clearInterval(this.retryTimer);
+      this.retryTimer = null;
+    }
+  }
+
+  private scheduleStandbyRetry(): void {
+    if (this.stopped || this.retryTimer) return;
+    this.retryTimer = setInterval(() => {
+      if (this.stopped || this.role === 'leader' || this.promotionInFlight) return;
+      void this.tryAcquireLeader();
+    }, this.retryIntervalMs);
+    if (typeof this.retryTimer.unref === 'function') {
+      this.retryTimer.unref();
+    }
+  }
+
+  private async tryAcquireLeader(): Promise<void> {
+    if (this.stopped || this.promotionInFlight) return;
+    this.promotionInFlight = true;
+
+    const srv = http.createServer((req, res) => {
+      void this.handleHttpRequest(req, res);
+    });
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const onError = (err: NodeJS.ErrnoException) => {
+          srv.removeListener('listening', onListening);
+          reject(err);
+        };
+        const onListening = () => {
+          srv.removeListener('error', onError);
+          resolve();
+        };
+        srv.once('error', onError);
+        srv.once('listening', onListening);
+        srv.listen(this.port, '127.0.0.1');
+      });
+
+      if (this.stopped) {
+        await new Promise<void>(resolve => srv.close(() => resolve()));
+        return;
+      }
+
+      const addr = srv.address();
+      if (addr && typeof addr === 'object') {
+        this.boundPort = addr.port;
+      } else {
+        this.boundPort = this.port;
+      }
+
+      srv.on('error', (err: Error) => {
+        this.lastError = err.message;
+        this.logMsg(`MCP Hub server error: ${err.message}`);
+        this.emitState();
+      });
+
+      this.httpServer = srv;
+      this.role = 'leader';
+      this.lastError = null;
+      this.clearRetryTimer();
+      this.logMsg(`MCP Hub promoted to leader on http://127.0.0.1:${this.boundPort}`);
+      this.emitState();
+    } catch (err: unknown) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      try {
+        srv.close();
+      } catch {
+        // ignore
+      }
+      if (this.stopped) return;
+
+      if (code === 'EADDRINUSE') {
+        const wasStandby = this.role === 'standby';
+        this.role = 'standby';
+        this.boundPort = this.port;
+        this.lastError = null;
+        this.scheduleStandbyRetry();
+        if (!wasStandby) {
+          this.logMsg(`Port ${this.port} already owned by another VS Code window; running in standby.`);
+          this.emitState();
+        }
+      } else {
+        this.role = 'standby';
+        this.lastError = (err as Error)?.message || String(err);
+        this.scheduleStandbyRetry();
+        this.logMsg(`MCP Hub failed to bind port ${this.port}: ${this.lastError}`);
+        this.emitState();
+      }
+    } finally {
+      this.promotionInFlight = false;
+    }
+  }
+
+  private setCorsHeaders(res: ServerResponse): void {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  }
+
+  private async handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    this.setCorsHeaders(res);
+
+    const method = (req.method || 'GET').toUpperCase();
+    if (method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    const url = new URL(req.url || '/', `http://127.0.0.1:${this.boundPort || this.port || 3006}`);
+
+    if (method === 'GET' && url.pathname === '/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          role: this.role,
+          port: this.boundPort,
+          activeSessions: this.sessions.size,
+          tools: HUB_TOOLS.length,
+        }),
+      );
+      return;
+    }
+
+    if (method === 'GET' && url.pathname === '/sse') {
+      const transport = new SSEServerTransport('/message', res);
+      const server = this.createMcpSessionServer();
+      const sessionId = transport.sessionId;
+      this.sessions.set(sessionId, { server, transport });
+
+      let cleaned = false;
+      const cleanup = () => {
+        if (cleaned) return;
+        cleaned = true;
+        if (this.sessions.delete(sessionId)) {
+          this.emitState();
+        }
+        void server.close().catch(() => undefined);
+      };
+
+      res.on('close', cleanup);
+      transport.onclose = cleanup;
+
+      try {
+        await server.connect(transport);
+        this.emitState();
+      } catch (err: unknown) {
+        cleanup();
+        this.logMsg(`SSE connect failed: ${(err as Error)?.message || err}`);
+        if (!res.headersSent) {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Failed to establish SSE session' }));
+        }
+      }
+      return;
+    }
+
+    if (method === 'POST' && url.pathname === '/message') {
+      const sessionId = url.searchParams.get('sessionId') || '';
+      const session = sessionId ? this.sessions.get(sessionId) : undefined;
+      if (!session) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: `Unknown sessionId: ${sessionId || '(missing)'}` }));
+        return;
+      }
+
+      try {
+        await session.transport.handlePostMessage(req, res);
+      } catch (err: unknown) {
+        this.logMsg(`POST /message error: ${(err as Error)?.message || err}`);
+        if (!res.headersSent) {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: (err as Error)?.message || String(err) }));
+        }
+      }
+      return;
+    }
+
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'Not found' }));
+  }
+
+  private createMcpSessionServer(): Server {
+    const server = new Server(
+      { name: HUB_SERVER_NAME, version: HUB_SERVER_VERSION },
+      { capabilities: { tools: {}, resources: {} } },
+    );
+
+    server.setRequestHandler(ListResourcesRequestSchema, async () => ({
+      resources: [],
+    }));
+
+    server.setRequestHandler(ListToolsRequestSchema, async () => ({
+      tools: HUB_TOOLS as unknown as Array<Record<string, unknown>>,
+    }));
+
+    server.setRequestHandler(CallToolRequestSchema, async request => {
+      const name = request.params?.name;
+      const args = (request.params?.arguments ?? {}) as Record<string, unknown>;
+      try {
+        return await this.dispatchTool(name, args);
+      } catch (err: unknown) {
+        const msg = (err as Error)?.message || String(err);
+        this.logMsg(`Tool "${name}" error: ${msg}`);
+        return errorResult(msg);
+      }
+    });
+
+    return server;
+  }
+
+  private getRegistryPath(): string {
+    return getDefaultRegistryPath(this.options.registryPath);
+  }
+
+  private getConfiguredAutoScanRoots(): string[] {
+    let raw: string[] = [];
+    try {
+      const val = this.options.getAutoScanRoots();
+      if (Array.isArray(val)) raw = val;
+    } catch {
+      raw = [];
+    }
+    return parseAutoScanRootsList(raw);
+  }
+
+  private async getWorkspaceContext(probeHealth: boolean): Promise<WorkspaceContext> {
+    const liveInstances = await loadLiveInstances(this.getRegistryPath(), probeHealth);
+    const configuredRoots = this.getConfiguredAutoScanRoots();
+    const autoScanRepos = discoverAutoScanRepos(configuredRoots);
+    const allowedRoots = getAllowedRoots(liveInstances, autoScanRepos, configuredRoots);
+    return { liveInstances, autoScanRepos, configuredRoots, allowedRoots };
+  }
+
+  private async dispatchTool(
+    name: string,
+    args: Record<string, unknown>,
+  ): Promise<ToolResult> {
+    switch (name) {
+      case 'vscode_list_workspaces':
+        return this.handleListWorkspaces();
+      case 'vscode_get_active_selection':
+        return this.handleGetActiveSelection(args);
+      case 'vscode_get_diagnostics':
+        return this.handleGetDiagnostics(args);
+      case 'vscode_get_open_tabs':
+        return this.handleGetOpenTabs(args);
+      case 'vscode_open_file':
+        return this.handleOpenFile(args);
+      case 'vscode_apply_edit':
+        return this.handleApplyEdit(args);
+      case 'repo_list_files':
+        return this.handleRepoListFiles(args);
+      case 'repo_read_file':
+        return this.handleRepoReadFile(args);
+      case 'repo_search_text':
+        return this.handleRepoSearchText(args);
+      case 'repo_write_file':
+        return this.handleRepoWriteFile(args);
+      default:
+        return errorResult(`Unknown tool: "${name}"`);
+    }
+  }
+
+  private async handleListWorkspaces(): Promise<ToolResult> {
+    const ctx = await this.getWorkspaceContext(true);
+    return okResult({
+      liveInstances: ctx.liveInstances.map(sanitizeInstanceForOutput),
+      autoDiscoveredRepos: ctx.autoScanRepos,
+      autoScanRoots: ctx.configuredRoots,
+      allowedRoots: ctx.allowedRoots,
+    });
+  }
+
+  private async handleGetActiveSelection(args: Record<string, unknown>): Promise<ToolResult> {
+    const liveInstances = await loadLiveInstances(this.getRegistryPath(), true);
+    const workspaceId = typeof args.workspaceId === 'string' ? args.workspaceId : undefined;
+    const inst = selectVsCodeInstance(liveInstances, workspaceId);
+    const state = await callBridge(inst, 'GET', '/state');
+
+    let activeEditor = (state.activeEditor as Record<string, unknown> | null) ?? null;
+    if (activeEditor && typeof activeEditor === 'object') {
+      activeEditor = { ...activeEditor };
+      const sel = activeEditor.selection as Record<string, unknown> | undefined;
+      if (sel && typeof sel.text === 'string' && sel.text.length > MAX_SNIPPET_CHARS) {
+        activeEditor.selection = {
+          ...sel,
+          text: sel.text.slice(0, MAX_SNIPPET_CHARS),
+          truncated: true,
+        };
+      }
+      if (
+        typeof activeEditor.contextSnippet === 'string' &&
+        activeEditor.contextSnippet.length > MAX_SNIPPET_CHARS
+      ) {
+        activeEditor.contextSnippet = activeEditor.contextSnippet.slice(0, MAX_SNIPPET_CHARS);
+        activeEditor.snippetTruncated = true;
+      }
+    }
+
+    return okResult({
+      workspaceId: inst.id,
+      focused: Boolean(state.focused ?? inst.focused),
+      folders: state.folders ?? inst.folders,
+      activeEditor,
+    });
+  }
+
+  private async handleGetDiagnostics(args: Record<string, unknown>): Promise<ToolResult> {
+    const severity = typeof args.severity === 'string' ? args.severity : 'all';
+    if (!['all', 'error', 'warning'].includes(severity)) {
+      return errorResult('Invalid severity: must be "all", "error", or "warning".');
+    }
+
+    const ctx = await this.getWorkspaceContext(true);
+    if (ctx.liveInstances.length === 0) {
+      return errorResult(noVsCodeMessage());
+    }
+
+    const workspaceId = typeof args.workspaceId === 'string' ? args.workspaceId : undefined;
+    let safePath: string | undefined;
+    let inst: LiveBridgeInstance;
+
+    if (args.path !== undefined) {
+      if (typeof args.path !== 'string' || args.path.trim().length === 0) {
+        return errorResult('Parameter "path" must be a non-empty string when provided.');
+      }
+      safePath = resolveSafePath(args.path, ctx.allowedRoots, workspaceId, ctx);
+      inst =
+        findInstanceForPath(safePath, ctx.liveInstances, workspaceId) ||
+        selectVsCodeInstance(ctx.liveInstances, workspaceId);
+    } else {
+      inst = selectVsCodeInstance(ctx.liveInstances, workspaceId);
+    }
+
+    const params = new URLSearchParams({ severity });
+    if (safePath) params.set('path', safePath);
+
+    const data = await callBridge(inst, 'GET', `/diagnostics?${params.toString()}`);
+    const items = Array.isArray(data.items) ? data.items.slice(0, 200) : [];
+    return okResult({
+      workspaceId: inst.id,
+      total: typeof data.total === 'number' ? data.total : items.length,
+      items,
+    });
+  }
+
+  private async handleGetOpenTabs(args: Record<string, unknown>): Promise<ToolResult> {
+    const liveInstances = await loadLiveInstances(this.getRegistryPath(), true);
+    const workspaceId = typeof args.workspaceId === 'string' ? args.workspaceId : undefined;
+    const inst = selectVsCodeInstance(liveInstances, workspaceId);
+    const state = await callBridge(inst, 'GET', '/state');
+    const openTabs = Array.isArray(state.openTabs) ? state.openTabs : [];
+    const activeEditor = state.activeEditor as { path?: string } | null | undefined;
+
+    return okResult({
+      workspaceId: inst.id,
+      focused: Boolean(state.focused ?? inst.focused),
+      activeFile: activeEditor?.path ?? inst.activeFile ?? null,
+      openTabs,
+    });
+  }
+
+  private async handleOpenFile(args: Record<string, unknown>): Promise<ToolResult> {
+    if (typeof args.path !== 'string' || args.path.trim().length === 0) {
+      return errorResult('Parameter "path" is required and must be a non-empty string.');
+    }
+    const line = args.line !== undefined ? clampInt(args.line, 1, 10_000_000, 1) : undefined;
+    const column = args.column !== undefined ? clampInt(args.column, 1, 1_000_000, 1) : undefined;
+    const workspaceId = typeof args.workspaceId === 'string' ? args.workspaceId : undefined;
+
+    const ctx = await this.getWorkspaceContext(true);
+    if (ctx.liveInstances.length === 0) {
+      return errorResult(noVsCodeMessage());
+    }
+
+    const safePath = resolveSafePath(args.path, ctx.allowedRoots, workspaceId, ctx);
+    const inst = findInstanceForPath(safePath, ctx.liveInstances, workspaceId);
+    if (!inst) {
+      return errorResult(
+        `No open VS Code window owns "${safePath}". Open its repository folder in VS Code to use vscode_open_file.`,
+      );
+    }
+
+    const payload: Record<string, unknown> = { path: safePath };
+    if (line !== undefined) payload.line = line;
+    if (column !== undefined) payload.column = column;
+
+    const result = await callBridge(inst, 'POST', '/open-file', payload);
+    return okResult({ workspaceId: inst.id, path: safePath, ...result });
+  }
+
+  private async handleApplyEdit(args: Record<string, unknown>): Promise<ToolResult> {
+    if (typeof args.path !== 'string' || args.path.trim().length === 0) {
+      return errorResult('Parameter "path" is required and must be a non-empty string.');
+    }
+    if (typeof args.newText !== 'string') {
+      return errorResult('Parameter "newText" is required and must be a string.');
+    }
+    if (args.newText.length > MAX_EDIT_TEXT_CHARS) {
+      return errorResult(
+        `Parameter "newText" exceeds maximum length of ${MAX_EDIT_TEXT_CHARS} characters.`,
+      );
+    }
+
+    const hasOldTextParam = args.oldText !== undefined;
+    const hasRange = args.startLine !== undefined || args.endLine !== undefined;
+
+    if (hasOldTextParam && hasRange) {
+      return errorResult(
+        'Conflicting edit parameters: provide EITHER "oldText" OR ("startLine" and "endLine"), not both.',
+      );
+    }
+    if (!hasOldTextParam && !hasRange) {
+      return errorResult(
+        'Provide either non-empty "oldText" (exact unique text to replace) OR both "startLine" and "endLine" (1-based inclusive line range).',
+      );
+    }
+    if (hasOldTextParam && (typeof args.oldText !== 'string' || args.oldText.length === 0)) {
+      return errorResult('Parameter "oldText" must be a non-empty string.');
+    }
+
+    let startLine: number | undefined;
+    let endLine: number | undefined;
+    if (hasRange) {
+      startLine = Number(args.startLine);
+      endLine = Number(args.endLine);
+      if (
+        !Number.isInteger(startLine) ||
+        !Number.isInteger(endLine) ||
+        startLine < 1 ||
+        endLine < startLine
+      ) {
+        return errorResult('Line range requires positive integers with endLine >= startLine.');
+      }
+    }
+
+    const workspaceId = typeof args.workspaceId === 'string' ? args.workspaceId : undefined;
+    const ctx = await this.getWorkspaceContext(true);
+    if (ctx.liveInstances.length === 0) {
+      return errorResult(noVsCodeMessage());
+    }
+
+    const safePath = resolveSafePath(args.path, ctx.allowedRoots, workspaceId, ctx);
+    const inst = findInstanceForPath(safePath, ctx.liveInstances, workspaceId);
+    if (!inst) {
+      return errorResult(
+        `No open VS Code window owns "${safePath}". Open its repository folder in VS Code to apply edits with native Undo.`,
+      );
+    }
+
+    const body: Record<string, unknown> = {
+      path: safePath,
+      newText: args.newText,
+      save: args.save !== undefined ? Boolean(args.save) : true,
+    };
+    if (hasOldTextParam) {
+      body.oldText = args.oldText;
+    } else {
+      body.startLine = startLine;
+      body.endLine = endLine;
+    }
+
+    const result = await callBridge(inst, 'POST', '/apply-edit', body);
+    return okResult({ workspaceId: inst.id, path: safePath, ...result });
+  }
+
+  private async handleRepoListFiles(args: Record<string, unknown>): Promise<ToolResult> {
+    const ctx = await this.getWorkspaceContext(false);
+    const maxDepth = clampInt(args.maxDepth, 0, 8, 2);
+    const maxEntries = clampInt(args.maxEntries, 1, MAX_LIST_ENTRIES, 200);
+    const workspaceId = typeof args.workspaceId === 'string' ? args.workspaceId : undefined;
+
+    const targetDir =
+      typeof args.path === 'string' && args.path.trim().length > 0
+        ? resolveSafePath(args.path, ctx.allowedRoots, workspaceId, ctx)
+        : resolveWorkspaceBaseDir(ctx.allowedRoots, workspaceId, ctx);
+
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(targetDir);
+    } catch {
+      return errorResult(`Directory not found: "${targetDir}"`);
+    }
+    if (!stat.isDirectory()) {
+      return errorResult(`Path is not a directory: "${targetDir}"`);
+    }
+
+    const entries: Array<{ path: string; type: 'file' | 'dir' }> = [];
+    let truncated = false;
+    const canonicalRoots = ctx.allowedRoots.map(r => resolveRealPathSafe(r));
+    const visitedDirs = new Set<string>([targetDir]);
+
+    const walk = (dir: string, depth: number): void => {
+      if (truncated) return;
+      let dirents: fs.Dirent[];
+      try {
+        dirents = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+
+      dirents.sort((a, b) => a.name.localeCompare(b.name));
+
+      for (const d of dirents) {
+        if (SKIP_DIR_NAMES.has(d.name)) continue;
+        if (entries.length >= maxEntries) {
+          truncated = true;
+          return;
+        }
+
+        const full = path.join(dir, d.name);
+        let realFull = full;
+        let isDir = d.isDirectory();
+        let isFile = d.isFile();
+
+        if (d.isSymbolicLink()) {
+          try {
+            realFull = resolveRealPathSafe(full);
+            if (!canonicalRoots.some(r => isPathInsideRoot(realFull, r))) continue;
+            const st = fs.statSync(realFull);
+            isDir = st.isDirectory();
+            isFile = st.isFile();
+          } catch {
+            continue;
+          }
+        }
+
+        if (!isDir && !isFile) continue;
+
+        entries.push({
+          path: toPosixRelative(targetDir, full),
+          type: isDir ? 'dir' : 'file',
+        });
+
+        if (isDir && depth < maxDepth && !visitedDirs.has(realFull)) {
+          visitedDirs.add(realFull);
+          walk(realFull, depth + 1);
+        }
+      }
+    };
+
+    walk(targetDir, 0);
+
+    return okResult({
+      root: targetDir,
+      maxDepth,
+      maxEntries,
+      truncated,
+      count: entries.length,
+      entries,
+    });
+  }
+
+  private async handleRepoReadFile(args: Record<string, unknown>): Promise<ToolResult> {
+    if (typeof args.path !== 'string' || args.path.trim().length === 0) {
+      return errorResult('Parameter "path" is required and must be a non-empty string.');
+    }
+
+    const ctx = await this.getWorkspaceContext(false);
+    const workspaceId = typeof args.workspaceId === 'string' ? args.workspaceId : undefined;
+    const safePath = resolveSafePath(args.path, ctx.allowedRoots, workspaceId, ctx);
+
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(safePath);
+    } catch {
+      return errorResult(`File not found: "${safePath}"`);
+    }
+    if (!stat.isFile()) {
+      return errorResult(`Path is not a file: "${safePath}"`);
+    }
+    if (stat.size > MAX_READ_FILE_BYTES) {
+      return errorResult(
+        `File "${safePath}" is ${stat.size} bytes (exceeds ${MAX_READ_FILE_BYTES} byte safety limit).`,
+      );
+    }
+
+    const buf = fs.readFileSync(safePath);
+    if (isLikelyBinaryBuffer(buf)) {
+      return errorResult(`File "${safePath}" appears to be binary and cannot be read as UTF-8 text.`);
+    }
+
+    const text = buf.toString('utf8');
+    const lines = text.length === 0 ? [] : text.split(/\r?\n/);
+    const totalLines = lines.length;
+
+    const startLine = clampInt(args.startLine, 1, 10_000_000, 1);
+    if (totalLines === 0 || startLine > totalLines) {
+      return okResult({
+        path: safePath,
+        totalLines,
+        startLine,
+        endLine: totalLines,
+        truncated: false,
+        content: '',
+      });
+    }
+
+    const requestedEnd =
+      args.endLine !== undefined
+        ? clampInt(args.endLine, startLine, startLine + MAX_READ_LINES - 1, startLine + DEFAULT_READ_LINES - 1)
+        : startLine + DEFAULT_READ_LINES - 1;
+    const maxAllowedEnd = Math.min(totalLines, startLine + MAX_READ_LINES - 1, requestedEnd);
+
+    const selectedLines: string[] = [];
+    let byteCount = 0;
+    let byteTruncated = false;
+
+    for (let lineNo = startLine; lineNo <= maxAllowedEnd; lineNo++) {
+      const lineText = lines[lineNo - 1];
+      const sepBytes = selectedLines.length > 0 ? 1 : 0;
+      const lineBytes = Buffer.byteLength(lineText, 'utf8');
+      if (byteCount + sepBytes + lineBytes > MAX_READ_OUTPUT_BYTES) {
+        if (selectedLines.length === 0) {
+          selectedLines.push(
+            Buffer.from(lineText, 'utf8').subarray(0, MAX_READ_OUTPUT_BYTES).toString('utf8'),
+          );
+        }
+        byteTruncated = true;
+        break;
+      }
+      selectedLines.push(lineText);
+      byteCount += sepBytes + lineBytes;
+    }
+
+    const actualEndLine =
+      selectedLines.length > 0 ? startLine + selectedLines.length - 1 : Math.min(startLine, totalLines);
+    const truncated = byteTruncated || actualEndLine < totalLines;
+
+    return okResult({
+      path: safePath,
+      totalLines,
+      startLine,
+      endLine: actualEndLine,
+      truncated,
+      content: selectedLines.join('\n'),
+    });
+  }
+
+  private async handleRepoSearchText(args: Record<string, unknown>): Promise<ToolResult> {
+    if (typeof args.query !== 'string' || args.query.length === 0) {
+      return errorResult('Parameter "query" is required and must be a non-empty string.');
+    }
+    if (args.query.length > 500) {
+      return errorResult('Parameter "query" exceeds maximum length of 500 characters.');
+    }
+
+    const ctx = await this.getWorkspaceContext(false);
+    const maxMatches = clampInt(args.maxMatches, 1, MAX_SEARCH_MATCHES, 50);
+    const caseSensitive = Boolean(args.caseSensitive);
+    const needle = caseSensitive ? args.query : args.query.toLowerCase();
+    const workspaceId = typeof args.workspaceId === 'string' ? args.workspaceId : undefined;
+
+    const targetPath =
+      typeof args.path === 'string' && args.path.trim().length > 0
+        ? resolveSafePath(args.path, ctx.allowedRoots, workspaceId, ctx)
+        : resolveWorkspaceBaseDir(ctx.allowedRoots, workspaceId, ctx);
+
+    let rootStat: fs.Stats;
+    try {
+      rootStat = fs.statSync(targetPath);
+    } catch {
+      return errorResult(`Search path not found: "${targetPath}"`);
+    }
+
+    const baseForRel = rootStat.isDirectory() ? targetPath : path.dirname(targetPath);
+    const canonicalRoots = ctx.allowedRoots.map(r => resolveRealPathSafe(r));
+    const visitedDirs = new Set<string>();
+    const matches: Array<{ path: string; line: number; column: number; preview: string }> = [];
+    let searchedFiles = 0;
+    let skippedLargeOrBinary = 0;
+    let truncated = false;
+
+    const searchFile = (filePath: string, displayPath: string): void => {
+      if (truncated) return;
+      let st: fs.Stats;
+      try {
+        st = fs.statSync(filePath);
+      } catch {
+        return;
+      }
+      if (!st.isFile()) return;
+      if (st.size > MAX_SEARCH_FILE_BYTES) {
+        skippedLargeOrBinary++;
+        return;
+      }
+
+      let buf: Buffer;
+      try {
+        buf = fs.readFileSync(filePath);
+      } catch {
+        return;
+      }
+      if (isLikelyBinaryBuffer(buf)) {
+        skippedLargeOrBinary++;
+        return;
+      }
+
+      searchedFiles++;
+      const content = buf.toString('utf8');
+      const haystackCheck = caseSensitive ? content : content.toLowerCase();
+      if (!haystackCheck.includes(needle)) return;
+
+      const lines = content.split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        const lineHaystack = caseSensitive ? line : line.toLowerCase();
+        const idx = lineHaystack.indexOf(needle);
+        if (idx === -1) continue;
+
+        matches.push({
+          path: displayPath,
+          line: i + 1,
+          column: idx + 1,
+          preview: line.trim().slice(0, 300),
+        });
+
+        if (matches.length >= maxMatches) {
+          truncated = true;
+          return;
+        }
+      }
+    };
+
+    const walkDir = (dir: string): void => {
+      if (truncated) return;
+      if (visitedDirs.has(dir)) return;
+      visitedDirs.add(dir);
+
+      let dirents: fs.Dirent[];
+      try {
+        dirents = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+
+      for (const d of dirents) {
+        if (truncated) return;
+        if (SKIP_DIR_NAMES.has(d.name)) continue;
+
+        const full = path.join(dir, d.name);
+        let realFull = full;
+        let isDir = d.isDirectory();
+        let isFile = d.isFile();
+
+        if (d.isSymbolicLink()) {
+          try {
+            realFull = resolveRealPathSafe(full);
+            if (!canonicalRoots.some(r => isPathInsideRoot(realFull, r))) continue;
+            const st = fs.statSync(realFull);
+            isDir = st.isDirectory();
+            isFile = st.isFile();
+          } catch {
+            continue;
+          }
+        }
+
+        if (isDir) {
+          walkDir(realFull);
+        } else if (isFile) {
+          searchFile(realFull, toPosixRelative(baseForRel, full));
+        }
+      }
+    };
+
+    if (rootStat.isFile()) {
+      searchFile(targetPath, path.basename(targetPath));
+    } else if (rootStat.isDirectory()) {
+      walkDir(targetPath);
+    }
+
+    return okResult({
+      root: targetPath,
+      query: args.query,
+      caseSensitive,
+      searchedFiles,
+      skippedLargeOrBinary,
+      truncated,
+      matchCount: matches.length,
+      matches,
+    });
+  }
+
+  private async handleRepoWriteFile(args: Record<string, unknown>): Promise<ToolResult> {
+    if (typeof args.path !== 'string' || args.path.trim().length === 0) {
+      return errorResult('Parameter "path" is required and must be a non-empty string.');
+    }
+    if (typeof args.content !== 'string') {
+      return errorResult('Parameter "content" is required and must be a string.');
+    }
+
+    const byteLength = Buffer.byteLength(args.content, 'utf8');
+    if (byteLength > MAX_WRITE_FILE_BYTES) {
+      return errorResult(
+        `Content is ${byteLength} bytes, exceeding maximum allowed size of ${MAX_WRITE_FILE_BYTES} bytes (2 MB).`,
+      );
+    }
+
+    const createDirs = args.createDirs !== undefined ? Boolean(args.createDirs) : true;
+    const workspaceId = typeof args.workspaceId === 'string' ? args.workspaceId : undefined;
+    const ctx = await this.getWorkspaceContext(false);
+
+    const safePath = resolveSafePath(args.path, ctx.allowedRoots, workspaceId, ctx);
+    const canonicalRoots = ctx.allowedRoots.map(r => resolveRealPathSafe(r));
+
+    // Reject overwriting a directory
+    try {
+      const existingStat = fs.statSync(safePath);
+      if (existingStat.isDirectory()) {
+        return errorResult(`Cannot write file: "${safePath}" is an existing directory.`);
+      }
+    } catch {
+      // File does not exist yet — allowed.
+    }
+
+    const parentDir = path.dirname(safePath);
+    const realParent = resolveRealPathSafe(parentDir);
+    if (!canonicalRoots.some(r => isPathInsideRoot(realParent, r))) {
+      return errorResult(`Access denied: parent directory for "${args.path}" resolves outside allowed roots.`);
+    }
+
+    if (!fs.existsSync(parentDir)) {
+      if (!createDirs) {
+        return errorResult(
+          `Parent directory "${parentDir}" does not exist and createDirs is false.`,
+        );
+      }
+      fs.mkdirSync(parentDir, { recursive: true });
+    }
+
+    // Re-verify resolved path after mkdir in case any path component changed.
+    const verifiedPath = resolveRealPathSafe(safePath);
+    if (!canonicalRoots.some(r => isPathInsideRoot(verifiedPath, r))) {
+      return errorResult(`Access denied: target "${args.path}" resolves outside allowed roots.`);
+    }
+
+    fs.writeFileSync(verifiedPath, args.content, 'utf8');
+    const lineCount = args.content.length === 0 ? 0 : args.content.split(/\r?\n/).length;
+
+    return okResult({
+      ok: true,
+      path: verifiedPath,
+      bytesWritten: byteLength,
+      lines: lineCount,
+    });
+  }
+}
