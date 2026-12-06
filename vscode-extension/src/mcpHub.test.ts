@@ -583,7 +583,7 @@ test('dual-stack loopback: /health and /sse work on 127.0.0.1, localhost, and [:
       clientInfo: { name: 'dual-stack-localhost-client', version: '1.0.0' },
     });
     assert.equal((localhostInit.serverInfo as { name: string; version: string }).name, 'gemini-enterprise-ide');
-    assert.equal((localhostInit.serverInfo as { name: string; version: string }).version, '0.2.3');
+    assert.equal((localhostInit.serverInfo as { name: string; version: string }).version, '0.2.4');
     localhostClient.close();
     localhostClient = null;
 
@@ -596,7 +596,7 @@ test('dual-stack loopback: /health and /sse work on 127.0.0.1, localhost, and [:
         clientInfo: { name: 'dual-stack-ipv6-client', version: '1.0.0' },
       });
       assert.equal((ipv6Init.serverInfo as { name: string; version: string }).name, 'gemini-enterprise-ide');
-      assert.equal((ipv6Init.serverInfo as { name: string; version: string }).version, '0.2.3');
+      assert.equal((ipv6Init.serverInfo as { name: string; version: string }).version, '0.2.4');
       ipv6Client.close();
       ipv6Client = null;
     }
@@ -669,7 +669,7 @@ test('CORS preflight reflects mcp-protocol-version and allows Private Network Ac
   }
 });
 
-test('buildWindowsAutoSnapScript produces pure ASCII PS 5.1 without interpolating workspaceHint', () => {
+test('buildWindowsAutoSnapScript produces pure ASCII PS 5.1, excludes tabbed browsers, and pulses z-order', () => {
   assert.equal(clampChatSplitRatio(undefined), 0.35);
   assert.equal(clampChatSplitRatio(Number.NaN), 0.35);
   assert.equal(clampChatSplitRatio(0.1), 0.25);
@@ -686,6 +686,22 @@ test('buildWindowsAutoSnapScript produces pure ASCII PS 5.1 without interpolatin
   assert.equal(script.includes('calc.exe'), false);
   assert.match(script, /\$env:GEMINI_IDE_SNAP_HINT/);
   assert.match(script, /\$chatRatio = 0\.3500/);
+
+  // Snap-only: PowerShell does NOT launch browsers anymore
+  assert.equal(script.includes('GEMINI_IDE_LAUNCH_IF_MISSING'), false);
+
+  // Excludes tabbed Edge/Chrome windows & strips zero-width space (\u200B)
+  assert.match(script, /Microsoft Edge/);
+  assert.match(script, /Google Chrome/);
+  assert.match(script, /- Edge/);
+  assert.match(script, /\\u200B/);
+  assert.match(script, /Gemini Enterprise/);
+  assert.match(script, /business\.gemini\.google/);
+
+  // Pulses HWND_TOPMOST -> HWND_NOTOPMOST to defeat Windows Foreground Lock
+  assert.match(script, /HWND_TOPMOST/);
+  assert.match(script, /HWND_NOTOPMOST/);
+  assert.match(script, /SWP_NOMOVE \| SWP_NOSIZE \| SWP_SHOWWINDOW/);
 
   // Ratio clamping embedded properly
   assert.match(buildWindowsAutoSnapScript(0.1, 'a'), /\$chatRatio = 0\.2500/);

@@ -2,7 +2,7 @@
     "name":  "gemini-enterprise-ide",
     "displayName":  "Gemini Enterprise IDE Bridge",
     "description":  "All-in-one MCP SSE Hub and multi-repo bridge for Gemini Enterprise (business.gemini.google)",
-    "version":  "0.2.3",
+    "version":  "0.2.4",
     "publisher":  "local",
     "license":  "MIT",
     "repository":  "https://github.com/kuratajr/gemini-enterprise-ide",
@@ -83,7 +83,7 @@
     "scripts":  {
                     "type-check":  "tsc --noEmit -p .",
                     "build":  "node scripts/build.mjs",
-                    "package:vsix":  "npm run build \u0026\u0026 npx vsce package --no-dependencies --allow-missing-repository -o ../release/gemini-enterprise-ide-0.2.3.vsix"
+                    "package:vsix":  "npm run build \u0026\u0026 npx vsce package --no-dependencies --allow-missing-repository -o ../release/gemini-enterprise-ide-0.2.4.vsix"
                 },
     "dependencies":  {
                          "@modelcontextprotocol/sdk":  "^1.12.1"

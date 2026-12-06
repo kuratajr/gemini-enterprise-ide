@@ -2,6 +2,8 @@ import * as childProcess from 'child_process';
 import * as fs from 'fs';
 import * as http from 'http';
 import * as net from 'net';
+import * as os from 'os';
+import * as path from 'path';
 import * as vscode from 'vscode';
 import {
   DEFAULT_CHAT_SPLIT_RATIO,
@@ -10,7 +12,6 @@ import {
   MAX_TEXT_SNIPPET_CHARS,
   buildWindowsAutoSnapScript,
   clampChatSplitRatio,
-  encodePowerShellCommand,
   findChatBrowserExecutable,
   findUniqueReplacement,
   generateAuthToken,
@@ -338,73 +339,80 @@ class BridgeController {
     }
   }
 
-  private spawnWindowsAutoSnap(options: {
-    launchIfMissing: boolean;
-    browser?: { name: string; executable: string };
-    chatUrl?: string;
-    notifyResult?: boolean;
-  }): void {
+  private spawnWindowsAutoSnap(options: { notifyResult?: boolean }): void {
     const settings = this.getSettings();
     const workspaceHint = this.getPrimaryWorkspaceHint();
     const script = buildWindowsAutoSnapScript(settings.chatSplitRatio, workspaceHint);
-    const encoded = encodePowerShellCommand(script);
+    const scriptPath = path.join(os.tmpdir(), 'gemini-ide-snap.ps1');
+
+    try {
+      fs.writeFileSync(scriptPath, script, 'utf8');
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.log(`Failed to write Windows auto-snap script (${scriptPath}): ${msg}`);
+      if (options.notifyResult) {
+        void vscode.window.showWarningMessage(`Failed to prepare auto-snap script: ${msg}`);
+      }
+      return;
+    }
 
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       GEMINI_IDE_SNAP_HINT: workspaceHint,
-      GEMINI_IDE_LAUNCH_IF_MISSING: options.launchIfMissing ? '1' : '0',
-      ...(options.launchIfMissing
-        ? {
-            GEMINI_IDE_BROWSER_EXE: options.browser?.executable ?? '',
-            GEMINI_IDE_CHAT_URL: options.chatUrl ?? '',
-          }
-        : {
-            GEMINI_IDE_SNAP_POLL_ATTEMPTS: '4',
-          }),
+      ...(options.notifyResult ? { GEMINI_IDE_SNAP_POLL_ATTEMPTS: '4' } : {}),
     };
 
     try {
       this.log(
-        `Running Windows side-by-side auto-snap (ratio=${settings.chatSplitRatio.toFixed(2)}, launchIfMissing=${options.launchIfMissing}, hint=${workspaceHint || '(none)'})`,
+        `Running Windows side-by-side auto-snap (ratio=${settings.chatSplitRatio.toFixed(2)}, script=${scriptPath}, hint=${workspaceHint || '(none)'})`,
       );
       const child = childProcess.spawn(
         'powershell.exe',
-        ['-NoProfile', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
+        ['-NoProfile', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
         {
-          detached: !options.notifyResult,
-          stdio: 'ignore',
+          detached: false,
+          stdio: ['ignore', 'ignore', 'pipe'],
           windowsHide: true,
           env,
         },
       );
 
+      let stderrBuf = '';
+      child.stderr?.setEncoding('utf8');
+      child.stderr?.on('data', (chunk: string) => {
+        if (stderrBuf.length < 4096) {
+          stderrBuf += chunk.slice(0, 4096 - stderrBuf.length);
+        }
+      });
+
       child.on('error', err => {
         this.log(`Windows auto-snap helper failed to start: ${err.message}`);
-        if (options.launchIfMissing && options.browser && options.chatUrl) {
-          this.launchBrowserDirectly(options.browser, options.chatUrl);
-        } else if (options.notifyResult) {
+        if (options.notifyResult) {
           void vscode.window.showWarningMessage(`Failed to snap windows: ${err.message}`);
         }
       });
 
-      if (options.notifyResult) {
-        child.on('exit', code => {
-          if (code === 2) {
+      child.on('exit', code => {
+        const errText = stderrBuf.trim();
+        if (errText.length > 0) {
+          this.log(`Windows auto-snap stderr: ${errText}`);
+        }
+        if (code === 2) {
+          this.log('Windows auto-snap did not find a Gemini Enterprise App Mode window within timeout (exit 2).');
+          if (options.notifyResult) {
             void vscode.window.showInformationMessage(
-              'No open Gemini Chat window found to snap. Click "Gemini Chat" on the Status Bar first.',
+              'No open Gemini Enterprise App Mode window found to snap. Click "Gemini Chat" on the Status Bar first.',
             );
-          } else if (code !== 0) {
-            this.log(`Windows auto-snap exited with code ${code ?? 'null'}`);
           }
-        });
-      } else {
-        child.unref();
-      }
+        } else if (code !== 0) {
+          this.log(`Windows auto-snap exited with code ${code ?? 'null'}`);
+        }
+      });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       this.log(`Failed to spawn Windows auto-snap helper: ${msg}`);
-      if (options.launchIfMissing && options.browser && options.chatUrl) {
-        this.launchBrowserDirectly(options.browser, options.chatUrl);
+      if (options.notifyResult) {
+        void vscode.window.showWarningMessage(`Failed to snap windows: ${msg}`);
       }
     }
   }
@@ -422,17 +430,13 @@ class BridgeController {
       return;
     }
 
-    if (process.platform === 'win32' && settings.autoSnapSideBySide) {
-      this.spawnWindowsAutoSnap({
-        launchIfMissing: true,
-        browser,
-        chatUrl: settings.chatUrl,
-        notifyResult: false,
-      });
-      return;
-    }
-
+    // Always launch the browser App Mode window directly from Node first so
+    // clicking Gemini Chat never stalls or depends on PowerShell window matching.
     this.launchBrowserDirectly(browser, settings.chatUrl);
+
+    if (process.platform === 'win32' && settings.autoSnapSideBySide) {
+      this.spawnWindowsAutoSnap({ notifyResult: false });
+    }
   }
 
   private snapLayout(): void {
@@ -442,10 +446,7 @@ class BridgeController {
       );
       return;
     }
-    this.spawnWindowsAutoSnap({
-      launchIfMissing: false,
-      notifyResult: true,
-    });
+    this.spawnWindowsAutoSnap({ notifyResult: true });
   }
 
   private async stopServerOnly(): Promise<void> {

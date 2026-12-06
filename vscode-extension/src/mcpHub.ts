@@ -66,7 +66,7 @@ interface ToolResult {
 }
 
 const HUB_SERVER_NAME = 'gemini-enterprise-ide';
-const HUB_SERVER_VERSION = '0.2.3';
+const HUB_SERVER_VERSION = '0.2.4';
 const DEFAULT_CORS_ALLOW_HEADERS =
   'Content-Type, Authorization, Accept, Cache-Control, Last-Event-ID, mcp-protocol-version, mcp-session-id';
 
