@@ -1,10 +1,10 @@
-# Hướng Dẫn Cài Nhanh — Gemini Enterprise IDE v0.3.1
+# Hướng Dẫn Cài Nhanh — Gemini Enterprise IDE v0.3.2
 
 Trọn gói **All-in-One** kết nối **VS Code** trực tiếp tới **Gemini Enterprise (`https://business.gemini.google`)** với browser extension **`Supper Assistant GE`** (chỉ chạy duy nhất trên `business.gemini.google`, không ảnh hưởng các trang web khác) — **không cần cài Node.js**, **không cần `npx`**, **không cần mở terminal**, **không cần file `mcp-config.json`**.
 
 ## 1. Cài đặt trong 30 giây
 
-1. **Giải nén** file `GeminiEnterpriseIDE-v0.3.1.zip` (hoặc cài 1 dòng bằng PowerShell `irm https://raw.githubusercontent.com/kuratajr/gemini-enterprise-ide/main/install.ps1 | iex`).
+1. **Giải nén** file `GeminiEnterpriseIDE-v0.3.2.zip` (hoặc cài 1 dòng bằng PowerShell `irm https://raw.githubusercontent.com/kuratajr/gemini-enterprise-ide/main/install.ps1 | iex`).
 2. Double-click **`Install.bat`**. Script sẽ tự động:
    - Tự tìm và cài file **`gemini-enterprise-ide-*.vsix`** vào VS Code.
    - Sao chép `browser-extension` sang thư mục cố định `%LOCALAPPDATA%\GeminiEnterpriseIDE\browser-extension`.
@@ -19,7 +19,10 @@ Trọn gói **All-in-One** kết nối **VS Code** trực tiếp tới **Gemini 
 
 > **Gỡ cài đặt khi cần:** chạy `Install.bat -Uninstall`, sau đó xoá extension **`Supper Assistant GE`** trong `edge://extensions/`.
 
-## 2. Tính năng nổi bật trên v0.3.1
+## 2. Tính năng nổi bật trên v0.3.2
+
+- **Tối ưu hiệu năng toàn diện MCP Hub & Shadow DOM (v0.3.2):**
+  Cache thông minh `WorkspaceContext` theo `mtimeMs`/TTL, chuyển toàn bộ `repo_read_file` / `repo_list_files` / `repo_write_file` / `repo_search_text` sang I/O bất đồng bộ song song (`fs.promises`, lọc trước tệp nhị phân & tìm buffer không cấp phát chuỗi UTF-8), tinh chỉnh TCP `noDelay` + Keep-Alive 60s + cache `O(1)` cho Multi-MCP Aggregator (**nhanh gấp 2.2x–6.3x**, đọc/ghi chỉ ~2.1–2.8 ms, burst 10 client song song ~866 req/s), đồng thời giảm mạnh số lượt duyệt 530+ ShadowRoot khi Gemini đang stream trên trình duyệt.
 
 - **Thống kê tách riêng từng tài khoản đang đăng nhập (Strict Per-Account Tracking):**
   Tự động nhận diện tài khoản `business.gemini.google` hiện tại (`csesidx` + tên hiển thị), tách biệt hoàn toàn lịch sử lượt dùng theo cửa sổ **5 giờ** & **hôm nay**, **Soft Cap riêng từng account**, và trần thực tế khi chạm giới hạn — không bao giờ cộng dồn giữa các tài khoản khác nhau (hiển thị trên cả Toolbar Popup, tab **Stats**, và **Powertools Dashboard**).
@@ -47,4 +50,4 @@ Trọn gói **All-in-One** kết nối **VS Code** trực tiếp tới **Gemini 
 ## 4. Mẹo cho IT / Team Lead (Triển khai 1 bước cho cả công ty)
 
 - Đẩy `browser-extension/` lên **Microsoft Edge Add-ons Store** (*Hidden* / *Private*), **Chrome Web Store** (*Private / Org-only*), hoặc phân phối tự động qua **`ExtensionInstallForcelist`** (Group Policy / Intune).
-- Khi trình duyệt đã được cấp sẵn extension, mỗi dev chỉ cần cài đúng **1 file `gemini-enterprise-ide-0.3.1.vsix`** (`code --install-extension gemini-enterprise-ide-0.3.1.vsix`)!
+- Khi trình duyệt đã được cấp sẵn extension, mỗi dev chỉ cần cài đúng **1 file `gemini-enterprise-ide-0.3.2.vsix`** (`code --install-extension gemini-enterprise-ide-0.3.2.vsix`)!

@@ -316,7 +316,7 @@ test('SSE MCP Hub serves /health, /sse -> /message, all 10 tools, Bearer bridge,
     assert.equal(healthRes.status, 200);
     const healthJson = (await healthRes.json()) as Record<string, unknown>;
     assert.equal(healthJson.ok, true);
-    assert.equal(healthJson.version, '0.3.1');
+    assert.equal(healthJson.version, '0.3.2');
     assert.equal(healthJson.role, 'leader');
     assert.equal(healthJson.builtInTools, 13);
     assert.equal(healthJson.aggregatedTools, 0);
@@ -572,7 +572,7 @@ test('dual-stack loopback: /health and /sse work on 127.0.0.1, localhost, and [:
       assert.equal(res.status, 200, `GET ${url} should return 200`);
       const body = (await res.json()) as { ok: boolean; version: string; role: string; port: number; tools: number };
       assert.equal(body.ok, true);
-      assert.equal(body.version, '0.3.1');
+      assert.equal(body.version, '0.3.2');
       assert.equal(body.role, 'leader');
       assert.equal(body.port, port);
       assert.equal(body.tools, 13);
@@ -593,7 +593,7 @@ test('dual-stack loopback: /health and /sse work on 127.0.0.1, localhost, and [:
       clientInfo: { name: 'dual-stack-localhost-client', version: '1.0.0' },
     });
     assert.equal((localhostInit.serverInfo as { name: string; version: string }).name, 'gemini-enterprise-ide');
-    assert.equal((localhostInit.serverInfo as { name: string; version: string }).version, '0.3.1');
+    assert.equal((localhostInit.serverInfo as { name: string; version: string }).version, '0.3.2');
     localhostClient.close();
     localhostClient = null;
 
@@ -606,7 +606,7 @@ test('dual-stack loopback: /health and /sse work on 127.0.0.1, localhost, and [:
         clientInfo: { name: 'dual-stack-ipv6-client', version: '1.0.0' },
       });
       assert.equal((ipv6Init.serverInfo as { name: string; version: string }).name, 'gemini-enterprise-ide');
-      assert.equal((ipv6Init.serverInfo as { name: string; version: string }).version, '0.3.1');
+      assert.equal((ipv6Init.serverInfo as { name: string; version: string }).version, '0.3.2');
       ipv6Client.close();
       ipv6Client = null;
     }
@@ -793,7 +793,7 @@ test('McpAggregator connects local stdio mock server, namespaces mock.ping, isol
       extraServers: Array<{ name: string; transport: string; status: string; toolCount: number; lastError: string | null }>;
     };
     assert.equal(health.ok, true);
-    assert.equal(health.version, '0.3.1');
+    assert.equal(health.version, '0.3.2');
     assert.equal(health.builtInTools, 13);
     assert.equal(health.aggregatedTools, 1);
     assert.equal(health.tools, 14);
@@ -1050,5 +1050,126 @@ test('opt-in guards: repo_run_command and swarm_dispatch_cli reject when disable
     if (client) client.close();
     await hub.stop();
     fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('v0.3.2 perf: async repo_search_text pre-skips binary extensions, supports Vietnamese UTF-8, and busts registry cache on mtime change', async () => {
+  const baseDir = makeTempDir('mcp-hub-perf-v032-');
+  const wsA = path.join(baseDir, 'ws-a');
+  const wsB = path.join(baseDir, 'ws-b');
+  const regDir = path.join(baseDir, 'reg');
+  fs.mkdirSync(wsA, { recursive: true });
+  fs.mkdirSync(wsB, { recursive: true });
+  fs.mkdirSync(regDir, { recursive: true });
+
+  const realWsA = fs.realpathSync(wsA);
+  const realWsB = fs.realpathSync(wsB);
+
+  // Create binary-extension file containing the needle bytes (must be skipped without opening)
+  fs.writeFileSync(path.join(realWsA, 'fake.png'), 'NEEDLE_SKIP_ME Quy Trình Nội Bộ\n', 'utf8');
+  fs.writeFileSync(path.join(realWsA, 'doc.md'), 'Tài liệu Quy Trình Nội Bộ YKB\nHello MIXEDcase_Token\n', 'utf8');
+  fs.writeFileSync(path.join(realWsB, 'b.txt'), 'from workspace B\n', 'utf8');
+
+  const registryPath = path.join(regDir, 'instances.json');
+  const writeReg = (folders: Array<{ name: string; path: string }>, updatedAt: number) => {
+    fs.writeFileSync(
+      registryPath,
+      JSON.stringify({
+        version: 1,
+        instances: {
+          'win-perf': {
+            id: 'win-perf',
+            pid: process.pid,
+            port: 1,
+            token: 'perf-tok',
+            folders,
+            activeFile: null,
+            focused: true,
+            updatedAt,
+          },
+        },
+      }),
+      'utf8',
+    );
+  };
+  writeReg([{ name: 'ws-a', path: realWsA }], Date.now());
+
+  const hub = new McpHubLeader({
+    port: 0,
+    registryPath,
+    getAutoScanRoots: () => [],
+    retryIntervalMs: 100,
+  });
+
+  let client: SseClient | null = null;
+  try {
+    const status = await hub.start();
+    client = await connectSseClient(status.port);
+    await client.request('initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'perf-test', version: '1.0.0' },
+    });
+    await client.notify('notifications/initialized');
+
+    // 1. ASCII case-insensitive search finds doc.md and skips fake.png
+    const asciiRes = await client.request('tools/call', {
+      name: 'repo_search_text',
+      arguments: { query: 'mixedcase_token' },
+    });
+    assert.ok(!asciiRes.isError);
+    const asciiData = JSON.parse((asciiRes.content as Array<{ text: string }>)[0].text) as {
+      searchedFiles: number;
+      skippedLargeOrBinary: number;
+      matchCount: number;
+      matches: Array<{ path: string; line: number }>;
+    };
+    assert.equal(asciiData.searchedFiles, 1);
+    assert.equal(asciiData.skippedLargeOrBinary, 1);
+    assert.equal(asciiData.matchCount, 1);
+    assert.equal(asciiData.matches[0].path, 'doc.md');
+    assert.equal(asciiData.matches[0].line, 2);
+
+    // 2. Vietnamese UTF-8 case-insensitive search works accurately
+    const vnRes = await client.request('tools/call', {
+      name: 'repo_search_text',
+      arguments: { query: 'quy trình nội bộ' },
+    });
+    assert.ok(!vnRes.isError);
+    const vnData = JSON.parse((vnRes.content as Array<{ text: string }>)[0].text) as {
+      matchCount: number;
+      matches: Array<{ path: string; line: number }>;
+    };
+    assert.equal(vnData.matchCount, 1);
+    assert.equal(vnData.matches[0].path, 'doc.md');
+    assert.equal(vnData.matches[0].line, 1);
+
+    // 3. Before registry update, ws-b is denied
+    const deniedBefore = await client.request('tools/call', {
+      name: 'repo_read_file',
+      arguments: { path: path.join(realWsB, 'b.txt') },
+    });
+    assert.equal(deniedBefore.isError, true);
+
+    // 4. Update registry.json immediately (changes size + mtime) -> cache must bust immediately
+    writeReg(
+      [
+        { name: 'ws-a', path: realWsA },
+        { name: 'ws-b', path: realWsB },
+      ],
+      Date.now() + 1000,
+    );
+
+    const allowedAfter = await client.request('tools/call', {
+      name: 'repo_read_file',
+      arguments: { path: path.join(realWsB, 'b.txt') },
+    });
+    assert.ok(!allowedAfter.isError, `Expected registry cache bust on change: ${JSON.stringify(allowedAfter)}`);
+    const bData = JSON.parse((allowedAfter.content as Array<{ text: string }>)[0].text) as { content: string };
+    assert.equal(bData.content.trim(), 'from workspace B');
+  } finally {
+    if (client) client.close();
+    await hub.stop();
+    fs.rmSync(baseDir, { recursive: true, force: true });
   }
 });

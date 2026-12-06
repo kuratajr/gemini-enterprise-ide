@@ -228,7 +228,30 @@ export function createDeepShadowObserver(
 
   const observedRoots = new WeakSet<Node>();
   const pendingCustomElements = new WeakSet<Element>();
+  const pendingUpgradeBatch: Element[] = [];
+  let upgradeFlushScheduled = false;
   let disconnected = false;
+
+  const flushPendingUpgrades = (): void => {
+    upgradeFlushScheduled = false;
+    if (disconnected) {
+      pendingUpgradeBatch.length = 0;
+      return;
+    }
+    const batch = pendingUpgradeBatch.splice(0, pendingUpgradeBatch.length);
+    let attachedAny = false;
+    for (let i = 0; i < batch.length; i++) {
+      const el = batch[i];
+      pendingCustomElements.delete(el);
+      if (!el.isConnected || !el.shadowRoot || observedRoots.has(el.shadowRoot)) continue;
+      attachToNode(el.shadowRoot);
+      scanRootChildren(el.shadowRoot);
+      attachedAny = true;
+    }
+    if (attachedAny && !disconnected) {
+      onMutations([]);
+    }
+  };
 
   const observer = new MutationObserver(mutations => {
     if (disconnected) return;
@@ -263,18 +286,19 @@ export function createDeepShadowObserver(
       }
     } else if (el.tagName && el.tagName.includes('-') && !pendingCustomElements.has(el)) {
       pendingCustomElements.add(el);
-      // Custom elements may attach their ShadowRoot asynchronously on upgrade/connect.
-      queueMicrotask(() => {
-        pendingCustomElements.delete(el);
-        if (disconnected || !el.isConnected || !el.shadowRoot || observedRoots.has(el.shadowRoot)) return;
-        attachToNode(el.shadowRoot);
-        scanRootChildren(el.shadowRoot);
-        onMutations([]);
-      });
+      pendingUpgradeBatch.push(el);
+      // Coalesce async Lit custom-element ShadowRoot upgrades into a single microtask flush.
+      if (!upgradeFlushScheduled) {
+        upgradeFlushScheduled = true;
+        queueMicrotask(flushPendingUpgrades);
+      }
     }
   };
 
   const scanRootChildren = (container: ParentNode): void => {
+    if (container.nodeType === ELEMENT_NODE && (container as Element).childElementCount === 0) {
+      return;
+    }
     const all = container.querySelectorAll('*');
     for (let i = 0; i < all.length; i++) {
       inspectElement(all[i]);
@@ -284,7 +308,9 @@ export function createDeepShadowObserver(
   const scanSubtreeForShadowRoots = (element: Element): void => {
     if (disconnected || isOwnExtensionHost(element)) return;
     inspectElement(element);
-    scanRootChildren(element);
+    if (element.childElementCount !== 0) {
+      scanRootChildren(element);
+    }
   };
 
   attachToNode(root);

@@ -78,7 +78,17 @@ interface ToolResult {
 }
 
 const HUB_SERVER_NAME = 'gemini-enterprise-ide';
-const HUB_SERVER_VERSION = '0.3.1';
+const HUB_SERVER_VERSION = '0.3.2';
+const REGISTRY_CACHE_TTL_MS = 1_500;
+const AUTOSCAN_CACHE_TTL_MS = 5_000;
+const SEARCH_CONCURRENCY = 16;
+const HUB_KEEP_ALIVE_TIMEOUT_MS = 60_000;
+const HUB_HEADERS_TIMEOUT_MS = 65_000;
+const BRIDGE_KEEP_ALIVE_AGENT = new http.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 15_000,
+  maxSockets: 16,
+});
 const DEFAULT_CORS_ALLOW_HEADERS =
   'Content-Type, Authorization, Accept, Cache-Control, Last-Event-ID, mcp-protocol-version, mcp-session-id';
 
@@ -268,6 +278,90 @@ export const SKIP_DIR_NAMES = new Set([
   'target',
 ]);
 
+export const SKIP_BINARY_EXTENSIONS = new Set([
+  '.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.bmp', '.tiff', '.psd',
+  '.pdf', '.zip', '.gz', '.tgz', '.tar', '.7z', '.rar', '.bz2', '.xz',
+  '.exe', '.dll', '.so', '.dylib', '.pdb', '.obj', '.o', '.a', '.lib',
+  '.class', '.jar', '.war', '.pyc', '.pyo', '.wasm', '.node', '.vsix',
+  '.ttf', '.otf', '.woff', '.woff2', '.eot',
+  '.mp3', '.mp4', '.mov', '.avi', '.mkv', '.wav', '.flac', '.ogg', '.webm',
+  '.sqlite', '.sqlite3', '.db', '.parquet',
+]);
+
+function isPureAscii(str: string): boolean {
+  for (let i = 0; i < str.length; i++) {
+    if (str.charCodeAt(i) > 0x7f) return false;
+  }
+  return true;
+}
+
+function bufferContainsAsciiIgnoreCase(buf: Buffer, lowerNeedle: Uint8Array): boolean {
+  const nLen = lowerNeedle.length;
+  const bLen = buf.length;
+  if (nLen === 0) return true;
+  if (bLen < nLen) return false;
+  const first = lowerNeedle[0];
+  const firstUpper = first >= 97 && first <= 122 ? first - 32 : first;
+  const limit = bLen - nLen;
+  outer: for (let i = 0; i <= limit; i++) {
+    const b0 = buf[i];
+    if (b0 !== first && b0 !== firstUpper) continue;
+    for (let j = 1; j < nLen; j++) {
+      let bj = buf[i + j];
+      if (bj >= 65 && bj <= 90) bj += 32;
+      if (bj !== lowerNeedle[j]) continue outer;
+    }
+    return true;
+  }
+  return false;
+}
+
+function loopbackHttpRequest(
+  port: number,
+  method: string,
+  urlPath: string,
+  headers: Record<string, string>,
+  body: string | undefined,
+  timeoutMs: number,
+): Promise<{ status: number; text: string }> {
+  return new Promise((resolve, reject) => {
+    const reqHeaders: Record<string, string | number> = { ...headers };
+    if (body !== undefined) {
+      reqHeaders['Content-Length'] = Buffer.byteLength(body, 'utf8');
+    }
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port,
+        path: urlPath,
+        method,
+        headers: reqHeaders,
+        agent: BRIDGE_KEEP_ALIVE_AGENT,
+        timeout: timeoutMs,
+      },
+      res => {
+        const chunks: Buffer[] = [];
+        res.on('data', chunk => chunks.push(chunk as Buffer));
+        res.on('end', () => {
+          resolve({
+            status: res.statusCode ?? 0,
+            text: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+        res.on('error', reject);
+      },
+    );
+    req.on('timeout', () => {
+      req.destroy(new Error(`Request timed out after ${timeoutMs}ms`));
+    });
+    req.on('error', reject);
+    if (body !== undefined) {
+      req.write(body);
+    }
+    req.end();
+  });
+}
+
 function stripWinExtendedPrefix(p: string): string {
   if (process.platform !== 'win32') return p;
   if (p.startsWith('\\\\?\\UNC\\')) return '\\\\' + p.slice(8);
@@ -391,16 +485,21 @@ async function probeInstanceHealth(
   }
 
   try {
-    const res = await fetch(`http://127.0.0.1:${instance.port}/health`, {
-      method: 'GET',
-      headers: { Authorization: `Bearer ${instance.token}` },
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    if (!res.ok) return { alive: false };
-    const health = (await res.json().catch(() => null)) as {
-      ok?: boolean;
-      folders?: unknown;
-    } | null;
+    const res = await loopbackHttpRequest(
+      instance.port,
+      'GET',
+      '/health',
+      { Authorization: `Bearer ${instance.token}` },
+      undefined,
+      timeoutMs,
+    );
+    if (res.status < 200 || res.status >= 300) return { alive: false };
+    let health: { ok?: boolean; folders?: unknown } | null = null;
+    try {
+      health = res.text ? (JSON.parse(res.text) as { ok?: boolean; folders?: unknown }) : null;
+    } catch {
+      health = null;
+    }
     return {
       alive: Boolean(health?.ok ?? true),
       folders: Array.isArray(health?.folders) ? sanitizeFolders(health.folders) : undefined,
@@ -614,6 +713,7 @@ interface WorkspaceContext {
   autoScanRepos: DiscoveredRepo[];
   configuredRoots: string[];
   allowedRoots: string[];
+  rootsAlreadyCanonical?: boolean;
 }
 
 function resolveWorkspaceBaseDir(
@@ -701,7 +801,9 @@ export function resolveSafePath(
     );
   }
 
-  const canonicalRoots = allowedRoots.map(r => resolveRealPathSafe(r));
+  const canonicalRoots = context.rootsAlreadyCanonical
+    ? allowedRoots
+    : allowedRoots.map(r => resolveRealPathSafe(r));
   const candidate = path.isAbsolute(inputPath)
     ? path.resolve(inputPath)
     : path.resolve(resolveWorkspaceBaseDir(canonicalRoots, workspaceId, context), inputPath);
@@ -861,26 +963,22 @@ async function callBridge(
   const headers: Record<string, string> = {
     Authorization: `Bearer ${instance.token}`,
   };
-  const init: RequestInit = {
-    method,
-    headers,
-    signal: AbortSignal.timeout(timeoutMs),
-  };
+  let serializedBody: string | undefined;
   if (body !== undefined) {
     headers['Content-Type'] = 'application/json';
-    init.body = JSON.stringify(body);
+    serializedBody = JSON.stringify(body);
   }
 
-  let res: Response;
+  let res: { status: number; text: string };
   try {
-    res = await fetch(`http://127.0.0.1:${instance.port}${urlPath}`, init);
+    res = await loopbackHttpRequest(instance.port, method, urlPath, headers, serializedBody, timeoutMs);
   } catch (err: unknown) {
     throw new Error(
       `Failed to contact VS Code Bridge "${instance.id}" on port ${instance.port}: ${(err as Error)?.message || err}`,
     );
   }
 
-  const text = await res.text();
+  const text = res.text;
   let parsed: Record<string, unknown> | null = null;
   try {
     parsed = text ? (JSON.parse(text) as Record<string, unknown>) : null;
@@ -888,7 +986,7 @@ async function callBridge(
     parsed = null;
   }
 
-  if (!res.ok) {
+  if (res.status < 200 || res.status >= 300) {
     const detail =
       (typeof parsed?.error === 'string' && parsed.error) ||
       (typeof parsed?.message === 'string' && parsed.message) ||
@@ -1283,6 +1381,25 @@ export class McpHubLeader {
   private readonly sessions = new Map<string, SessionEntry>();
   private promotionInFlight = false;
   private stopped = true;
+  private cachedMergedTools: Array<Record<string, unknown>> | null = null;
+  private cachedRegistry: {
+    path: string;
+    mtimeMs: number;
+    size: number;
+    checkedAt: number;
+    instances: LiveBridgeInstance[];
+  } | null = null;
+  private cachedAutoScan: {
+    key: string;
+    expiresAt: number;
+    configuredRoots: string[];
+    autoScanRepos: DiscoveredRepo[];
+  } | null = null;
+  private cachedWorkspaceCtx: {
+    registryRef: LiveBridgeInstance[];
+    autoScanRef: DiscoveredRepo[];
+    ctx: WorkspaceContext;
+  } | null = null;
 
   constructor(options: McpHubOptions) {
     this.options = options;
@@ -1291,7 +1408,10 @@ export class McpHubLeader {
     this.retryIntervalMs = options.retryIntervalMs ?? DEFAULT_RETRY_INTERVAL_MS;
     this.aggregator = new McpAggregator({
       log: msg => this.logMsg(msg),
-      onChange: () => this.emitState(),
+      onChange: () => {
+        this.cachedMergedTools = null;
+        this.emitState();
+      },
     });
   }
 
@@ -1383,6 +1503,10 @@ export class McpHubLeader {
 
     this.role = 'stopped';
     this.lastError = null;
+    this.cachedMergedTools = null;
+    this.cachedRegistry = null;
+    this.cachedAutoScan = null;
+    this.cachedWorkspaceCtx = null;
     this.emitState();
   }
 
@@ -1456,9 +1580,18 @@ export class McpHubLeader {
     if (this.stopped || this.promotionInFlight) return;
     this.promotionInFlight = true;
 
+    const configureHttpServer = (srv: http.Server): void => {
+      srv.keepAliveTimeout = HUB_KEEP_ALIVE_TIMEOUT_MS;
+      srv.headersTimeout = HUB_HEADERS_TIMEOUT_MS;
+      srv.on('connection', socket => {
+        socket.setNoDelay(true);
+      });
+    };
+
     const srvV4 = http.createServer((req, res) => {
       void this.handleHttpRequest(req, res);
     });
+    configureHttpServer(srvV4);
 
     try {
       await new Promise<void>((resolve, reject) => {
@@ -1493,6 +1626,7 @@ export class McpHubLeader {
       const candidateV6 = http.createServer((req, res) => {
         void this.handleHttpRequest(req, res);
       });
+      configureHttpServer(candidateV6);
       try {
         await new Promise<void>((resolve, reject) => {
           const onError = (err: NodeJS.ErrnoException) => {
@@ -1698,12 +1832,15 @@ export class McpHubLeader {
       resources: [],
     }));
 
-    server.setRequestHandler(ListToolsRequestSchema, async () => ({
-      tools: [
-        ...(HUB_TOOLS as unknown as Array<Record<string, unknown>>),
-        ...(this.aggregator.listAggregatedTools() as unknown as Array<Record<string, unknown>>),
-      ],
-    }));
+    server.setRequestHandler(ListToolsRequestSchema, async () => {
+      if (!this.cachedMergedTools) {
+        this.cachedMergedTools = [
+          ...(HUB_TOOLS as unknown as Array<Record<string, unknown>>),
+          ...(this.aggregator.listAggregatedTools() as unknown as Array<Record<string, unknown>>),
+        ];
+      }
+      return { tools: this.cachedMergedTools };
+    });
 
     server.setRequestHandler(CallToolRequestSchema, async request => {
       const name = request.params?.name;
@@ -1724,23 +1861,105 @@ export class McpHubLeader {
     return getDefaultRegistryPath(this.options.registryPath);
   }
 
-  private getConfiguredAutoScanRoots(): string[] {
-    let raw: string[] = [];
+  private getRawAutoScanRoots(): string[] {
     try {
       const val = this.options.getAutoScanRoots();
-      if (Array.isArray(val)) raw = val;
+      return Array.isArray(val) ? val : [];
     } catch {
-      raw = [];
+      return [];
     }
-    return parseAutoScanRootsList(raw);
   }
 
   private async getWorkspaceContext(probeHealth: boolean): Promise<WorkspaceContext> {
-    const liveInstances = await loadLiveInstances(this.getRegistryPath(), probeHealth);
-    const configuredRoots = this.getConfiguredAutoScanRoots();
-    const autoScanRepos = discoverAutoScanRepos(configuredRoots);
+    const now = Date.now();
+    const registryPath = this.getRegistryPath();
+
+    let liveInstances: LiveBridgeInstance[];
+    let registryHit = false;
+
+    if (!probeHealth) {
+      let mtimeMs = -1;
+      let size = -1;
+      try {
+        const st = await fs.promises.stat(registryPath);
+        mtimeMs = st.mtimeMs;
+        size = st.size;
+      } catch {
+        // Missing registry file -> sentinel (-1, -1)
+      }
+
+      if (
+        this.cachedRegistry &&
+        this.cachedRegistry.path === registryPath &&
+        this.cachedRegistry.mtimeMs === mtimeMs &&
+        this.cachedRegistry.size === size &&
+        now - this.cachedRegistry.checkedAt < REGISTRY_CACHE_TTL_MS
+      ) {
+        liveInstances = this.cachedRegistry.instances;
+        registryHit = true;
+      } else {
+        liveInstances = await loadLiveInstances(registryPath, false);
+        this.cachedRegistry = { path: registryPath, mtimeMs, size, checkedAt: now, instances: liveInstances };
+      }
+    } else {
+      liveInstances = await loadLiveInstances(registryPath, true);
+      let mtimeMs = -1;
+      let size = -1;
+      try {
+        const st = await fs.promises.stat(registryPath);
+        mtimeMs = st.mtimeMs;
+        size = st.size;
+      } catch {
+        // ignore
+      }
+      this.cachedRegistry = { path: registryPath, mtimeMs, size, checkedAt: now, instances: liveInstances };
+    }
+
+    const rawConfigured = this.getRawAutoScanRoots();
+    const scanKey = `${rawConfigured.join('\0')}\x01${process.env.AUTO_SCAN_ROOTS || ''}`;
+    let configuredRoots: string[];
+    let autoScanRepos: DiscoveredRepo[];
+    let autoScanHit = false;
+
+    if (!probeHealth && this.cachedAutoScan && this.cachedAutoScan.key === scanKey && now < this.cachedAutoScan.expiresAt) {
+      configuredRoots = this.cachedAutoScan.configuredRoots;
+      autoScanRepos = this.cachedAutoScan.autoScanRepos;
+      autoScanHit = true;
+    } else {
+      configuredRoots = parseAutoScanRootsList(rawConfigured);
+      autoScanRepos = discoverAutoScanRepos(configuredRoots);
+      this.cachedAutoScan = {
+        key: scanKey,
+        expiresAt: now + AUTOSCAN_CACHE_TTL_MS,
+        configuredRoots,
+        autoScanRepos,
+      };
+    }
+
+    if (
+      registryHit &&
+      autoScanHit &&
+      this.cachedWorkspaceCtx &&
+      this.cachedWorkspaceCtx.registryRef === liveInstances &&
+      this.cachedWorkspaceCtx.autoScanRef === autoScanRepos
+    ) {
+      return this.cachedWorkspaceCtx.ctx;
+    }
+
     const allowedRoots = getAllowedRoots(liveInstances, autoScanRepos, configuredRoots);
-    return { liveInstances, autoScanRepos, configuredRoots, allowedRoots };
+    const ctx: WorkspaceContext = {
+      liveInstances,
+      autoScanRepos,
+      configuredRoots,
+      allowedRoots,
+      rootsAlreadyCanonical: true,
+    };
+    this.cachedWorkspaceCtx = {
+      registryRef: liveInstances,
+      autoScanRef: autoScanRepos,
+      ctx,
+    };
+    return ctx;
   }
 
   private async dispatchTool(
@@ -1998,7 +2217,7 @@ export class McpHubLeader {
 
     let stat: fs.Stats;
     try {
-      stat = fs.statSync(targetDir);
+      stat = await fs.promises.stat(targetDir);
     } catch {
       return errorResult(`Directory not found: "${targetDir}"`);
     }
@@ -2008,14 +2227,14 @@ export class McpHubLeader {
 
     const entries: Array<{ path: string; type: 'file' | 'dir' }> = [];
     let truncated = false;
-    const canonicalRoots = ctx.allowedRoots.map(r => resolveRealPathSafe(r));
+    const canonicalRoots = ctx.allowedRoots;
     const visitedDirs = new Set<string>([targetDir]);
 
-    const walk = (dir: string, depth: number): void => {
+    const walk = async (dir: string, depth: number): Promise<void> => {
       if (truncated) return;
       let dirents: fs.Dirent[];
       try {
-        dirents = fs.readdirSync(dir, { withFileTypes: true });
+        dirents = await fs.promises.readdir(dir, { withFileTypes: true });
       } catch {
         return;
       }
@@ -2038,7 +2257,7 @@ export class McpHubLeader {
           try {
             realFull = resolveRealPathSafe(full);
             if (!canonicalRoots.some(r => isPathInsideRoot(realFull, r))) continue;
-            const st = fs.statSync(realFull);
+            const st = await fs.promises.stat(realFull);
             isDir = st.isDirectory();
             isFile = st.isFile();
           } catch {
@@ -2055,12 +2274,12 @@ export class McpHubLeader {
 
         if (isDir && depth < maxDepth && !visitedDirs.has(realFull)) {
           visitedDirs.add(realFull);
-          walk(realFull, depth + 1);
+          await walk(realFull, depth + 1);
         }
       }
     };
 
-    walk(targetDir, 0);
+    await walk(targetDir, 0);
 
     return okResult({
       root: targetDir,
@@ -2081,22 +2300,33 @@ export class McpHubLeader {
     const workspaceId = typeof args.workspaceId === 'string' ? args.workspaceId : undefined;
     const safePath = resolveSafePath(args.path, ctx.allowedRoots, workspaceId, ctx);
 
-    let stat: fs.Stats;
+    let fh: fs.promises.FileHandle;
     try {
-      stat = fs.statSync(safePath);
-    } catch {
+      fh = await fs.promises.open(safePath, 'r');
+    } catch (err: unknown) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'EISDIR') {
+        return errorResult(`Path is not a file: "${safePath}"`);
+      }
       return errorResult(`File not found: "${safePath}"`);
     }
-    if (!stat.isFile()) {
-      return errorResult(`Path is not a file: "${safePath}"`);
-    }
-    if (stat.size > MAX_READ_FILE_BYTES) {
-      return errorResult(
-        `File "${safePath}" is ${stat.size} bytes (exceeds ${MAX_READ_FILE_BYTES} byte safety limit).`,
-      );
+
+    let buf: Buffer;
+    try {
+      const stat = await fh.stat();
+      if (!stat.isFile()) {
+        return errorResult(`Path is not a file: "${safePath}"`);
+      }
+      if (stat.size > MAX_READ_FILE_BYTES) {
+        return errorResult(
+          `File "${safePath}" is ${stat.size} bytes (exceeds ${MAX_READ_FILE_BYTES} byte safety limit).`,
+        );
+      }
+      buf = await fh.readFile();
+    } finally {
+      await fh.close().catch(() => undefined);
     }
 
-    const buf = fs.readFileSync(safePath);
     if (isLikelyBinaryBuffer(buf)) {
       return errorResult(`File "${safePath}" appears to be binary and cannot be read as UTF-8 text.`);
     }
@@ -2170,6 +2400,8 @@ export class McpHubLeader {
     const maxMatches = clampInt(args.maxMatches, 1, MAX_SEARCH_MATCHES, 50);
     const caseSensitive = Boolean(args.caseSensitive);
     const needle = caseSensitive ? args.query : args.query.toLowerCase();
+    const needleBuf = caseSensitive ? Buffer.from(needle, 'utf8') : null;
+    const lowerAsciiNeedle = !caseSensitive && isPureAscii(needle) ? Buffer.from(needle, 'ascii') : null;
     const workspaceId = typeof args.workspaceId === 'string' ? args.workspaceId : undefined;
 
     const targetPath =
@@ -2179,51 +2411,74 @@ export class McpHubLeader {
 
     let rootStat: fs.Stats;
     try {
-      rootStat = fs.statSync(targetPath);
+      rootStat = await fs.promises.stat(targetPath);
     } catch {
       return errorResult(`Search path not found: "${targetPath}"`);
     }
 
     const baseForRel = rootStat.isDirectory() ? targetPath : path.dirname(targetPath);
-    const canonicalRoots = ctx.allowedRoots.map(r => resolveRealPathSafe(r));
+    const canonicalRoots = ctx.allowedRoots;
     const visitedDirs = new Set<string>();
     const matches: Array<{ path: string; line: number; column: number; preview: string }> = [];
     let searchedFiles = 0;
     let skippedLargeOrBinary = 0;
     let truncated = false;
 
-    const searchFile = (filePath: string, displayPath: string): void => {
+    const searchFile = async (filePath: string, displayPath: string): Promise<void> => {
       if (truncated) return;
-      let st: fs.Stats;
-      try {
-        st = fs.statSync(filePath);
-      } catch {
+
+      const ext = path.extname(filePath).toLowerCase();
+      if (ext && SKIP_BINARY_EXTENSIONS.has(ext)) {
+        skippedLargeOrBinary++;
         return;
       }
-      if (!st.isFile()) return;
-      if (st.size > MAX_SEARCH_FILE_BYTES) {
-        skippedLargeOrBinary++;
+
+      let fh: fs.promises.FileHandle;
+      try {
+        fh = await fs.promises.open(filePath, 'r');
+      } catch {
         return;
       }
 
       let buf: Buffer;
       try {
-        buf = fs.readFileSync(filePath);
+        const st = await fh.stat();
+        if (!st.isFile()) return;
+        if (st.size > MAX_SEARCH_FILE_BYTES) {
+          skippedLargeOrBinary++;
+          return;
+        }
+        buf = await fh.readFile();
       } catch {
         return;
+      } finally {
+        await fh.close().catch(() => undefined);
       }
+
+      if (truncated) return;
+
       if (isLikelyBinaryBuffer(buf)) {
         skippedLargeOrBinary++;
         return;
       }
 
       searchedFiles++;
+
+      // Fast zero-allocation buffer pre-filter before decoding UTF-8
+      if (needleBuf !== null) {
+        if (buf.indexOf(needleBuf) === -1) return;
+      } else if (lowerAsciiNeedle !== null) {
+        if (!bufferContainsAsciiIgnoreCase(buf, lowerAsciiNeedle)) return;
+      }
+
       const content = buf.toString('utf8');
-      const haystackCheck = caseSensitive ? content : content.toLowerCase();
-      if (!haystackCheck.includes(needle)) return;
+      if (needleBuf === null && lowerAsciiNeedle === null) {
+        if (!content.toLowerCase().includes(needle)) return;
+      }
 
       const lines = content.split(/\r?\n/);
       for (let i = 0; i < lines.length; i++) {
+        if (truncated) return;
         const line = lines[i];
         const lineHaystack = caseSensitive ? line : line.toLowerCase();
         const idx = lineHaystack.indexOf(needle);
@@ -2243,51 +2498,85 @@ export class McpHubLeader {
       }
     };
 
-    const walkDir = (dir: string): void => {
-      if (truncated) return;
-      if (visitedDirs.has(dir)) return;
-      visitedDirs.add(dir);
-
-      let dirents: fs.Dirent[];
-      try {
-        dirents = fs.readdirSync(dir, { withFileTypes: true });
-      } catch {
-        return;
+    const runFileBatch = async (batch: Array<{ filePath: string; displayPath: string }>): Promise<void> => {
+      if (batch.length === 0 || truncated) return;
+      let cursor = 0;
+      const workerCount = Math.min(SEARCH_CONCURRENCY, batch.length);
+      const workers: Array<Promise<void>> = [];
+      for (let w = 0; w < workerCount; w++) {
+        workers.push(
+          (async () => {
+            while (!truncated) {
+              const idx = cursor++;
+              if (idx >= batch.length) break;
+              const item = batch[idx];
+              await searchFile(item.filePath, item.displayPath);
+            }
+          })(),
+        );
       }
-
-      for (const d of dirents) {
-        if (truncated) return;
-        if (SKIP_DIR_NAMES.has(d.name)) continue;
-
-        const full = path.join(dir, d.name);
-        let realFull = full;
-        let isDir = d.isDirectory();
-        let isFile = d.isFile();
-
-        if (d.isSymbolicLink()) {
-          try {
-            realFull = resolveRealPathSafe(full);
-            if (!canonicalRoots.some(r => isPathInsideRoot(realFull, r))) continue;
-            const st = fs.statSync(realFull);
-            isDir = st.isDirectory();
-            isFile = st.isFile();
-          } catch {
-            continue;
-          }
-        }
-
-        if (isDir) {
-          walkDir(realFull);
-        } else if (isFile) {
-          searchFile(realFull, toPosixRelative(baseForRel, full));
-        }
-      }
+      await Promise.all(workers);
     };
 
     if (rootStat.isFile()) {
-      searchFile(targetPath, path.basename(targetPath));
+      await searchFile(targetPath, path.basename(targetPath));
     } else if (rootStat.isDirectory()) {
-      walkDir(targetPath);
+      const dirQueue: string[] = [targetPath];
+      const pendingFiles: Array<{ filePath: string; displayPath: string }> = [];
+
+      while (dirQueue.length > 0 && !truncated) {
+        const dir = dirQueue.shift()!;
+        if (visitedDirs.has(dir)) continue;
+        visitedDirs.add(dir);
+
+        let dirents: fs.Dirent[];
+        try {
+          dirents = await fs.promises.readdir(dir, { withFileTypes: true });
+        } catch {
+          continue;
+        }
+
+        for (const d of dirents) {
+          if (truncated) break;
+          if (SKIP_DIR_NAMES.has(d.name)) continue;
+
+          const full = path.join(dir, d.name);
+          let realFull = full;
+          let isDir = d.isDirectory();
+          let isFile = d.isFile();
+
+          if (d.isSymbolicLink()) {
+            try {
+              realFull = resolveRealPathSafe(full);
+              if (!canonicalRoots.some(r => isPathInsideRoot(realFull, r))) continue;
+              const st = await fs.promises.stat(realFull);
+              isDir = st.isDirectory();
+              isFile = st.isFile();
+            } catch {
+              continue;
+            }
+          }
+
+          if (isDir) {
+            dirQueue.push(realFull);
+          } else if (isFile) {
+            pendingFiles.push({ filePath: realFull, displayPath: toPosixRelative(baseForRel, full) });
+            if (pendingFiles.length >= 64) {
+              const chunk = pendingFiles.splice(0, pendingFiles.length);
+              await runFileBatch(chunk);
+            }
+          }
+        }
+      }
+
+      if (pendingFiles.length > 0 && !truncated) {
+        await runFileBatch(pendingFiles);
+      }
+    }
+
+    if (matches.length > maxMatches) {
+      matches.length = maxMatches;
+      truncated = true;
     }
 
     return okResult({
@@ -2322,11 +2611,11 @@ export class McpHubLeader {
     const ctx = await this.getWorkspaceContext(false);
 
     const safePath = resolveSafePath(args.path, ctx.allowedRoots, workspaceId, ctx);
-    const canonicalRoots = ctx.allowedRoots.map(r => resolveRealPathSafe(r));
+    const canonicalRoots = ctx.allowedRoots;
 
     // Reject overwriting a directory
     try {
-      const existingStat = fs.statSync(safePath);
+      const existingStat = await fs.promises.stat(safePath);
       if (existingStat.isDirectory()) {
         return errorResult(`Cannot write file: "${safePath}" is an existing directory.`);
       }
@@ -2340,13 +2629,20 @@ export class McpHubLeader {
       return errorResult(`Access denied: parent directory for "${args.path}" resolves outside allowed roots.`);
     }
 
-    if (!fs.existsSync(parentDir)) {
+    let parentExists = true;
+    try {
+      await fs.promises.access(parentDir);
+    } catch {
+      parentExists = false;
+    }
+
+    if (!parentExists) {
       if (!createDirs) {
         return errorResult(
           `Parent directory "${parentDir}" does not exist and createDirs is false.`,
         );
       }
-      fs.mkdirSync(parentDir, { recursive: true });
+      await fs.promises.mkdir(parentDir, { recursive: true });
     }
 
     // Re-verify resolved path after mkdir in case any path component changed.
@@ -2355,7 +2651,7 @@ export class McpHubLeader {
       return errorResult(`Access denied: target "${args.path}" resolves outside allowed roots.`);
     }
 
-    fs.writeFileSync(verifiedPath, args.content, 'utf8');
+    await fs.promises.writeFile(verifiedPath, args.content, 'utf8');
     const lineCount = args.content.length === 0 ? 0 : args.content.split(/\r?\n/).length;
 
     return okResult({

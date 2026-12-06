@@ -29,7 +29,7 @@ $env:GEMINI_IDE_UNINSTALL='1'; irm https://raw.githubusercontent.com/kuratajr/ge
 
 | Biến môi trường | Mặc định | Mô tả |
 | --- | --- | --- |
-| `GEMINI_IDE_VERSION` | `latest` | Phiên bản release cần cài (ví dụ `v0.3.1` hoặc `latest`). |
+| `GEMINI_IDE_VERSION` | `latest` | Phiên bản release cần cài (ví dụ `v0.3.2` hoặc `latest`). |
 | `GEMINI_IDE_NO_OPEN_BROWSER` | `0` | Đặt `1` để không tự mở `edge://extensions/` và Explorer sau khi cài. |
 | `GEMINI_IDE_UNINSTALL` | `0` | Đặt `1` để gỡ cài đặt VS Code extension và thư mục dữ liệu cục bộ. |
 | `GEMINI_IDE_DRY_RUN` | `0` | Đặt `1` để tải về, xác thực SHA256 và giải nén kiểm thử mà không thay đổi máy. |
@@ -38,7 +38,10 @@ $env:GEMINI_IDE_UNINSTALL='1'; irm https://raw.githubusercontent.com/kuratajr/ge
 
 ---
 
-## Tính năng nổi bật (Highlights — v0.3.1)
+## Tính năng nổi bật (Highlights — v0.3.2)
+
+- **Tối ưu hiệu năng MCP Hub & Extension (v0.3.2):**
+  Cache `WorkspaceContext` theo `mtimeMs`/TTL (tự vô hiệu hoá tức thì khi `registry.json` đổi), toàn bộ `repo_*` chạy non-blocking `fs.promises` (`repo_search_text` quét song song 16 luồng, lọc trước phần mở rộng nhị phân và so khớp buffer trước khi giải mã UTF-8), TCP `noDelay` + Keep-Alive 60s + `O(1)` tool index trong Multi-MCP Aggregator (benchmark loopback Windows: `repo_read_file` **2.2x**, `repo_write_file` **3.3x**, `repo_search_text` **3.6x**, burst 10 SSE client **6.3x** lên ~866 req/s), cùng tối ưu bỏ qua nút lá trong `shadowDomTraversal.ts` và gom chu kỳ quét DOM khi stream trong `geTelemetry.ts`.
 
 - **Strict Per-Account Usage Tracking (`csesidx` + Account Label):**
   Tự động nhận diện tài khoản `business.gemini.google` đang đăng nhập, tách biệt hoàn toàn số lượt **5 giờ** & **hôm nay**, **Soft Cap** theo từng tài khoản, và trần thực tế 5h khi chạm giới hạn — **không bao giờ cộng dồn chéo giữa các tài khoản khác nhau** trên Toolbar Popup, tab **Stats** và **Powertools Dashboard**.

@@ -59,11 +59,13 @@ interface ActiveTurnTracker {
   toolNames: string[];
   rateLimited: boolean;
   errorSnippet?: string;
+  lastHeavyScanAt: number;
 }
 
 const CHARS_PER_TOKEN = 3.5;
 const DEFAULT_MAX_CONTEXT_TOKENS = 1_000_000;
 const ACTIVE_POLL_INTERVAL_MS = 250;
+const ACTIVE_HEAVY_SCAN_INTERVAL_MS = 1000;
 const IDLE_POLL_INTERVAL_MS = 2000;
 const STOP_SETTLE_MS = 250;
 const NO_STOP_IDLE_COMPLETE_MS = 1800;
@@ -201,7 +203,7 @@ function sendActiveAccount(accountId: string, accountLabel: string): void {
   }
 }
 
-function syncActiveAccount(forceInitialNotify = false): { accountId: string; accountLabel: string } {
+function syncActiveAccount(_forceInitialNotify = false): { accountId: string; accountLabel: string } {
   const detected = detectActiveAccount();
   const changed = detected.accountId !== state.accountId || detected.accountLabel !== state.accountLabel;
   const needsNotify =
@@ -214,7 +216,9 @@ function syncActiveAccount(forceInitialNotify = false): { accountId: string; acc
     });
   }
 
-  if (needsNotify && (detected.accountId !== 'default' || forceInitialNotify)) {
+  // Only push a concrete account identity to background so an early document_idle
+  // boot before ?csesidx= / button.account-trigger settles never clobbers activeAccountId.
+  if (needsNotify && detected.accountId !== 'default') {
     lastNotifiedAccountId = detected.accountId;
     lastNotifiedAccountLabel = detected.accountLabel;
     sendActiveAccount(detected.accountId, detected.accountLabel);
@@ -283,7 +287,9 @@ function measureDraftInputTokens(): number {
 
 function getLatestAssistantSummarySnapshot(): { count: number; lastChars: number } {
   if (!isBrowser()) return { count: 0, lastChars: 0 };
-  const summaries = querySelectorAllDeep<HTMLElement>('ucs-summary');
+  const conversation = querySelectorDeep<HTMLElement>('ucs-conversation');
+  const searchScope: ParentNode = conversation ? (conversation.shadowRoot ?? conversation) : document;
+  const summaries = querySelectorAllDeep<HTMLElement>('ucs-summary', searchScope);
   if (summaries.length > 0) {
     const last = summaries[summaries.length - 1];
     const root: ParentNode = last.shadowRoot ?? last;
@@ -300,7 +306,6 @@ function getLatestAssistantSummarySnapshot(): { count: number; lastChars: number
   }
 
   // Fallback: assistant-side ucs-fast-markdown blocks inside ucs-conversation
-  const conversation = querySelectorDeep<HTMLElement>('ucs-conversation');
   if (!conversation) return { count: 0, lastChars: 0 };
   const root: ParentNode = conversation.shadowRoot ?? conversation;
   const assistantBlocks = querySelectorAllDeep('ucs-fast-markdown', root).filter(
@@ -525,10 +530,17 @@ function pollActiveTurn(): void {
     activeTurn.lastGrowthAt = now;
   }
 
-  const banner = scanRateLimitBanner();
-  if (banner) {
-    activeTurn.rateLimited = true;
-    activeTurn.errorSnippet = banner;
+  const shouldRunHeavyScan =
+    activeTurn.lastHeavyScanAt === 0 || now - activeTurn.lastHeavyScanAt >= ACTIVE_HEAVY_SCAN_INTERVAL_MS || !stopVisible;
+
+  let banner: string | null = null;
+  if (shouldRunHeavyScan) {
+    activeTurn.lastHeavyScanAt = now;
+    banner = scanRateLimitBanner();
+    if (banner) {
+      activeTurn.rateLimited = true;
+      activeTurn.errorSnippet = banner;
+    }
   }
 
   // Update live streaming preview metrics
@@ -541,22 +553,30 @@ function pollActiveTurn(): void {
     liveTokPerSec = Math.round((liveEstOut / genSec) * 10) / 10;
   }
 
-  const model = detectActiveModel() || activeTurn.model;
-  const maxContextTokens = resolveMaxContextTokens(model);
-  const { estContextTokens, turnCount } = measureConversationContext();
-  const contextPercent = computeContextPercent(estContextTokens, maxContextTokens);
+  if (shouldRunHeavyScan) {
+    const model = detectActiveModel() || activeTurn.model;
+    const maxContextTokens = resolveMaxContextTokens(model);
+    const { estContextTokens, turnCount } = measureConversationContext();
+    const contextPercent = computeContextPercent(estContextTokens, maxContextTokens);
 
-  updateState({
-    model,
-    estContextTokens,
-    maxContextTokens,
-    contextPercent,
-    lastTtftMs: liveTtftMs,
-    lastTokPerSec: liveTokPerSec,
-    isStreaming: true,
-    sessionTurns: Math.max(turnCount, state.sessionTurns),
-    ...(banner ? { rateLimitedMessage: banner } : {}),
-  });
+    updateState({
+      model,
+      estContextTokens,
+      maxContextTokens,
+      contextPercent,
+      lastTtftMs: liveTtftMs,
+      lastTokPerSec: liveTokPerSec,
+      isStreaming: true,
+      sessionTurns: Math.max(turnCount, state.sessionTurns),
+      ...(banner ? { rateLimitedMessage: banner } : {}),
+    });
+  } else {
+    updateState({
+      lastTtftMs: liveTtftMs,
+      lastTokPerSec: liveTokPerSec,
+      isStreaming: true,
+    });
+  }
 
   // Determine completion
   const stopSettled =
@@ -678,6 +698,7 @@ export function noteGeTurnSubmitted(): void {
     toolErrors,
     toolNames,
     rateLimited: false,
+    lastHeavyScanAt: 0,
   };
 
   updateState({

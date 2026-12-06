@@ -286,6 +286,8 @@ export class McpAggregator {
   private readonly servers = new Map<string, ManagedServerEntry>();
   private generationCounter = 0;
   private opChain: Promise<void> = Promise.resolve();
+  private cachedToolList: AggregatedToolEntry[] | null = null;
+  private cachedToolIndex: Map<string, { entry: ManagedServerEntry; rawName: string }> | null = null;
 
   constructor(options: McpAggregatorOptions = {}) {
     this.connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
@@ -298,7 +300,37 @@ export class McpAggregator {
     this.logFn?.(`[McpAggregator] ${msg}`);
   }
 
+  private invalidateToolCaches(): void {
+    this.cachedToolList = null;
+    this.cachedToolIndex = null;
+  }
+
+  private ensureToolCaches(): {
+    list: AggregatedToolEntry[];
+    index: Map<string, { entry: ManagedServerEntry; rawName: string }>;
+  } {
+    if (this.cachedToolList && this.cachedToolIndex) {
+      return { list: this.cachedToolList, index: this.cachedToolIndex };
+    }
+    const list: AggregatedToolEntry[] = [];
+    const index = new Map<string, { entry: ManagedServerEntry; rawName: string }>();
+    for (const entry of this.servers.values()) {
+      if (entry.status.status !== 'connected') continue;
+      for (const [namespacedName, item] of entry.tools.entries()) {
+        list.push(item.schema);
+        if (!index.has(namespacedName)) {
+          index.set(namespacedName, { entry, rawName: item.rawName });
+        }
+      }
+    }
+    list.sort((a, b) => a.name.localeCompare(b.name));
+    this.cachedToolList = list;
+    this.cachedToolIndex = index;
+    return { list, index };
+  }
+
   private notifyChange(): void {
+    this.invalidateToolCaches();
     try {
       this.onChangeFn?.();
     } catch {
@@ -545,41 +577,20 @@ export class McpAggregator {
   }
 
   public listAggregatedTools(): AggregatedToolEntry[] {
-    const out: AggregatedToolEntry[] = [];
-    for (const entry of this.servers.values()) {
-      if (entry.status.status !== 'connected') continue;
-      for (const item of entry.tools.values()) {
-        out.push(item.schema);
-      }
-    }
-    out.sort((a, b) => a.name.localeCompare(b.name));
-    return out;
+    return this.ensureToolCaches().list;
   }
 
   public hasAggregatedTool(namespacedName: string): boolean {
-    for (const entry of this.servers.values()) {
-      if (entry.status.status === 'connected' && entry.tools.has(namespacedName)) {
-        return true;
-      }
-    }
-    return false;
+    return this.ensureToolCaches().index.has(namespacedName);
   }
 
   public async callAggregatedTool(
     namespacedName: string,
     args: Record<string, unknown>,
   ): Promise<AggregatedCallResult> {
-    let targetEntry: ManagedServerEntry | null = null;
-    let rawToolName: string | null = null;
-
-    for (const entry of this.servers.values()) {
-      const hit = entry.tools.get(namespacedName);
-      if (hit) {
-        targetEntry = entry;
-        rawToolName = hit.rawName;
-        break;
-      }
-    }
+    const hit = this.ensureToolCaches().index.get(namespacedName);
+    const targetEntry = hit?.entry ?? null;
+    const rawToolName = hit?.rawName ?? null;
 
     if (!targetEntry || !rawToolName || !targetEntry.client || targetEntry.status.status !== 'connected') {
       return {
