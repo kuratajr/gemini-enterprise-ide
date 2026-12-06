@@ -4,8 +4,11 @@ import {
   querySelectorAllDeep,
   querySelectorDeep,
 } from '../utils/shadowDomTraversal';
+import { registerSpaRouteListener } from '../render_prescript/src/provenance/spaNavigation';
 
 export interface LiveSessionTelemetry {
+  accountId: string;
+  accountLabel: string;
   model: string;
   contextPercent: number;       // 0..100 (local estimate)
   estContextTokens: number;
@@ -20,6 +23,8 @@ export interface LiveSessionTelemetry {
 export interface UsageEventRecord {
   id: string;
   ts: number;
+  accountId: string;
+  accountLabel: string;
   model: string;
   sessionId: string;
   estInTokens: number;
@@ -37,6 +42,8 @@ export interface UsageEventRecord {
 interface ActiveTurnTracker {
   id: string;
   submittedAt: number;
+  accountId: string;
+  accountLabel: string;
   model: string;
   sessionId: string;
   estInTokens: number;
@@ -65,6 +72,8 @@ const RATE_LIMIT_RE = /limit|quota|too many requests|try again later|giới hạ
 const RATE_LIMIT_SELECTOR = 'mwc-snackbar, .error-banner, [role="alert"]';
 const MODEL_LABEL_SELECTOR = 'md-text-button#model-selector-menu-anchor .model-selector-label';
 const MODEL_BUTTON_SELECTOR = 'md-text-button#model-selector-menu-anchor';
+const ACCOUNT_TRIGGER_SELECTOR = 'button.account-trigger';
+const ACCOUNT_BADGE_SUFFIX_RE = /\s*(?:\bBusiness\b|\bEnterprise\b)\s*$/i;
 const STOP_BUTTON_SELECTOR = '.send-button.stop';
 const COMPOSER_SELECTOR = 'div.ProseMirror[contenteditable="true"], div.ProseMirror';
 
@@ -80,11 +89,16 @@ const listeners = new Set<(state: LiveSessionTelemetry) => void>();
 let running = false;
 let activePollTimer: ReturnType<typeof setInterval> | null = null;
 let idlePollTimer: ReturnType<typeof setInterval> | null = null;
+let unsubSpaRoute: (() => void) | null = null;
 let activeTurn: ActiveTurnTracker | null = null;
 let lastConcreteSessionId: string | null = null;
+let lastNotifiedAccountId: string | null = null;
+let lastNotifiedAccountLabel: string | null = null;
 let pendingToolEvents: Array<{ toolName: string; ok: boolean }> = [];
 
 let state: LiveSessionTelemetry = {
+  accountId: 'default',
+  accountLabel: 'Current Account',
   model: 'Auto',
   contextPercent: 0,
   estContextTokens: 0,
@@ -132,6 +146,81 @@ function extractSessionIdFromLocation(): { sessionId: string; isConcrete: boolea
     return { sessionId: `cid:${cidMatch[1]}`, isConcrete: false };
   }
   return { sessionId: 'landing', isConcrete: false };
+}
+
+function readAccountTriggerLabel(): string {
+  const trigger = querySelectorDeep<HTMLElement>(ACCOUNT_TRIGGER_SELECTOR);
+  if (!trigger) return '';
+
+  const ariaLabel = (trigger.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+  if (ariaLabel) {
+    return ariaLabel;
+  }
+
+  const rawText = (trigger.textContent || '').replace(/\s+/g, ' ').trim();
+  return rawText.replace(ACCOUNT_BADGE_SUFFIX_RE, '').trim();
+}
+
+export function detectActiveAccount(): { accountId: string; accountLabel: string } {
+  if (!isBrowser()) {
+    return { accountId: 'default', accountLabel: 'Current Account' };
+  }
+
+  let csesidx = '';
+  try {
+    csesidx = (new URLSearchParams(location.search || '').get('csesidx') || '').trim();
+  } catch {
+    csesidx = '';
+  }
+
+  const cleanLabel = readAccountTriggerLabel();
+  const accountId = csesidx
+    ? `csesidx:${csesidx}`
+    : cleanLabel
+      ? `name:${cleanLabel.toLowerCase()}`
+      : 'default';
+  const accountLabel = cleanLabel || (csesidx ? `Account #${csesidx}` : 'Current Account');
+
+  return { accountId, accountLabel };
+}
+
+function sendActiveAccount(accountId: string, accountLabel: string): void {
+  try {
+    if (typeof chrome !== 'undefined' && chrome.runtime?.id && chrome.runtime?.sendMessage) {
+      const maybePromise = chrome.runtime.sendMessage({
+        type: 'mcp:usage-set-active-account',
+        accountId,
+        accountLabel,
+      });
+      if (maybePromise && typeof (maybePromise as Promise<unknown>).catch === 'function') {
+        (maybePromise as Promise<unknown>).catch(() => undefined);
+      }
+    }
+  } catch {
+    // ignore invalidated extension context
+  }
+}
+
+function syncActiveAccount(forceInitialNotify = false): { accountId: string; accountLabel: string } {
+  const detected = detectActiveAccount();
+  const changed = detected.accountId !== state.accountId || detected.accountLabel !== state.accountLabel;
+  const needsNotify =
+    detected.accountId !== lastNotifiedAccountId || detected.accountLabel !== lastNotifiedAccountLabel;
+
+  if (changed) {
+    updateState({
+      accountId: detected.accountId,
+      accountLabel: detected.accountLabel,
+    });
+  }
+
+  if (needsNotify && (detected.accountId !== 'default' || forceInitialNotify)) {
+    lastNotifiedAccountId = detected.accountId;
+    lastNotifiedAccountLabel = detected.accountLabel;
+    sendActiveAccount(detected.accountId, detected.accountLabel);
+  }
+
+  return detected;
 }
 
 function detectActiveModel(): string {
@@ -305,6 +394,7 @@ function checkSessionSwitch(): void {
 function refreshIdleSnapshot(): void {
   if (!isBrowser() || !isGeminiBusinessHost()) return;
   checkSessionSwitch();
+  syncActiveAccount(false);
 
   const model = detectActiveModel();
   const maxContextTokens = resolveMaxContextTokens(model);
@@ -365,10 +455,18 @@ function finalizeActiveTurn(completedAt: number): void {
   const { estContextTokens, turnCount } = measureConversationContext();
   const contextPercent = computeContextPercent(estContextTokens, maxContextTokens);
   const { sessionId } = extractSessionIdFromLocation();
+  const detectedAccount = syncActiveAccount(false);
+  const accountId = detectedAccount.accountId !== 'default' ? detectedAccount.accountId : turn.accountId;
+  const accountLabel =
+    detectedAccount.accountId !== 'default' && detectedAccount.accountLabel !== 'Current Account'
+      ? detectedAccount.accountLabel
+      : turn.accountLabel;
 
   const record: UsageEventRecord = {
     id: turn.id,
     ts: completedAt,
+    accountId,
+    accountLabel,
     model: latestModel,
     sessionId: sessionId !== 'landing' ? sessionId : turn.sessionId,
     estInTokens: turn.estInTokens,
@@ -503,8 +601,17 @@ export function startGeTelemetry(): void {
   const { sessionId, isConcrete } = extractSessionIdFromLocation();
   lastConcreteSessionId = isConcrete ? sessionId : null;
 
+  syncActiveAccount(true);
   refreshIdleSnapshot();
   idlePollTimer = setInterval(refreshIdleSnapshot, IDLE_POLL_INTERVAL_MS);
+
+  if (!unsubSpaRoute) {
+    unsubSpaRoute = registerSpaRouteListener(() => {
+      if (!running) return;
+      checkSessionSwitch();
+      syncActiveAccount(false);
+    });
+  }
 }
 
 export function stopGeTelemetry(): void {
@@ -514,7 +621,13 @@ export function stopGeTelemetry(): void {
     clearInterval(idlePollTimer);
     idlePollTimer = null;
   }
+  if (unsubSpaRoute) {
+    unsubSpaRoute();
+    unsubSpaRoute = null;
+  }
   activeTurn = null;
+  lastNotifiedAccountId = null;
+  lastNotifiedAccountLabel = null;
   pendingToolEvents = [];
 }
 
@@ -530,6 +643,7 @@ export function noteGeTurnSubmitted(): void {
   }
 
   const now = Date.now();
+  const { accountId, accountLabel } = syncActiveAccount(false);
   const model = detectActiveModel();
   const { sessionId } = extractSessionIdFromLocation();
   const estInTokens = measureDraftInputTokens();
@@ -548,6 +662,8 @@ export function noteGeTurnSubmitted(): void {
   activeTurn = {
     id: `ge-${now}-${Math.random().toString(36).slice(2, 8)}`,
     submittedAt: now,
+    accountId,
+    accountLabel,
     model,
     sessionId,
     estInTokens,

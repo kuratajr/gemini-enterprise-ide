@@ -26,7 +26,7 @@ import { browserBridgeStorage } from '@extension/storage';
 import { initCaptureFlow, handleContentReady } from './browser-tools/capture';
 import { handleCustomInstructionsMutation } from './custom-instructions';
 import { CUSTOM_INSTRUCTIONS_MUTATION_MESSAGE } from '@extension/shared/lib/custom-instructions';
-import { getUsageStoreData, recordUsageEvent, setUsageSoftCaps, clearUsageHistory } from './usage-store';
+import { getUsageStoreData, recordUsageEvent, setActiveAccount, setUsageSoftCaps, clearUsageHistory } from './usage-store';
 import {
   initSwarmTools,
   getSwarmTools,
@@ -819,16 +819,27 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
+  if (message.type === 'mcp:usage-set-active-account') {
+    const accountId = message.accountId ?? message.payload?.accountId;
+    const accountLabel = message.accountLabel ?? message.payload?.accountLabel;
+    setActiveAccount(String(accountId ?? ''), accountLabel != null ? String(accountLabel) : undefined)
+      .then(data => sendResponse({ ok: true, data }))
+      .catch(e => sendResponse({ ok: false, error: e instanceof Error ? e.message : String(e) }));
+    return true;
+  }
+
   if (message.type === 'mcp:usage-set-caps') {
     const softCaps = message.softCaps ?? message.payload?.softCaps ?? {};
-    setUsageSoftCaps(softCaps)
+    const accountId = message.accountId ?? message.payload?.accountId;
+    setUsageSoftCaps(softCaps, typeof accountId === 'string' ? accountId : undefined)
       .then(data => sendResponse({ ok: true, data }))
       .catch(e => sendResponse({ ok: false, error: e instanceof Error ? e.message : String(e) }));
     return true;
   }
 
   if (message.type === 'mcp:usage-clear') {
-    clearUsageHistory()
+    const accountId = message.accountId ?? message.payload?.accountId;
+    clearUsageHistory(typeof accountId === 'string' ? accountId : undefined)
       .then(data => sendResponse({ ok: true, data }))
       .catch(e => sendResponse({ ok: false, error: e instanceof Error ? e.message : String(e) }));
     return true;

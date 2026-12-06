@@ -28,8 +28,28 @@ import {
 
 export const FLOATING_ORB_POS_KEY = 'mcp_floating_orb_pos';
 
+interface UsageAccountInfo {
+  id: string;
+  label: string;
+  lastSeenAt: number;
+}
+
+interface UsageModelSoftCap {
+  fiveHourLimit?: number;
+  hourlyLimit?: number;
+  dailyLimit?: number;
+}
+
+interface UsageRateLimitMark {
+  ts: number;
+  message: string;
+  turnsIn5hAtLimit: number;
+}
+
 interface UsageSummaryEvent {
   ts: number;
+  accountId?: string;
+  accountLabel?: string;
   model: string;
   estInTokens: number;
   estOutTokens: number;
@@ -39,7 +59,12 @@ interface UsageSummaryEvent {
 }
 
 interface UsageSummaryPayload {
+  activeAccountId?: string | null;
+  accounts?: Record<string, UsageAccountInfo>;
   events?: UsageSummaryEvent[];
+  softCaps?: Record<string, UsageModelSoftCap>;
+  softCapsByAccount?: Record<string, Record<string, UsageModelSoftCap>>;
+  lastRateLimitByAccountModel?: Record<string, UsageRateLimitMark>;
 }
 
 interface SwarmWorkerSummary {
@@ -601,37 +626,101 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
     }
   }, []);
 
-  const todayModelStats = useMemo(() => {
-    const events = usageSummary?.events;
-    if (!Array.isArray(events) || events.length === 0) {
-      return { totalTurns: 0, totalTokens: 0, byModel: [] as Array<{ model: string; turns: number; tokens: number }> };
+  const activeAccountId = useMemo(() => {
+    const liveId = liveTelemetry.accountId;
+    if (liveId && liveId !== 'default') return liveId;
+    if (usageSummary?.activeAccountId) return usageSummary.activeAccountId;
+    return liveId || null;
+  }, [liveTelemetry.accountId, usageSummary?.activeAccountId]);
+
+  const activeAccountLabel = useMemo(() => {
+    const liveLabel = liveTelemetry.accountLabel;
+    if (liveLabel && liveLabel !== 'Current Account') return liveLabel;
+    if (activeAccountId && usageSummary?.accounts?.[activeAccountId]?.label) {
+      return usageSummary.accounts[activeAccountId].label;
     }
-    const startOfToday = new Date();
+    return liveLabel || 'Account hiện tại';
+  }, [liveTelemetry.accountLabel, activeAccountId, usageSummary?.accounts]);
+
+  const accountUsageStats = useMemo(() => {
+    const events = usageSummary?.events;
+    if (!activeAccountId || !Array.isArray(events) || events.length === 0) {
+      return {
+        totalTurns5h: 0,
+        totalTurnsToday: 0,
+        totalTokensToday: 0,
+        byModel: [] as Array<{
+          model: string;
+          turns5h: number;
+          turnsToday: number;
+          tokensToday: number;
+          effectiveLimit5h: number | null;
+          limitSource: 'cap' | 'observed' | null;
+          percent5h: number | null;
+        }>,
+      };
+    }
+
+    const now = Date.now();
+    const cutoff5h = now - 5 * 3600 * 1000;
+    const startOfToday = new Date(now);
     startOfToday.setHours(0, 0, 0, 0);
-    const cutoff = startOfToday.getTime();
-    const map = new Map<string, { turns: number; tokens: number }>();
-    let totalTurns = 0;
-    let totalTokens = 0;
+    const cutoffToday = startOfToday.getTime();
+
+    const map = new Map<string, { turns5h: number; turnsToday: number; tokensToday: number }>();
+    let totalTurns5h = 0;
+    let totalTurnsToday = 0;
+    let totalTokensToday = 0;
 
     for (const ev of events) {
-      if (!ev || typeof ev.ts !== 'number' || ev.ts < cutoff) continue;
+      if (!ev || typeof ev.ts !== 'number') continue;
+      // Strictly isolate to the currently signed-in account — NEVER sum across accounts.
+      if ((ev.accountId || 'legacy') !== activeAccountId) continue;
+      const in5h = ev.ts >= cutoff5h;
+      const inToday = ev.ts >= cutoffToday;
+      if (!in5h && !inToday) continue;
+
       const modelName = ev.model || 'Auto';
       const tokens = Math.max(0, Number(ev.estInTokens || 0)) + Math.max(0, Number(ev.estOutTokens || 0));
-      const cur = map.get(modelName) ?? { turns: 0, tokens: 0 };
-      cur.turns += 1;
-      cur.tokens += tokens;
+      const cur = map.get(modelName) ?? { turns5h: 0, turnsToday: 0, tokensToday: 0 };
+      if (in5h) {
+        cur.turns5h += 1;
+        totalTurns5h += 1;
+      }
+      if (inToday) {
+        cur.turnsToday += 1;
+        cur.tokensToday += tokens;
+        totalTurnsToday += 1;
+        totalTokensToday += tokens;
+      }
       map.set(modelName, cur);
-      totalTurns += 1;
-      totalTokens += tokens;
     }
 
+    const accountCaps = usageSummary?.softCapsByAccount?.[activeAccountId] ?? {};
+    const rlByAccModel = usageSummary?.lastRateLimitByAccountModel ?? {};
+
     const byModel = Array.from(map.entries())
-      .map(([model, vals]) => ({ model, ...vals }))
-      .sort((a, b) => b.turns - a.turns || b.tokens - a.tokens)
+      .map(([model, vals]) => {
+        const capVal = accountCaps[model]?.fiveHourLimit;
+        const rlVal = rlByAccModel[`${activeAccountId}::${model}`]?.turnsIn5hAtLimit;
+        let effectiveLimit5h: number | null = null;
+        let limitSource: 'cap' | 'observed' | null = null;
+        if (typeof capVal === 'number' && Number.isFinite(capVal) && capVal > 0) {
+          effectiveLimit5h = capVal;
+          limitSource = 'cap';
+        } else if (typeof rlVal === 'number' && Number.isFinite(rlVal) && rlVal > 0) {
+          effectiveLimit5h = rlVal;
+          limitSource = 'observed';
+        }
+        const percent5h =
+          effectiveLimit5h !== null ? Math.min(100, Math.round((vals.turns5h / effectiveLimit5h) * 100)) : null;
+        return { model, ...vals, effectiveLimit5h, limitSource, percent5h };
+      })
+      .sort((a, b) => b.turns5h - a.turns5h || b.turnsToday - a.turnsToday || b.tokensToday - a.tokensToday)
       .slice(0, 4);
 
-    return { totalTurns, totalTokens, byModel };
-  }, [usageSummary]);
+    return { totalTurns5h, totalTurnsToday, totalTokensToday, byModel };
+  }, [usageSummary, activeAccountId]);
 
   // Persist orb position to chrome.storage.local after a drag
   const persistOrbPos = useCallback((pos: OrbPos) => {
@@ -1153,6 +1242,15 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
 
               <div className={cn('mcp-floating-tab-scroll', { hidden: activeTab !== 'stats' })}>
                 <div className="py-1 space-y-2.5">
+                  {/* Active Signed-In Account Scope Chip */}
+                  <div className="stats-account-bar" title={activeAccountId || activeAccountLabel}>
+                    <span className="stats-account-name">
+                      <span aria-hidden="true">👤</span>
+                      <span className="truncate">{activeAccountLabel}</span>
+                    </span>
+                    <span className="stats-chip muted">Riêng account này</span>
+                  </div>
+
                   {/* Live Session Telemetry */}
                   <div className="sidebar-glass-card space-y-2">
                     <div className="flex items-center justify-between gap-2">
@@ -1230,36 +1328,58 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
                     )}
                   </div>
 
-                  {/* Today's Per-Model Breakdown & Swarm Workers */}
+                  {/* Per-Account 5h & Today Breakdown + Swarm Workers */}
                   <div className="sidebar-glass-card space-y-2">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
-                        Hôm nay · {todayModelStats.totalTurns} lượt
+                        5h: {accountUsageStats.totalTurns5h} · Hôm nay: {accountUsageStats.totalTurnsToday}
                       </span>
                       <span className={cn('stats-chip', activeSwarmWorkers > 0 ? 'streaming' : 'muted')}>
                         Swarm: {activeSwarmWorkers > 0 ? `${activeSwarmWorkers} đang chạy` : `${totalSwarmWorkers} tab`}
                       </span>
                     </div>
 
-                    {todayModelStats.byModel.length > 0 ? (
+                    {accountUsageStats.byModel.length > 0 ? (
                       <div className="space-y-1.5">
-                        {todayModelStats.byModel.map(row => {
-                          const share =
-                            todayModelStats.totalTurns > 0
-                              ? Math.max(8, Math.round((row.turns / todayModelStats.totalTurns) * 100))
-                              : 0;
+                        {accountUsageStats.byModel.map(row => {
+                          const barWidth =
+                            row.percent5h !== null
+                              ? Math.max(4, row.percent5h)
+                              : accountUsageStats.totalTurnsToday > 0
+                                ? Math.max(8, Math.round((row.turnsToday / accountUsageStats.totalTurnsToday) * 100))
+                                : Math.max(8, Math.round((row.turns5h / Math.max(1, accountUsageStats.totalTurns5h)) * 100));
+                          const barTone =
+                            row.percent5h !== null
+                              ? row.percent5h >= 90
+                                ? 'danger'
+                                : row.percent5h >= 70
+                                  ? 'warn'
+                                  : 'ok'
+                              : '';
+                          const limitLabel =
+                            row.effectiveLimit5h !== null
+                              ? `/${row.effectiveLimit5h}${row.limitSource === 'observed' ? '*' : ''}`
+                              : '';
+                          const rowTitle =
+                            row.effectiveLimit5h !== null
+                              ? `${row.model}: ${row.turns5h}/${row.effectiveLimit5h} lượt trong 5h (${row.limitSource === 'cap' ? 'Soft Cap' : 'trần thực tế ghi nhận'}) · Hôm nay: ${row.turnsToday} lượt (~${formatCompactTokens(row.tokensToday)} tok)`
+                              : `${row.model}: 5h ${row.turns5h} lượt · Hôm nay ${row.turnsToday} lượt (~${formatCompactTokens(row.tokensToday)} tok)`;
                           return (
-                            <div key={row.model} className="space-y-0.5">
+                            <div key={row.model} className="space-y-0.5" title={rowTitle}>
                               <div className="flex items-center justify-between gap-2 text-[11px]">
                                 <span className="truncate font-medium text-slate-700 dark:text-slate-200">
                                   {row.model}
                                 </span>
                                 <span className="shrink-0 tabular-nums text-slate-500 dark:text-slate-400">
-                                  {row.turns} lượt · ~{formatCompactTokens(row.tokens)}
+                                  5h: {row.turns5h}
+                                  {limitLabel} · Hôm nay: {row.turnsToday}
                                 </span>
                               </div>
                               <div className="stats-mini-bar-track">
-                                <div className="stats-mini-bar-fill" style={{ width: `${share}%` }} />
+                                <div
+                                  className={cn('stats-mini-bar-fill', barTone)}
+                                  style={{ width: `${barWidth}%` }}
+                                />
                               </div>
                             </div>
                           );
@@ -1267,12 +1387,12 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
                       </div>
                     ) : (
                       <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                        Chưa có lượt chat nào được ghi hôm nay.
+                        Chưa có lượt chat nào của tài khoản này trong 5h / hôm nay.
                       </p>
                     )}
 
                     <p className="text-[10px] text-slate-400 dark:text-slate-500">
-                      Đo cục bộ từ phiên làm việc (không có API quota chính thức).
+                      Đo riêng cho tài khoản đang đăng nhập (không cộng dồn tài khoản khác).
                     </p>
                   </div>
 

@@ -35,13 +35,21 @@
             <div class="brand-row">
               <h1 class="brand-title">Supper Assistant GE</h1>
               <span class="brand-tag">Powertools Dashboard</span>
-              <span id="ext-version-badge" class="version-pill">v0.3.0</span>
+              <span id="ext-version-badge" class="version-pill">v0.3.1</span>
             </div>
-            <p class="brand-subtitle">Giám sát hiệu năng cục bộ, nhật ký Tool, VS Code MCP Hub &amp; Multi-Tab Swarm</p>
+            <p class="brand-subtitle">Giám sát hiệu năng tách riêng theo tài khoản, nhật ký Tool, VS Code MCP Hub &amp; Multi-Tab Swarm</p>
           </div>
         </div>
 
         <div class="topbar-actions">
+          <div id="account-switcher" class="account-switcher" title="Số liệu tách riêng hoàn toàn theo từng tài khoản, không cộng dồn">
+            <svg class="account-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2" />
+              <circle cx="12" cy="7" r="4" />
+            </svg>
+            <span id="account-badge" class="account-badge">Account hiện tại</span>
+            <select id="account-selector" class="account-select" aria-label="Chọn tài khoản hiển thị"></select>
+          </div>
           <div id="global-hub-pill" class="status-pill status-neutral" role="status" aria-live="polite">
             <span class="status-dot" aria-hidden="true"></span>
             <span id="global-hub-text">Hub: Đang kiểm tra…</span>
@@ -87,7 +95,7 @@
               <path d="M12 16v-4" />
               <path d="M12 8h.01" />
             </svg>
-            <span>Đo cục bộ từ phiên làm việc (Google không cung cấp API quota chính thức cho business.gemini.google).</span>
+            <span>Đo cục bộ tách riêng theo từng tài khoản đang chọn — không cộng dồn giữa các account (Google không cung cấp API quota chính thức cho business.gemini.google).</span>
           </div>
 
           <div class="kpi-grid">
@@ -170,8 +178,8 @@
           <article class="glass-panel section-card">
             <div class="section-header">
               <div>
-                <h2 class="section-title">Sức khỏe Model &amp; Soft Cap cục bộ</h2>
-                <p class="section-subtitle">Theo dõi số lượt theo giờ/ngày, trạng thái Cooldown khi gặp giới hạn và đặt ngưỡng cảnh báo mềm</p>
+                <h2 class="section-title">Sức khỏe Model &amp; Soft Cap theo tài khoản</h2>
+                <p class="section-subtitle">Theo dõi cửa sổ 5 giờ &amp; hôm nay, trần thực tế khi chạm giới hạn và ngưỡng cảnh báo mềm riêng của tài khoản đang chọn</p>
               </div>
             </div>
 
@@ -180,10 +188,10 @@
                 <thead>
                   <tr>
                     <th>Model</th>
-                    <th>1 giờ qua / Soft Cap</th>
-                    <th>Hôm nay / Soft Cap</th>
-                    <th>Trạng thái &amp; Cooldown</th>
-                    <th>Chỉnh nhanh Soft Cap (Giờ / Ngày)</th>
+                    <th>5 giờ qua / Soft Cap 5h</th>
+                    <th>Hôm nay / Soft Cap ngày</th>
+                    <th>Trần thực tế &amp; Cooldown</th>
+                    <th>Chỉnh nhanh Soft Cap (5h / Ngày)</th>
                   </tr>
                 </thead>
                 <tbody id="model-health-tbody"></tbody>
@@ -192,7 +200,7 @@
 
             <form id="add-soft-cap-form" class="add-cap-form">
               <input id="new-cap-model" type="text" class="field-input" placeholder="Tên model (vd: Gemini 3.1 Pro, Auto)" autocomplete="off" />
-              <input id="new-cap-hourly" type="number" min="1" step="1" class="field-input field-num" placeholder="Cap / giờ" />
+              <input id="new-cap-five-hour" type="number" min="1" step="1" class="field-input field-num" placeholder="Cap / 5 giờ" />
               <input id="new-cap-daily" type="number" min="1" step="1" class="field-input field-num" placeholder="Cap / ngày" />
               <button type="submit" class="btn btn-gold">Thêm / Lưu Soft Cap</button>
             </form>
@@ -209,7 +217,7 @@
               </div>
               <div class="header-btn-group">
                 <button id="export-logs-btn" type="button" class="btn btn-ghost">Export JSON</button>
-                <button id="clear-logs-btn" type="button" class="btn btn-danger-soft">Xoá lịch sử</button>
+                <button id="clear-logs-btn" type="button" class="btn btn-danger-soft">Xoá lịch sử account này</button>
               </div>
             </div>
 

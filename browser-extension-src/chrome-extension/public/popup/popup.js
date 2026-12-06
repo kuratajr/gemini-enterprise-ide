@@ -33,7 +33,7 @@
     openOptionsBtn: document.getElementById('open-options-btn'),
   };
 
-  /** @type {{ supported: boolean, host: string, sidebarVisible: boolean, displayMode: 'always' | 'on-click', autoLaunchVsCode: boolean, serverStatus: string, enabledTools: number, totalTools: number, todayTurns: number, activeModel: string }} */
+  /** @type {{ supported: boolean, host: string, sidebarVisible: boolean, displayMode: 'always' | 'on-click', autoLaunchVsCode: boolean, serverStatus: string, enabledTools: number, totalTools: number, accountLabel: string, turns5h: number, todayTurns: number }} */
   let state = {
     supported: false,
     host: '',
@@ -43,8 +43,9 @@
     serverStatus: 'standby',
     enabledTools: 0,
     totalTools: 0,
+    accountLabel: 'Account hiện tại',
+    turns5h: 0,
     todayTurns: 0,
-    activeModel: 'Auto',
   };
 
   /** @type {number | null} */
@@ -60,33 +61,60 @@
   }
 
   function summarizeUsageStore(raw) {
+    const accounts = raw && typeof raw.accounts === 'object' && raw.accounts !== null ? raw.accounts : {};
+    let targetAccountId = typeof raw?.activeAccountId === 'string' && raw.activeAccountId ? raw.activeAccountId : null;
+
+    // Fallback to most recently seen non-legacy account only (never sum across accounts).
+    if (!targetAccountId) {
+      let bestTs = -1;
+      for (const acc of Object.values(accounts)) {
+        if (!acc || typeof acc.id !== 'string' || acc.id === 'legacy') continue;
+        const seen = typeof acc.lastSeenAt === 'number' ? acc.lastSeenAt : 0;
+        if (seen >= bestTs) {
+          bestTs = seen;
+          targetAccountId = acc.id;
+        }
+      }
+    }
+
+    if (!targetAccountId) {
+      return { accountLabel: 'Account hiện tại', turns5h: 0, todayTurns: 0 };
+    }
+
+    const accountLabel =
+      (typeof accounts[targetAccountId]?.label === 'string' && accounts[targetAccountId].label.trim()) ||
+      'Account hiện tại';
+
     const events = Array.isArray(raw?.events) ? raw.events : [];
-    const startOfToday = new Date();
+    const now = Date.now();
+    const cutoff5h = now - 5 * 3600 * 1000;
+    const startOfToday = new Date(now);
     startOfToday.setHours(0, 0, 0, 0);
-    const cutoff = startOfToday.getTime();
+    const cutoffToday = startOfToday.getTime();
+    let turns5h = 0;
     let todayTurns = 0;
-    let latestModel = 'Auto';
-    let latestTs = -1;
 
     for (let i = 0; i < events.length; i++) {
       const ev = events[i];
       if (!ev || typeof ev.ts !== 'number') continue;
-      if (ev.ts >= cutoff) {
-        todayTurns++;
-      }
-      if (ev.ts >= latestTs && typeof ev.model === 'string' && ev.model.trim()) {
-        latestTs = ev.ts;
-        latestModel = ev.model.trim();
-      }
+      if ((ev.accountId || 'legacy') !== targetAccountId) continue;
+      if (ev.ts >= cutoff5h) turns5h++;
+      if (ev.ts >= cutoffToday) todayTurns++;
     }
 
-    return { todayTurns, activeModel: latestModel };
+    return { accountLabel, turns5h, todayTurns };
   }
 
   async function readStoredPreferences() {
     try {
       if (!chrome?.storage?.local) {
-        return { displayMode: 'on-click', autoLaunchVsCode: false, todayTurns: 0, activeModel: 'Auto' };
+        return {
+          displayMode: 'on-click',
+          autoLaunchVsCode: false,
+          accountLabel: 'Account hiện tại',
+          turns5h: 0,
+          todayTurns: 0,
+        };
       }
       const data = await chrome.storage.local.get([
         STORAGE_KEY_DISPLAY_MODE,
@@ -97,11 +125,18 @@
       return {
         displayMode: normalizeDisplayMode(data?.[STORAGE_KEY_DISPLAY_MODE]),
         autoLaunchVsCode: Boolean(data?.[STORAGE_KEY_AUTO_LAUNCH_VSCODE]),
+        accountLabel: usageSummary.accountLabel,
+        turns5h: usageSummary.turns5h,
         todayTurns: usageSummary.todayTurns,
-        activeModel: usageSummary.activeModel,
       };
     } catch {
-      return { displayMode: 'on-click', autoLaunchVsCode: false, todayTurns: 0, activeModel: 'Auto' };
+      return {
+        displayMode: 'on-click',
+        autoLaunchVsCode: false,
+        accountLabel: 'Account hiện tại',
+        turns5h: 0,
+        todayTurns: 0,
+      };
     }
   }
 
@@ -244,9 +279,9 @@
       els.autoLaunchVsCodeBtn.setAttribute('aria-checked', String(state.autoLaunchVsCode));
     }
 
-    // Powertools Dashboard live summary badge
+    // Powertools Dashboard per-account live summary badge
     if (els.dashboardUsageBadge) {
-      els.dashboardUsageBadge.textContent = `Hôm nay: ${state.todayTurns} lượt \u00b7 ${state.activeModel}`;
+      els.dashboardUsageBadge.textContent = `${state.accountLabel} \u00b7 5h: ${state.turns5h} \u00b7 Hôm nay: ${state.todayTurns}`;
     }
   }
 
@@ -254,8 +289,9 @@
     const prefs = await readStoredPreferences();
     state.displayMode = prefs.displayMode;
     state.autoLaunchVsCode = prefs.autoLaunchVsCode;
+    state.accountLabel = prefs.accountLabel;
+    state.turns5h = prefs.turns5h;
     state.todayTurns = prefs.todayTurns;
-    state.activeModel = prefs.activeModel;
 
     activeTabId = await queryActiveTabId();
     const response = await sendToActiveTab({ type: 'mcp:popup-get-state' });
@@ -263,8 +299,9 @@
       state.displayMode = prefs.displayMode;
     }
     state.autoLaunchVsCode = prefs.autoLaunchVsCode;
+    state.accountLabel = prefs.accountLabel;
+    state.turns5h = prefs.turns5h;
     state.todayTurns = prefs.todayTurns;
-    state.activeModel = prefs.activeModel;
     render();
   }
 
@@ -432,8 +469,9 @@
       }
       if (changes[STORAGE_KEY_USAGE]) {
         const usageSummary = summarizeUsageStore(changes[STORAGE_KEY_USAGE].newValue);
+        state.accountLabel = usageSummary.accountLabel;
+        state.turns5h = usageSummary.turns5h;
         state.todayTurns = usageSummary.todayTurns;
-        state.activeModel = usageSummary.activeModel;
         changed = true;
       }
       if (changed) {

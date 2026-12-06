@@ -4,6 +4,9 @@
   const DEFAULT_HEALTH_URL = 'http://localhost:3006/health';
   const USAGE_STORAGE_KEY = 'mcp_ge_usage_v1';
   const SWARM_STORAGE_KEY = 'mcp_ge_swarm_v1';
+  const LEGACY_ACCOUNT_ID = 'legacy';
+  const LEGACY_ACCOUNT_LABEL = 'Lịch sử trước v0.3.1';
+  const FIVE_HOURS_MS = 5 * 60 * 60 * 1000;
   const DONUT_COLORS = ['#34d399', '#d9b982', '#38bdf8', '#a78bfa', '#f59e0b', '#f87171'];
   const LOG_PAGE_SIZE = 100;
 
@@ -11,10 +14,16 @@
     activeTab: 'overview',
     usage: {
       version: 1,
+      activeAccountId: null,
+      accounts: {},
       events: [],
       softCaps: {},
+      softCapsByAccount: {},
       lastRateLimitByModel: {},
+      lastRateLimitByAccountModel: {},
     },
+    selectedAccountId: null,
+    lastObservedActiveAccountId: null,
     hub: {
       endpoint: DEFAULT_HEALTH_URL,
       online: false,
@@ -45,6 +54,8 @@
 
   const els = {
     extVersionBadge: document.getElementById('ext-version-badge'),
+    accountBadge: document.getElementById('account-badge'),
+    accountSelector: document.getElementById('account-selector'),
     globalHubPill: document.getElementById('global-hub-pill'),
     globalHubText: document.getElementById('global-hub-text'),
     globalSwarmPill: document.getElementById('global-swarm-pill'),
@@ -80,7 +91,7 @@
     modelHealthTbody: document.getElementById('model-health-tbody'),
     addSoftCapForm: document.getElementById('add-soft-cap-form'),
     newCapModel: document.getElementById('new-cap-model'),
-    newCapHourly: document.getElementById('new-cap-hourly'),
+    newCapFiveHour: document.getElementById('new-cap-five-hour'),
     newCapDaily: document.getElementById('new-cap-daily'),
 
     logsCountLabel: document.getElementById('logs-count-label'),
@@ -198,6 +209,14 @@
     return `${parts[2]}/${parts[1]}/${parts[0]}`;
   }
 
+  function sanitizeFilenameSegment(value) {
+    return String(value || 'account')
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 48) || 'account';
+  }
+
   async function sendRuntimeMessage(payload) {
     try {
       if (!chrome?.runtime?.sendMessage) {
@@ -234,18 +253,205 @@
     }
   }
 
+  function normalizeUsagePayload(raw) {
+    const obj = raw && typeof raw === 'object' ? raw : {};
+    return {
+      version: 1,
+      activeAccountId: typeof obj.activeAccountId === 'string' && obj.activeAccountId.trim() ? obj.activeAccountId.trim() : null,
+      accounts: obj.accounts && typeof obj.accounts === 'object' ? obj.accounts : {},
+      events: Array.isArray(obj.events) ? obj.events : [],
+      softCaps: obj.softCaps && typeof obj.softCaps === 'object' ? obj.softCaps : {},
+      softCapsByAccount: obj.softCapsByAccount && typeof obj.softCapsByAccount === 'object' ? obj.softCapsByAccount : {},
+      lastRateLimitByModel:
+        obj.lastRateLimitByModel && typeof obj.lastRateLimitByModel === 'object' ? obj.lastRateLimitByModel : {},
+      lastRateLimitByAccountModel:
+        obj.lastRateLimitByAccountModel && typeof obj.lastRateLimitByAccountModel === 'object'
+          ? obj.lastRateLimitByAccountModel
+          : {},
+    };
+  }
+
+  function getAvailableAccounts() {
+    const map = new Map();
+    const accountsObj = state.usage.accounts || {};
+
+    for (const [id, info] of Object.entries(accountsObj)) {
+      if (!id || !info) continue;
+      map.set(id, {
+        id,
+        label: info.label || (id === LEGACY_ACCOUNT_ID ? LEGACY_ACCOUNT_LABEL : id),
+        lastSeenAt: Number(info.lastSeenAt) || 0,
+      });
+    }
+
+    for (const evt of state.usage.events || []) {
+      const id = evt.accountId || LEGACY_ACCOUNT_ID;
+      const existing = map.get(id);
+      const ts = Number(evt.ts) || 0;
+      if (!existing) {
+        map.set(id, {
+          id,
+          label: evt.accountLabel || (id === LEGACY_ACCOUNT_ID ? LEGACY_ACCOUNT_LABEL : id),
+          lastSeenAt: ts,
+        });
+      } else if (ts > existing.lastSeenAt) {
+        existing.lastSeenAt = ts;
+      }
+    }
+
+    for (const id of Object.keys(state.usage.softCapsByAccount || {})) {
+      if (id && !map.has(id)) {
+        map.set(id, {
+          id,
+          label: id === LEGACY_ACCOUNT_ID ? LEGACY_ACCOUNT_LABEL : id,
+          lastSeenAt: 0,
+        });
+      }
+    }
+
+    for (const key of Object.keys(state.usage.lastRateLimitByAccountModel || {})) {
+      const sep = key.indexOf('::');
+      if (sep <= 0) continue;
+      const id = key.slice(0, sep);
+      if (id && !map.has(id)) {
+        map.set(id, {
+          id,
+          label: id === LEGACY_ACCOUNT_ID ? LEGACY_ACCOUNT_LABEL : id,
+          lastSeenAt: 0,
+        });
+      }
+    }
+
+    const activeId = state.usage.activeAccountId;
+    if (activeId && !map.has(activeId)) {
+      map.set(activeId, { id: activeId, label: activeId, lastSeenAt: Date.now() });
+    }
+
+    return Array.from(map.values()).sort((a, b) => {
+      if (a.id === activeId && b.id !== activeId) return -1;
+      if (b.id === activeId && a.id !== activeId) return 1;
+      const aLegacy = a.id === LEGACY_ACCOUNT_ID ? 1 : 0;
+      const bLegacy = b.id === LEGACY_ACCOUNT_ID ? 1 : 0;
+      if (aLegacy !== bLegacy) return aLegacy - bLegacy;
+      return b.lastSeenAt - a.lastSeenAt;
+    });
+  }
+
+  function syncSelectedAccount() {
+    const accounts = getAvailableAccounts();
+    const activeId = state.usage.activeAccountId;
+
+    if (activeId && activeId !== state.lastObservedActiveAccountId) {
+      state.lastObservedActiveAccountId = activeId;
+      state.selectedAccountId = activeId;
+      return accounts;
+    }
+
+    if (state.selectedAccountId && accounts.some(a => a.id === state.selectedAccountId)) {
+      return accounts;
+    }
+
+    if (activeId && accounts.some(a => a.id === activeId)) {
+      state.selectedAccountId = activeId;
+      return accounts;
+    }
+
+    const firstReal = accounts.find(a => a.id !== LEGACY_ACCOUNT_ID);
+    if (firstReal) {
+      state.selectedAccountId = firstReal.id;
+      return accounts;
+    }
+
+    state.selectedAccountId = accounts.length > 0 ? accounts[0].id : null;
+    return accounts;
+  }
+
+  function getSelectedAccountInfo() {
+    if (!state.selectedAccountId) return null;
+    const accounts = getAvailableAccounts();
+    return accounts.find(a => a.id === state.selectedAccountId) || {
+      id: state.selectedAccountId,
+      label: state.selectedAccountId,
+      lastSeenAt: 0,
+    };
+  }
+
+  /** Strict single-account event filter — NEVER combines multiple accounts. */
+  function getSelectedAccountEvents() {
+    if (!state.selectedAccountId) return [];
+    return (state.usage.events || []).filter(
+      evt => (evt.accountId || LEGACY_ACCOUNT_ID) === state.selectedAccountId,
+    );
+  }
+
+  function getSelectedAccountSoftCaps() {
+    if (!state.selectedAccountId) return {};
+    const scoped = state.usage.softCapsByAccount?.[state.selectedAccountId];
+    if (scoped && typeof scoped === 'object') return scoped;
+    if (state.selectedAccountId === LEGACY_ACCOUNT_ID) {
+      return state.usage.softCaps || {};
+    }
+    return {};
+  }
+
+  function getSelectedAccountRateLimits() {
+    const out = {};
+    if (!state.selectedAccountId) return out;
+    const prefix = `${state.selectedAccountId}::`;
+    for (const [key, mark] of Object.entries(state.usage.lastRateLimitByAccountModel || {})) {
+      if (!key.startsWith(prefix)) continue;
+      const model = key.slice(prefix.length);
+      if (model && mark) out[model] = mark;
+    }
+    return out;
+  }
+
+  function renderAccountSelector() {
+    if (!els.accountSelector || !els.accountBadge) return;
+    const accounts = syncSelectedAccount();
+
+    clearNode(els.accountSelector);
+    if (accounts.length === 0) {
+      const opt = el('option', '', 'Chưa phát hiện tài khoản');
+      opt.value = '';
+      opt.disabled = true;
+      opt.selected = true;
+      els.accountSelector.appendChild(opt);
+      els.accountSelector.disabled = true;
+      els.accountBadge.textContent = 'Chưa có phiên';
+      els.accountBadge.classList.remove('account-badge-secondary');
+      els.accountBadge.classList.add('account-badge-legacy');
+      return;
+    }
+
+    els.accountSelector.disabled = false;
+    for (const acc of accounts) {
+      const isCurrent = acc.id === state.usage.activeAccountId;
+      const suffix = isCurrent ? ' (hiện tại)' : acc.id === LEGACY_ACCOUNT_ID ? ' (cũ)' : '';
+      const opt = el('option', '', `${acc.label}${suffix}`);
+      opt.value = acc.id;
+      if (acc.id === state.selectedAccountId) {
+        opt.selected = true;
+      }
+      els.accountSelector.appendChild(opt);
+    }
+
+    els.accountBadge.classList.remove('account-badge-secondary', 'account-badge-legacy');
+    if (state.selectedAccountId === LEGACY_ACCOUNT_ID) {
+      els.accountBadge.textContent = 'Lịch sử cũ';
+      els.accountBadge.classList.add('account-badge-legacy');
+    } else if (state.selectedAccountId === state.usage.activeAccountId) {
+      els.accountBadge.textContent = 'Account hiện tại';
+    } else {
+      els.accountBadge.textContent = 'Đang xem';
+      els.accountBadge.classList.add('account-badge-secondary');
+    }
+  }
+
   async function loadUsageData() {
     const res = await sendRuntimeMessage({ type: 'mcp:usage-get-summary' });
     if (res && res.ok && res.data) {
-      state.usage = {
-        version: 1,
-        events: Array.isArray(res.data.events) ? res.data.events : [],
-        softCaps: res.data.softCaps && typeof res.data.softCaps === 'object' ? res.data.softCaps : {},
-        lastRateLimitByModel:
-          res.data.lastRateLimitByModel && typeof res.data.lastRateLimitByModel === 'object'
-            ? res.data.lastRateLimitByModel
-            : {},
-      };
+      state.usage = normalizeUsagePayload(res.data);
     }
     renderUsageViews();
   }
@@ -345,25 +551,34 @@
   }
 
   function renderUsageViews() {
-    const events = state.usage.events;
+    renderAccountSelector();
+    const accountEvents = getSelectedAccountEvents();
     if (els.tabBadgeLogs) {
-      els.tabBadgeLogs.textContent = String(events.length);
+      els.tabBadgeLogs.textContent = String(accountEvents.length);
     }
-    renderKpis(events);
-    renderHeatmap(events);
-    renderModelDistribution(events);
-    renderModelHealthTable(events);
-    syncLogModelFilterOptions(events);
-    renderLogsTable(events);
+    if (els.clearLogsBtn) {
+      els.clearLogsBtn.disabled = !state.selectedAccountId || accountEvents.length === 0;
+    }
+    if (els.exportLogsBtn) {
+      els.exportLogsBtn.disabled = !state.selectedAccountId;
+    }
+    renderKpis(accountEvents);
+    renderHeatmap(accountEvents);
+    renderModelDistribution(accountEvents);
+    renderModelHealthTable(accountEvents);
+    syncLogModelFilterOptions(accountEvents);
+    renderLogsTable(accountEvents);
   }
 
   function renderKpis(events) {
     const now = Date.now();
     const sevenDaysAgo = now - 7 * 24 * 60 * 60 * 1000;
+    const fiveHoursAgo = now - FIVE_HOURS_MS;
     const todayKey = toLocalDayKey(new Date(now));
 
     let turns7d = 0;
     let turnsToday = 0;
+    let turns5h = 0;
     let totalIn = 0;
     let totalOut = 0;
     let speedSum = 0;
@@ -376,6 +591,7 @@
     for (const evt of events) {
       const ts = Number(evt.ts) || 0;
       if (ts >= sevenDaysAgo) turns7d += 1;
+      if (ts >= fiveHoursAgo) turns5h += 1;
       if (toLocalDayKey(new Date(ts)) === todayKey) turnsToday += 1;
 
       totalIn += Number(evt.estInTokens) || 0;
@@ -395,7 +611,7 @@
     }
 
     if (els.kpiTurns7d) els.kpiTurns7d.textContent = String(turns7d);
-    if (els.kpiTurnsSub) els.kpiTurnsSub.textContent = `Hôm nay: ${turnsToday} · Tổng lưu: ${events.length}`;
+    if (els.kpiTurnsSub) els.kpiTurnsSub.textContent = `5h: ${turns5h} · Hôm nay: ${turnsToday} · Lưu: ${events.length}`;
 
     if (els.kpiTokensTotal) els.kpiTokensTotal.textContent = formatCompactNumber(totalIn + totalOut);
     if (els.kpiTokensSub) els.kpiTokensSub.textContent = `In: ${formatCompactNumber(totalIn)} · Out: ${formatCompactNumber(totalOut)}`;
@@ -484,15 +700,22 @@
         if (els.heatmapDetail) {
           els.heatmapDetail.textContent = summary;
         }
-        renderHeatmap(state.usage.events);
+        renderHeatmap(getSelectedAccountEvents());
       });
       els.heatmapGrid.appendChild(btn);
     }
 
-    if (state.selectedHeatDay && els.heatmapDetail) {
-      const match = days.find(d => d.key === state.selectedHeatDay);
-      if (match) {
-        els.heatmapDetail.textContent = `${formatDayDisplay(match.key)}: ${match.count} lượt · ${formatCompactNumber(match.tokens)} token${match.errors > 0 ? ` · ${match.errors} sự cố` : ''}`;
+    if (els.heatmapDetail) {
+      if (state.selectedHeatDay) {
+        const match = days.find(d => d.key === state.selectedHeatDay);
+        if (match) {
+          els.heatmapDetail.textContent = `${formatDayDisplay(match.key)}: ${match.count} lượt · ${formatCompactNumber(match.tokens)} token${match.errors > 0 ? ` · ${match.errors} sự cố` : ''}`;
+        }
+      } else {
+        const acc = getSelectedAccountInfo();
+        els.heatmapDetail.textContent = acc
+          ? `Đang hiển thị lịch sử 84 ngày của tài khoản "${acc.label}". Bấm vào từng ô ngày để xem chi tiết.`
+          : 'Chưa có ngày nào được chọn. Di chuột hoặc bấm vào ô ngày để xem chi tiết.';
       }
     }
   }
@@ -518,7 +741,7 @@
 
     if (sorted.length === 0) {
       els.modelDistributionList.appendChild(
-        el('div', 'empty-callout', 'Chưa có lượt sử dụng nào được ghi nhận từ phiên business.gemini.google.'),
+        el('div', 'empty-callout', 'Chưa có lượt sử dụng nào được ghi nhận cho tài khoản đang chọn.'),
       );
       return;
     }
@@ -572,12 +795,15 @@
     clearNode(els.modelHealthTbody);
 
     const now = Date.now();
-    const oneHourAgo = now - 60 * 60 * 1000;
+    const fiveHoursAgo = now - FIVE_HOURS_MS;
     const todayKey = toLocalDayKey(new Date(now));
 
+    const accountSoftCaps = getSelectedAccountSoftCaps();
+    const accountRateLimits = getSelectedAccountRateLimits();
+
     const modelSet = new Set([
-      ...Object.keys(state.usage.softCaps || {}),
-      ...Object.keys(state.usage.lastRateLimitByModel || {}),
+      ...Object.keys(accountSoftCaps),
+      ...Object.keys(accountRateLimits),
     ]);
     for (const evt of events) {
       modelSet.add(evt.model || 'Auto');
@@ -586,7 +812,13 @@
     const models = Array.from(modelSet).sort((a, b) => a.localeCompare(b));
     if (models.length === 0) {
       const tr = el('tr');
-      const td = el('td', 'muted-meta', 'Chưa có dữ liệu model. Bạn có thể đặt sẵn Soft Cap bên dưới.');
+      const td = el(
+        'td',
+        'muted-meta',
+        state.selectedAccountId
+          ? 'Chưa có dữ liệu model cho tài khoản này. Bạn có thể đặt sẵn Soft Cap 5h / ngày bên dưới.'
+          : 'Mở business.gemini.google để tự nhận diện tài khoản hiện tại.',
+      );
       td.colSpan = 5;
       tr.appendChild(td);
       els.modelHealthTbody.appendChild(tr);
@@ -594,20 +826,22 @@
     }
 
     for (const model of models) {
-      let hourlyCount = 0;
+      let fiveHourCount = 0;
       let dailyCount = 0;
       for (const evt of events) {
         if ((evt.model || 'Auto') !== model) continue;
         const ts = Number(evt.ts) || 0;
-        if (ts >= oneHourAgo) hourlyCount += 1;
+        if (ts >= fiveHoursAgo) fiveHourCount += 1;
         if (toLocalDayKey(new Date(ts)) === todayKey) dailyCount += 1;
       }
 
-      const cap = state.usage.softCaps[model] || {};
-      const hourlyLimit = cap.hourlyLimit || null;
+      const cap = accountSoftCaps[model] || {};
+      const fiveHourLimit = cap.fiveHourLimit || null;
       const dailyLimit = cap.dailyLimit || null;
-      const lastLimit = state.usage.lastRateLimitByModel[model] || null;
-      const cooldownActive = Boolean(lastLimit && now - lastLimit.ts < 60 * 60 * 1000);
+      const rateMark = accountRateLimits[model] || null;
+      const observed5hCeiling = !fiveHourLimit && rateMark && rateMark.turnsIn5hAtLimit > 0 ? rateMark.turnsIn5hAtLimit : null;
+      const effective5hLimit = fiveHourLimit || observed5hCeiling;
+      const cooldownActive = Boolean(rateMark && now - rateMark.ts < FIVE_HOURS_MS);
 
       const tr = el('tr');
 
@@ -615,54 +849,66 @@
       tdModel.appendChild(el('span', 'model-chip', model));
       tr.appendChild(tdModel);
 
-      tr.appendChild(buildCapCell(hourlyCount, hourlyLimit));
-      tr.appendChild(buildCapCell(dailyCount, dailyLimit));
+      tr.appendChild(buildCapCell(fiveHourCount, effective5hLimit, Boolean(observed5hCeiling && !fiveHourLimit)));
+      tr.appendChild(buildCapCell(dailyCount, dailyLimit, false));
 
       const tdStatus = el('td');
-      const hourlyRatio = hourlyLimit ? hourlyCount / hourlyLimit : 0;
-      const dailyRatio = dailyLimit ? dailyCount / dailyLimit : 0;
-      const worstRatio = Math.max(hourlyRatio, dailyRatio);
+      const stack = el('div', 'ceiling-stack');
+      const ratio5h = effective5hLimit ? fiveHourCount / effective5hLimit : 0;
+      const ratioDaily = dailyLimit ? dailyCount / dailyLimit : 0;
+      const worstRatio = Math.max(ratio5h, ratioDaily);
 
-      if (cooldownActive && lastLimit) {
+      if (cooldownActive && rateMark) {
         const pill = el('span', 'status-pill status-danger');
         pill.appendChild(el('span', 'status-dot'));
-        pill.appendChild(el('span', '', `Cooldown (${formatRelativeTime(lastLimit.ts)})`));
-        pill.title = lastLimit.message;
-        tdStatus.appendChild(pill);
+        pill.appendChild(el('span', '', `Cooldown (${formatRelativeTime(rateMark.ts)})`));
+        pill.title = rateMark.message;
+        stack.appendChild(pill);
       } else if (worstRatio >= 1) {
         const pill = el('span', 'status-pill status-danger');
         pill.appendChild(el('span', 'status-dot'));
         pill.appendChild(el('span', '', 'Chạm Soft Cap'));
-        tdStatus.appendChild(pill);
+        stack.appendChild(pill);
       } else if (worstRatio >= 0.75) {
         const pill = el('span', 'status-pill status-warn');
         pill.appendChild(el('span', 'status-dot'));
         pill.appendChild(el('span', '', 'Gần chạm Cap'));
-        tdStatus.appendChild(pill);
-      } else if (lastLimit) {
+        stack.appendChild(pill);
+      } else if (rateMark) {
         const pill = el('span', 'status-pill status-warn');
         pill.appendChild(el('span', 'status-dot'));
-        pill.appendChild(el('span', '', `Đã từng limit (${formatRelativeTime(lastLimit.ts)})`));
-        pill.title = lastLimit.message;
-        tdStatus.appendChild(pill);
+        pill.appendChild(el('span', '', `Đã ghi nhận limit`));
+        pill.title = rateMark.message;
+        stack.appendChild(pill);
       } else {
         const pill = el('span', 'status-pill status-ok');
         pill.appendChild(el('span', 'status-dot'));
         pill.appendChild(el('span', '', 'Ổn định'));
-        tdStatus.appendChild(pill);
+        stack.appendChild(pill);
       }
+
+      if (rateMark) {
+        const ceilingText = el(
+          'span',
+          'ceiling-meta',
+          `Chạm trần: ${rateMark.turnsIn5hAtLimit} lượt/5h · ${formatRelativeTime(rateMark.ts)}`,
+        );
+        ceilingText.title = rateMark.message;
+        stack.appendChild(ceilingText);
+      }
+      tdStatus.appendChild(stack);
       tr.appendChild(tdStatus);
 
       const tdEdit = el('td');
       const editGroup = el('div', 'cap-edit-group');
 
-      const inputHourly = el('input', 'field-input field-num-compact');
-      inputHourly.type = 'number';
-      inputHourly.min = '1';
-      inputHourly.step = '1';
-      inputHourly.placeholder = 'Giờ';
-      inputHourly.value = hourlyLimit ? String(hourlyLimit) : '';
-      inputHourly.setAttribute('aria-label', `Soft cap giờ cho ${model}`);
+      const input5h = el('input', 'field-input field-num-compact');
+      input5h.type = 'number';
+      input5h.min = '1';
+      input5h.step = '1';
+      input5h.placeholder = '5h';
+      input5h.value = fiveHourLimit ? String(fiveHourLimit) : '';
+      input5h.setAttribute('aria-label', `Soft cap 5 giờ cho ${model}`);
 
       const inputDaily = el('input', 'field-input field-num-compact');
       inputDaily.type = 'number';
@@ -675,10 +921,10 @@
       const saveBtn = el('button', 'btn btn-gold btn-sm', 'Lưu');
       saveBtn.type = 'button';
       saveBtn.addEventListener('click', () => {
-        void saveModelSoftCap(model, inputHourly.value, inputDaily.value);
+        void saveModelSoftCap(model, input5h.value, inputDaily.value);
       });
 
-      editGroup.appendChild(inputHourly);
+      editGroup.appendChild(input5h);
       editGroup.appendChild(inputDaily);
       editGroup.appendChild(saveBtn);
       tdEdit.appendChild(editGroup);
@@ -688,13 +934,23 @@
     }
   }
 
-  function buildCapCell(count, limit) {
+  function buildCapCell(count, limit, isObservedCeiling) {
     const td = el('td');
     const wrap = el('div', 'cap-cell');
     const top = el('div', 'cap-numbers');
-    top.appendChild(el('span', '', limit ? `${count} / ${limit}` : `${count} lượt`));
+    const leftText = limit
+      ? isObservedCeiling
+        ? `${count} / ~${limit}`
+        : `${count} / ${limit}`
+      : `${count} lượt`;
+    top.appendChild(el('span', '', leftText));
     const pct = limit ? Math.min(100, Math.round((count / limit) * 100)) : 0;
-    top.appendChild(el('span', 'muted-meta', limit ? `${pct}%` : 'Chưa đặt Cap'));
+    const rightText = limit
+      ? isObservedCeiling
+        ? `${pct}% trần 5h`
+        : `${pct}%`
+      : 'Chưa đặt Cap';
+    top.appendChild(el('span', 'muted-meta', rightText));
 
     const tone = !limit ? 'meter-neutral' : pct >= 100 ? 'meter-danger' : pct >= 75 ? 'meter-warn' : 'meter-ok';
     const meter = el('progress', `meter-bar ${tone}`);
@@ -707,30 +963,43 @@
     return td;
   }
 
-  async function saveModelSoftCap(modelName, hourlyRaw, dailyRaw) {
+  async function saveModelSoftCap(modelName, fiveHourRaw, dailyRaw) {
     const model = String(modelName || '').trim();
     if (!model) {
       showToast('Vui lòng nhập tên model', true);
       return;
     }
-    const nextCaps = { ...(state.usage.softCaps || {}) };
-    const hourly = Number(hourlyRaw);
+    const targetAccountId = state.selectedAccountId || state.usage.activeAccountId || 'default';
+    const currentAccountCaps = getSelectedAccountSoftCaps();
+    const nextCaps = { ...currentAccountCaps };
+    const prevEntry = currentAccountCaps[model] || {};
+    const fiveHour = Number(fiveHourRaw);
     const daily = Number(dailyRaw);
+
     const entry = {};
-    if (hourlyRaw !== '' && Number.isFinite(hourly) && hourly > 0) entry.hourlyLimit = Math.round(hourly);
+    if (fiveHourRaw !== '' && Number.isFinite(fiveHour) && fiveHour > 0) entry.fiveHourLimit = Math.round(fiveHour);
+    if (prevEntry.hourlyLimit && Number.isFinite(Number(prevEntry.hourlyLimit)) && Number(prevEntry.hourlyLimit) > 0) {
+      entry.hourlyLimit = Math.round(Number(prevEntry.hourlyLimit));
+    }
     if (dailyRaw !== '' && Number.isFinite(daily) && daily > 0) entry.dailyLimit = Math.round(daily);
 
-    if (entry.hourlyLimit || entry.dailyLimit) {
+    if (entry.fiveHourLimit || entry.hourlyLimit || entry.dailyLimit) {
       nextCaps[model] = entry;
     } else {
       delete nextCaps[model];
     }
 
-    const res = await sendRuntimeMessage({ type: 'mcp:usage-set-caps', softCaps: nextCaps });
+    const res = await sendRuntimeMessage({
+      type: 'mcp:usage-set-caps',
+      accountId: targetAccountId,
+      softCaps: nextCaps,
+    });
     if (res && res.ok && res.data) {
-      state.usage = res.data;
+      state.usage = normalizeUsagePayload(res.data);
+      if (!state.selectedAccountId) state.selectedAccountId = targetAccountId;
       renderUsageViews();
-      showToast(`Đã lưu Soft Cap cho ${model}`, false);
+      const acc = getSelectedAccountInfo();
+      showToast(`Đã lưu Soft Cap cho ${model} (${acc ? acc.label : targetAccountId})`, false);
     } else {
       showToast(res?.error || 'Không thể lưu Soft Cap', true);
     }
@@ -792,13 +1061,16 @@
     if (!els.logsTbody || !els.logsCountLabel) return;
     const filtered = getFilteredLogs(events);
     const visible = filtered.slice(0, state.logFilter.visibleLimit);
+    const acc = getSelectedAccountInfo();
 
-    els.logsCountLabel.textContent = `Đang hiển thị ${visible.length} / ${filtered.length} bản ghi (tổng lưu ${events.length})`;
+    els.logsCountLabel.textContent = acc
+      ? `Tài khoản "${acc.label}" · Đang hiển thị ${visible.length} / ${filtered.length} bản ghi (tổng lưu ${events.length})`
+      : `Đang hiển thị ${visible.length} / ${filtered.length} bản ghi`;
     clearNode(els.logsTbody);
 
     if (visible.length === 0) {
       const tr = el('tr');
-      const td = el('td', 'muted-meta', 'Không có bản ghi nào khớp với bộ lọc hiện tại.');
+      const td = el('td', 'muted-meta', 'Không có bản ghi nào khớp với bộ lọc hiện tại cho tài khoản này.');
       td.colSpan = 8;
       tr.appendChild(td);
       els.logsTbody.appendChild(tr);
@@ -882,6 +1154,7 @@
         copyErrBtn.addEventListener('click', () => {
           const report = [
             `Time: ${new Date(evt.ts).toISOString()}`,
+            `Account: ${evt.accountLabel || evt.accountId || '(unknown)'}`,
             `Model: ${evt.model || 'Auto'}`,
             `Session: ${evt.sessionId || '(none)'}`,
             `RateLimited: ${Boolean(evt.rateLimited)}`,
@@ -918,7 +1191,7 @@
 
     if (!state.hub.online || !state.hub.data) {
       els.hubOfflineBanner.classList.remove('is-hidden');
-      els.hubOfflineBanner.textContent = `Không thể kết nối tới VS Code MCP Hub (${state.hub.endpoint}). ${state.hub.error ? `Chi tiết: ${state.hub.error}. ` : ''}Hãy mở VS Code đã cài extension Gemini Enterprise IDE Bridge v0.3.0 để kích hoạt Hub.`;
+      els.hubOfflineBanner.textContent = `Không thể kết nối tới VS Code MCP Hub (${state.hub.endpoint}). ${state.hub.error ? `Chi tiết: ${state.hub.error}. ` : ''}Hãy mở VS Code đã cài extension Gemini Enterprise IDE Bridge v0.3.1 để kích hoạt Hub.`;
       if (els.extraServersCount) els.extraServersCount.textContent = 'Hub offline';
       return;
     }
@@ -932,7 +1205,7 @@
 
     const tiles = [
       { label: 'Trạng thái Hub', value: 'Connected' },
-      { label: 'Phiên bản', value: h.version ? `v${h.version}` : 'v0.3.0' },
+      { label: 'Phiên bản', value: h.version ? `v${h.version}` : 'v0.3.1' },
       { label: 'Vai trò (Leader)', value: String(roleLabel) },
       { label: 'Cổng (Port)', value: String(h.port ?? 3006) },
       { label: 'Tổng Tools', value: `${totalTools} (${builtInTools} core + ${aggregatedTools} extra)` },
@@ -1209,57 +1482,75 @@
   }
 
   function exportUsageJson() {
+    if (!state.selectedAccountId) {
+      showToast('Chưa có tài khoản để xuất dữ liệu', true);
+      return;
+    }
+    const acc = getSelectedAccountInfo();
+    const events = getSelectedAccountEvents();
+    const softCaps = getSelectedAccountSoftCaps();
+    const rateLimits = getSelectedAccountRateLimits();
+
     const payload = {
       exportedAt: new Date().toISOString(),
-      source: 'Supper Assistant GE Powertools Dashboard (local telemetry)',
-      ...state.usage,
+      source: 'Supper Assistant GE Powertools Dashboard (per-account local telemetry)',
+      account: acc,
+      eventCount: events.length,
+      events,
+      softCaps,
+      lastRateLimitByModel: rateLimits,
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     const stamp = toLocalDayKey(new Date()).replace(/-/g, '');
+    const accSlug = sanitizeFilenameSegment(acc ? acc.label : state.selectedAccountId);
     link.href = url;
-    link.download = `supper-assistant-ge-usage-${stamp}.json`;
+    link.download = `supper-assistant-ge-${accSlug}-${stamp}.json`;
     document.body.appendChild(link);
     link.click();
     link.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-    showToast('Đã xuất file JSON nhật ký', false);
+    showToast(`Đã xuất JSON nhật ký của tài khoản "${acc ? acc.label : state.selectedAccountId}"`, false);
+  }
+
+  function resetClearConfirmState() {
+    state.clearArmedUntil = 0;
+    if (clearArmTimer) {
+      window.clearTimeout(clearArmTimer);
+      clearArmTimer = null;
+    }
+    if (els.clearLogsBtn) {
+      els.clearLogsBtn.textContent = 'Xoá lịch sử account này';
+      els.clearLogsBtn.classList.remove('btn-danger-confirm');
+    }
   }
 
   async function handleClearLogsClick() {
+    if (!state.selectedAccountId) return;
     const now = Date.now();
     if (now > state.clearArmedUntil) {
       state.clearArmedUntil = now + 4500;
       if (els.clearLogsBtn) {
-        els.clearLogsBtn.textContent = 'Bấm lại để xác nhận xoá';
+        els.clearLogsBtn.textContent = 'Bấm lại để xác nhận xoá account này';
         els.clearLogsBtn.classList.add('btn-danger-confirm');
       }
       if (clearArmTimer) window.clearTimeout(clearArmTimer);
-      clearArmTimer = window.setTimeout(() => {
-        state.clearArmedUntil = 0;
-        if (els.clearLogsBtn) {
-          els.clearLogsBtn.textContent = 'Xoá lịch sử';
-          els.clearLogsBtn.classList.remove('btn-danger-confirm');
-        }
-      }, 4500);
+      clearArmTimer = window.setTimeout(resetClearConfirmState, 4500);
       return;
     }
 
-    state.clearArmedUntil = 0;
-    if (clearArmTimer) window.clearTimeout(clearArmTimer);
-    if (els.clearLogsBtn) {
-      els.clearLogsBtn.textContent = 'Xoá lịch sử';
-      els.clearLogsBtn.classList.remove('btn-danger-confirm');
-    }
+    const targetId = state.selectedAccountId;
+    const acc = getSelectedAccountInfo();
+    resetClearConfirmState();
 
-    const res = await sendRuntimeMessage({ type: 'mcp:usage-clear' });
+    const res = await sendRuntimeMessage({ type: 'mcp:usage-clear', accountId: targetId });
     if (res && res.ok && res.data) {
-      state.usage = res.data;
+      state.usage = normalizeUsagePayload(res.data);
       renderUsageViews();
-      showToast('Đã xoá toàn bộ nhật ký sử dụng cục bộ', false);
+      showToast(`Đã xoá lịch sử cục bộ của tài khoản "${acc ? acc.label : targetId}"`, false);
     } else {
-      showToast(res?.error || 'Không thể xoá lịch sử', true);
+      showToast(res?.error || 'Không thể xoá lịch sử tài khoản', true);
     }
   }
 
@@ -1269,6 +1560,19 @@
         if (btn.dataset.tab) setActiveTab(btn.dataset.tab);
       });
     });
+
+    if (els.accountSelector) {
+      els.accountSelector.addEventListener('change', () => {
+        const nextId = els.accountSelector.value;
+        if (!nextId) return;
+        state.selectedAccountId = nextId;
+        state.selectedHeatDay = null;
+        state.logFilter.model = '';
+        state.logFilter.visibleLimit = LOG_PAGE_SIZE;
+        resetClearConfirmState();
+        renderUsageViews();
+      });
+    }
 
     if (els.refreshAllBtn) {
       els.refreshAllBtn.addEventListener('click', () => {
@@ -1281,11 +1585,11 @@
       els.addSoftCapForm.addEventListener('submit', e => {
         e.preventDefault();
         const model = els.newCapModel ? els.newCapModel.value : '';
-        const hourly = els.newCapHourly ? els.newCapHourly.value : '';
+        const fiveHour = els.newCapFiveHour ? els.newCapFiveHour.value : '';
         const daily = els.newCapDaily ? els.newCapDaily.value : '';
-        void saveModelSoftCap(model, hourly, daily).then(() => {
+        void saveModelSoftCap(model, fiveHour, daily).then(() => {
           if (els.newCapModel) els.newCapModel.value = '';
-          if (els.newCapHourly) els.newCapHourly.value = '';
+          if (els.newCapFiveHour) els.newCapFiveHour.value = '';
           if (els.newCapDaily) els.newCapDaily.value = '';
         });
       });
@@ -1295,7 +1599,7 @@
       els.logModelFilter.addEventListener('change', () => {
         state.logFilter.model = els.logModelFilter.value;
         state.logFilter.visibleLimit = LOG_PAGE_SIZE;
-        renderLogsTable(state.usage.events);
+        renderLogsTable(getSelectedAccountEvents());
       });
     }
 
@@ -1303,7 +1607,7 @@
       els.logErrorsOnly.addEventListener('change', () => {
         state.logFilter.errorsOnly = Boolean(els.logErrorsOnly.checked);
         state.logFilter.visibleLimit = LOG_PAGE_SIZE;
-        renderLogsTable(state.usage.events);
+        renderLogsTable(getSelectedAccountEvents());
       });
     }
 
@@ -1311,14 +1615,14 @@
       els.logSearchInput.addEventListener('input', () => {
         state.logFilter.query = els.logSearchInput.value || '';
         state.logFilter.visibleLimit = LOG_PAGE_SIZE;
-        renderLogsTable(state.usage.events);
+        renderLogsTable(getSelectedAccountEvents());
       });
     }
 
     if (els.logsLoadMoreBtn) {
       els.logsLoadMoreBtn.addEventListener('click', () => {
         state.logFilter.visibleLimit += LOG_PAGE_SIZE;
-        renderLogsTable(state.usage.events);
+        renderLogsTable(getSelectedAccountEvents());
       });
     }
 

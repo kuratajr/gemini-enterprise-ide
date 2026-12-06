@@ -29,7 +29,7 @@ $env:GEMINI_IDE_UNINSTALL='1'; irm https://raw.githubusercontent.com/kuratajr/ge
 
 | Biến môi trường | Mặc định | Mô tả |
 | --- | --- | --- |
-| `GEMINI_IDE_VERSION` | `latest` | Phiên bản release cần cài (ví dụ `v0.3.0` hoặc `latest`). |
+| `GEMINI_IDE_VERSION` | `latest` | Phiên bản release cần cài (ví dụ `v0.3.1` hoặc `latest`). |
 | `GEMINI_IDE_NO_OPEN_BROWSER` | `0` | Đặt `1` để không tự mở `edge://extensions/` và Explorer sau khi cài. |
 | `GEMINI_IDE_UNINSTALL` | `0` | Đặt `1` để gỡ cài đặt VS Code extension và thư mục dữ liệu cục bộ. |
 | `GEMINI_IDE_DRY_RUN` | `0` | Đặt `1` để tải về, xác thực SHA256 và giải nén kiểm thử mà không thay đổi máy. |
@@ -38,7 +38,10 @@ $env:GEMINI_IDE_UNINSTALL='1'; irm https://raw.githubusercontent.com/kuratajr/ge
 
 ---
 
-## Tính năng nổi bật (Highlights — v0.3.0)
+## Tính năng nổi bật (Highlights — v0.3.1)
+
+- **Strict Per-Account Usage Tracking (`csesidx` + Account Label):**
+  Tự động nhận diện tài khoản `business.gemini.google` đang đăng nhập, tách biệt hoàn toàn số lượt **5 giờ** & **hôm nay**, **Soft Cap** theo từng tài khoản, và trần thực tế 5h khi chạm giới hạn — **không bao giờ cộng dồn chéo giữa các tài khoản khác nhau** trên Toolbar Popup, tab **Stats** và **Powertools Dashboard**.
 
 - **Multi-MCP Aggregator Hub trong `.vsix`:**
   Kết nối thêm nhiều MCP Server bên ngoài (`stdio`, `http`, `streamable-http`, `sse`) qua VS Code Setting `geminiIde.extraMcpServers` hoặc file `~/.gemini-enterprise-ide/mcp-servers.json`. Cô lập lỗi từng server (timeout 10s), tự gắn namespace `<server>.<tool>` để gom nhóm gọn trong tab **Tools**, và hiển thị trạng thái trực tiếp qua `/health` & Dashboard.

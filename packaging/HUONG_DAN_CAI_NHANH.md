@@ -1,10 +1,10 @@
-# Hướng Dẫn Cài Nhanh — Gemini Enterprise IDE v0.3.0
+# Hướng Dẫn Cài Nhanh — Gemini Enterprise IDE v0.3.1
 
 Trọn gói **All-in-One** kết nối **VS Code** trực tiếp tới **Gemini Enterprise (`https://business.gemini.google`)** với browser extension **`Supper Assistant GE`** (chỉ chạy duy nhất trên `business.gemini.google`, không ảnh hưởng các trang web khác) — **không cần cài Node.js**, **không cần `npx`**, **không cần mở terminal**, **không cần file `mcp-config.json`**.
 
 ## 1. Cài đặt trong 30 giây
 
-1. **Giải nén** file `GeminiEnterpriseIDE-v0.3.0.zip` (hoặc cài 1 dòng bằng PowerShell `irm https://raw.githubusercontent.com/kuratajr/gemini-enterprise-ide/main/install.ps1 | iex`).
+1. **Giải nén** file `GeminiEnterpriseIDE-v0.3.1.zip` (hoặc cài 1 dòng bằng PowerShell `irm https://raw.githubusercontent.com/kuratajr/gemini-enterprise-ide/main/install.ps1 | iex`).
 2. Double-click **`Install.bat`**. Script sẽ tự động:
    - Tự tìm và cài file **`gemini-enterprise-ide-*.vsix`** vào VS Code.
    - Sao chép `browser-extension` sang thư mục cố định `%LOCALAPPDATA%\GeminiEnterpriseIDE\browser-extension`.
@@ -19,7 +19,10 @@ Trọn gói **All-in-One** kết nối **VS Code** trực tiếp tới **Gemini 
 
 > **Gỡ cài đặt khi cần:** chạy `Install.bat -Uninstall`, sau đó xoá extension **`Supper Assistant GE`** trong `edge://extensions/`.
 
-## 2. Tính năng nổi bật trên v0.3.0
+## 2. Tính năng nổi bật trên v0.3.1
+
+- **Thống kê tách riêng từng tài khoản đang đăng nhập (Strict Per-Account Tracking):**
+  Tự động nhận diện tài khoản `business.gemini.google` hiện tại (`csesidx` + tên hiển thị), tách biệt hoàn toàn lịch sử lượt dùng theo cửa sổ **5 giờ** & **hôm nay**, **Soft Cap riêng từng account**, và trần thực tế khi chạm giới hạn — không bao giờ cộng dồn giữa các tài khoản khác nhau (hiển thị trên cả Toolbar Popup, tab **Stats**, và **Powertools Dashboard**).
 
 - **Multi-MCP Aggregator Hub tích hợp trong `.vsix`:**
   Kết nối thêm nhiều MCP Server bên ngoài (stdio / HTTP / SSE) thông qua VS Code Settings `geminiIde.extraMcpServers` hoặc file `~/.gemini-enterprise-ide/mcp-servers.json`. Mỗi server được cô lập lỗi độc lập và tự phân nhóm công cụ theo namespace `<server>.<tool>` trong tab **Tools**.
@@ -44,4 +47,4 @@ Trọn gói **All-in-One** kết nối **VS Code** trực tiếp tới **Gemini 
 ## 4. Mẹo cho IT / Team Lead (Triển khai 1 bước cho cả công ty)
 
 - Đẩy `browser-extension/` lên **Microsoft Edge Add-ons Store** (*Hidden* / *Private*), **Chrome Web Store** (*Private / Org-only*), hoặc phân phối tự động qua **`ExtensionInstallForcelist`** (Group Policy / Intune).
-- Khi trình duyệt đã được cấp sẵn extension, mỗi dev chỉ cần cài đúng **1 file `gemini-enterprise-ide-0.3.0.vsix`** (`code --install-extension gemini-enterprise-ide-0.3.0.vsix`)!
+- Khi trình duyệt đã được cấp sẵn extension, mỗi dev chỉ cần cài đúng **1 file `gemini-enterprise-ide-0.3.1.vsix`** (`code --install-extension gemini-enterprise-ide-0.3.1.vsix`)!

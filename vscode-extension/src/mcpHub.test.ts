@@ -316,7 +316,7 @@ test('SSE MCP Hub serves /health, /sse -> /message, all 10 tools, Bearer bridge,
     assert.equal(healthRes.status, 200);
     const healthJson = (await healthRes.json()) as Record<string, unknown>;
     assert.equal(healthJson.ok, true);
-    assert.equal(healthJson.version, '0.3.0');
+    assert.equal(healthJson.version, '0.3.1');
     assert.equal(healthJson.role, 'leader');
     assert.equal(healthJson.builtInTools, 13);
     assert.equal(healthJson.aggregatedTools, 0);
@@ -572,7 +572,7 @@ test('dual-stack loopback: /health and /sse work on 127.0.0.1, localhost, and [:
       assert.equal(res.status, 200, `GET ${url} should return 200`);
       const body = (await res.json()) as { ok: boolean; version: string; role: string; port: number; tools: number };
       assert.equal(body.ok, true);
-      assert.equal(body.version, '0.3.0');
+      assert.equal(body.version, '0.3.1');
       assert.equal(body.role, 'leader');
       assert.equal(body.port, port);
       assert.equal(body.tools, 13);
@@ -593,7 +593,7 @@ test('dual-stack loopback: /health and /sse work on 127.0.0.1, localhost, and [:
       clientInfo: { name: 'dual-stack-localhost-client', version: '1.0.0' },
     });
     assert.equal((localhostInit.serverInfo as { name: string; version: string }).name, 'gemini-enterprise-ide');
-    assert.equal((localhostInit.serverInfo as { name: string; version: string }).version, '0.3.0');
+    assert.equal((localhostInit.serverInfo as { name: string; version: string }).version, '0.3.1');
     localhostClient.close();
     localhostClient = null;
 
@@ -606,7 +606,7 @@ test('dual-stack loopback: /health and /sse work on 127.0.0.1, localhost, and [:
         clientInfo: { name: 'dual-stack-ipv6-client', version: '1.0.0' },
       });
       assert.equal((ipv6Init.serverInfo as { name: string; version: string }).name, 'gemini-enterprise-ide');
-      assert.equal((ipv6Init.serverInfo as { name: string; version: string }).version, '0.3.0');
+      assert.equal((ipv6Init.serverInfo as { name: string; version: string }).version, '0.3.1');
       ipv6Client.close();
       ipv6Client = null;
     }
@@ -793,7 +793,7 @@ test('McpAggregator connects local stdio mock server, namespaces mock.ping, isol
       extraServers: Array<{ name: string; transport: string; status: string; toolCount: number; lastError: string | null }>;
     };
     assert.equal(health.ok, true);
-    assert.equal(health.version, '0.3.0');
+    assert.equal(health.version, '0.3.1');
     assert.equal(health.builtInTools, 13);
     assert.equal(health.aggregatedTools, 1);
     assert.equal(health.tools, 14);
