@@ -9,6 +9,7 @@ import { generateInstructionsForPreferences } from '../../components/sidebar/Ins
 import {
   GEMINI_BUSINESS_HOST,
   createDeepShadowObserver,
+  invalidateShadowRootCache,
   isInsideGeminiBusinessUserMessage,
   querySelectorAllDeep,
   querySelectorDeep,
@@ -18,6 +19,7 @@ import {
   canGeminiBusinessAutoSubmit,
   initializeGeminiBusinessTurnGate,
   notifyGeminiBusinessSubmission,
+  resetGeminiBusinessTurnGateForTests,
 } from '../../render_prescript/src/provenance/geminiBusinessTurnGate';
 import {
   getLiveSessionTelemetry,
@@ -146,6 +148,9 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
       ) => boolean | void)
     | null = null;
 
+  // Settings diagnostics window CustomEvent listeners ('mcp:ignore-old-history', 'mcp:copy-tool-prompt')
+  private diagnosticsWindowHandlers: Array<[string, EventListener]> = [];
+
   // Setup & concurrency flags
   private storeEventListenersSetup: boolean = false;
   private domObserversSetup: boolean = false;
@@ -217,6 +222,7 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
     startGeTelemetry();
     this.setupTelemetrySubscription();
     this.setupSwarmWorkerRunner();
+    this.setupDiagnosticsWindowListeners();
 
     this.context.eventBus.emit('adapter:activated', {
       pluginName: this.name,
@@ -235,6 +241,7 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
 
     this.clearAllTimers();
     this.cleanupSwarmWorkerRunner();
+    this.cleanupDiagnosticsWindowListeners();
     this.cleanupTelemetrySubscription();
     stopGeTelemetry();
     this.cleanupFirstTurnAutoInject();
@@ -259,6 +266,7 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
 
     this.clearAllTimers();
     this.cleanupSwarmWorkerRunner();
+    this.cleanupDiagnosticsWindowListeners();
     this.cleanupTelemetrySubscription();
     stopGeTelemetry();
     this.cleanupFirstTurnAutoInject();
@@ -664,23 +672,9 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
   private async insertTextIntoProseMirror(element: HTMLElement, text: string): Promise<boolean> {
     const before = this.getElementContent(element);
     const toInsert = before.trim().length > 0 ? '\n\n' + text : text;
-
-    // 1. Primary path: synthetic ClipboardEvent('paste') with text/plain
-    this.moveCaretToEnd(element);
-    const dataTransfer = new DataTransfer();
-    dataTransfer.setData('text/plain', toInsert);
-    element.dispatchEvent(
-      new ClipboardEvent('paste', {
-        bubbles: true,
-        cancelable: true,
-        composed: true,
-        clipboardData: dataTransfer,
-      }),
-    );
-
-    await this.delay(PASTE_VERIFY_DELAY_MS);
-    let after = this.getElementContent(element);
-    if (after.length > before.length) {
+    const grew = () => this.getElementContent(element).length > before.length;
+    const succeed = (method: string): boolean => {
+      const totalLength = this.getElementContent(element).length;
       this.emitExecutionCompleted(
         'insertText',
         { text },
@@ -688,20 +682,53 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
           success: true,
           originalLength: before.length,
           newLength: text.length,
-          totalLength: after.length,
-          method: 'prosemirror-paste',
+          totalLength,
+          method,
         },
       );
       this.context.logger.debug(
-        `Text inserted via ProseMirror paste. Before: ${before.length}, Added: ${text.length}, After: ${after.length}`,
+        `Text inserted via ${method}. Before: ${before.length}, Added: ${text.length}, After: ${totalLength}`,
       );
       return true;
-    }
+    };
 
-    // 2. Fallback path: document.execCommand('insertText') + composed InputEvent('input')
-    this.context.logger.debug('ProseMirror paste did not grow content after 60ms, falling back to execCommand');
+    // 1. ProseMirror-native paste: ClipboardEvent('paste') carrying a DataTransfer text/plain payload.
+    //    ProseMirror usually applies the paste transaction synchronously; re-check once after 60ms
+    //    for Lit editors that reconcile on the next frame.
     this.moveCaretToEnd(element);
-    document.execCommand('insertText', false, toInsert);
+    try {
+      const dataTransfer = new DataTransfer();
+      dataTransfer.setData('text/plain', toInsert);
+      element.dispatchEvent(
+        new ClipboardEvent('paste', {
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+          clipboardData: dataTransfer,
+        }),
+      );
+    } catch (error) {
+      this.context.logger.debug('ProseMirror paste dispatch threw, falling back:', error);
+    }
+    if (grew()) return succeed('prosemirror-paste');
+    await this.delay(PASTE_VERIFY_DELAY_MS);
+    if (grew()) return succeed('prosemirror-paste');
+
+    // 2. Fallback: document.execCommand('insertText') at the restored caret.
+    this.context.logger.debug('ProseMirror paste did not grow content, falling back to execCommand');
+    this.moveCaretToEnd(element);
+    let execAccepted = false;
+    try {
+      execAccepted = document.execCommand('insertText', false, toInsert);
+    } catch {
+      execAccepted = false;
+    }
+    if (execAccepted && grew()) return succeed('execCommand-insertText');
+    await this.delay(EXEC_COMMAND_VERIFY_DELAY_MS);
+    if (grew()) return succeed('execCommand-insertText');
+
+    // 3. Last resort: composed InputEvent('input') so ProseMirror's DOM observer re-reads the editor.
+    //    This does not mutate the editor DOM itself; it only nudges a reconcile.
     element.dispatchEvent(
       new InputEvent('input', {
         bubbles: true,
@@ -710,30 +737,12 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
         data: toInsert,
       }),
     );
-
     await this.delay(EXEC_COMMAND_VERIFY_DELAY_MS);
-    after = this.getElementContent(element);
-    if (after.length <= before.length) {
-      this.context.logger.error('GeminiBusiness composer content did not grow after paste or execCommand insertion');
-      this.emitExecutionFailed('insertText', 'Composer content unchanged after insertion');
-      return false;
-    }
+    if (grew()) return succeed('input-event');
 
-    this.emitExecutionCompleted(
-      'insertText',
-      { text },
-      {
-        success: true,
-        originalLength: before.length,
-        newLength: text.length,
-        totalLength: after.length,
-        method: 'execCommand-insertText',
-      },
-    );
-    this.context.logger.debug(
-      `Text inserted via execCommand fallback. Before: ${before.length}, Added: ${text.length}, After: ${after.length}`,
-    );
-    return true;
+    this.context.logger.error('GeminiBusiness composer content did not grow after paste, execCommand or input event');
+    this.emitExecutionFailed('insertText', 'Composer content unchanged after insertion');
+    return false;
   }
 
   private moveCaretToEnd(element: HTMLElement): void {
@@ -1857,6 +1866,116 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
         : this.context.stores.ui;
     if (uiState && data?.execution) {
       this.context.logger.debug('Tool execution handled in GeminiBusiness adapter');
+    }
+  }
+
+  // --- Settings diagnostics hooks ('mcp:ignore-old-history', 'mcp:copy-tool-prompt') ---
+
+  private emitDiagnosticsFeedback(action: string, ok: boolean, message: string): void {
+    try {
+      window.dispatchEvent(new CustomEvent('mcp:diagnostics-feedback', { detail: { ok, message, action } }));
+    } catch {
+      // ignore
+    }
+  }
+
+  private setupDiagnosticsWindowListeners(): void {
+    if (typeof window === 'undefined' || this.diagnosticsWindowHandlers.length > 0) return;
+
+    const onIgnoreOldHistory: EventListener = () => {
+      if (this.currentStatus !== 'active') return;
+      try {
+        // Fresh walk, then rebuild the turn gate: every block currently on screen becomes historical
+        // and nothing auto-executes until the next real submission.
+        invalidateShadowRootCache();
+        resetGeminiBusinessTurnGateForTests();
+        initializeGeminiBusinessTurnGate();
+        this.emitDiagnosticsFeedback(
+          'ignore-old-history',
+          true,
+          'Đã bỏ qua thẻ tool cũ — chỉ tool của lượt gửi tiếp theo mới được tự chạy.',
+        );
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        this.emitDiagnosticsFeedback('ignore-old-history', false, `Không thể bỏ qua thẻ cũ: ${msg}`);
+      }
+    };
+
+    const onCopyToolPrompt: EventListener = () => {
+      if (this.currentStatus !== 'active') return;
+      const instructions = this.buildCurrentMcpInstructions();
+      if (!instructions) {
+        this.emitDiagnosticsFeedback(
+          'copy-tool-prompt',
+          false,
+          'Chưa có tool nào được bật (hoặc MCP chưa kết nối) — không có prompt để copy.',
+        );
+        return;
+      }
+      // Called synchronously inside the Settings click so the clipboard write keeps user activation.
+      void this.copyTextToClipboard(instructions).then(ok => {
+        this.emitDiagnosticsFeedback(
+          'copy-tool-prompt',
+          ok,
+          ok
+            ? `Đã copy prompt tool MCP (${instructions.length.toLocaleString()} ký tự).`
+            : 'Trình duyệt chặn ghi clipboard — hãy bấm lại khi trang đang được focus.',
+        );
+      });
+    };
+
+    window.addEventListener('mcp:ignore-old-history', onIgnoreOldHistory);
+    window.addEventListener('mcp:copy-tool-prompt', onCopyToolPrompt);
+    this.diagnosticsWindowHandlers = [
+      ['mcp:ignore-old-history', onIgnoreOldHistory],
+      ['mcp:copy-tool-prompt', onCopyToolPrompt],
+    ];
+  }
+
+  private cleanupDiagnosticsWindowListeners(): void {
+    if (typeof window === 'undefined') return;
+    for (const [type, handler] of this.diagnosticsWindowHandlers) {
+      window.removeEventListener(type, handler);
+    }
+    this.diagnosticsWindowHandlers = [];
+  }
+
+  private async copyTextToClipboard(text: string): Promise<boolean> {
+    // Start the async Clipboard API write before any await so transient activation still applies.
+    const clipboardWrite =
+      typeof navigator !== 'undefined' && navigator.clipboard?.writeText
+        ? navigator.clipboard.writeText(text)
+        : null;
+    if (clipboardWrite) {
+      try {
+        await clipboardWrite;
+        return true;
+      } catch {
+        // fall through to execCommand('copy')
+      }
+    }
+
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', 'true');
+    textarea.style.position = 'fixed';
+    textarea.style.left = '-9999px';
+    textarea.style.top = '0';
+    textarea.style.opacity = '0';
+    const previousFocus = document.activeElement as HTMLElement | null;
+    (document.body || document.documentElement).appendChild(textarea);
+    try {
+      textarea.select();
+      return document.execCommand('copy');
+    } catch {
+      return false;
+    } finally {
+      textarea.remove();
+      try {
+        previousFocus?.focus?.();
+      } catch {
+        // ignore
+      }
     }
   }
 

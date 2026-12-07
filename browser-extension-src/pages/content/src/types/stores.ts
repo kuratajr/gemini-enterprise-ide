@@ -20,6 +20,13 @@ export interface ServerConfig {
 
 export type ConnectionStatus = 'connected' | 'disconnected' | 'connecting' | 'error' | 'reconnecting';
 
+/** MCP tool annotations (subset used for the Safe-Auto read-only gate). */
+export interface ToolAnnotations {
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+}
+
 export interface Tool {
   name: string;
   description: string;
@@ -27,6 +34,8 @@ export interface Tool {
   schema?: any;
   // Newer field preferred going forward
   input_schema: any; // Keeping 'any' as per original spec, can be refined later
+  annotations?: ToolAnnotations;
+  readOnly?: boolean;
 }
 
 export interface DetectedTool {

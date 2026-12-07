@@ -60,6 +60,7 @@ import {
   querySelectorAllSiteAware,
   querySelectorInNodeRootOrDeep,
 } from '../../../utils/shadowDomTraversal';
+import { useToolStore } from '../../../stores/tool.store';
 
 // Define custom property for tracking scroll state
 
@@ -331,10 +332,554 @@ const isExtensionContextAlive = (): boolean => {
   }
 };
 
+export type McpExecutionMode = 'safe-auto' | 'manual' | 'full-auto';
+
+export const EXECUTION_MODE_STORAGE_KEY = 'mcpExecutionMode';
+
+export interface ToolCatalogEntry {
+  name: string;
+  readOnly?: boolean;
+  annotations?: {
+    readOnlyHint?: boolean;
+    destructiveHint?: boolean;
+    idempotentHint?: boolean;
+  };
+}
+
+export const STATIC_READ_ONLY_TOOLS = new Set<string>([
+  'vscode_list_workspaces',
+  'vscode_get_active_selection',
+  'vscode_get_diagnostics',
+  'vscode_get_open_tabs',
+  'repo_list_files',
+  'repo_read_file',
+  'repo_search_text',
+  'repo_stat',
+  'repo_read_image',
+  'job_wait',
+  'job_status',
+  'job_list',
+  'swarm_status',
+  'swarm_read_board',
+  'browser_list_tabs',
+  'browser_read_tab',
+  'browser_get_active_tab',
+  'browser_screenshot_tab',
+  'list_tools',
+  'search_tools',
+  'get_tool_details',
+  'tool_lookup',
+  'get_tool_schema',
+]);
+
+export const normalizeExecutionMode = (raw: unknown): McpExecutionMode => {
+  if (raw === 'manual' || raw === 'full-auto' || raw === 'safe-auto') {
+    return raw;
+  }
+  return 'safe-auto';
+};
+
+let currentExecutionMode: McpExecutionMode = 'safe-auto';
+
+export const getCurrentExecutionMode = (): McpExecutionMode => currentExecutionMode;
+
+const initExecutionModeSync = (): void => {
+  if (typeof window === 'undefined' || (window as any).__mcpExecModeListenersBound) return;
+  (window as any).__mcpExecModeListenersBound = true;
+
+  try {
+    if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+      chrome.storage.local.get([EXECUTION_MODE_STORAGE_KEY], result => {
+        if (result && EXECUTION_MODE_STORAGE_KEY in result) {
+          currentExecutionMode = normalizeExecutionMode(result[EXECUTION_MODE_STORAGE_KEY]);
+        }
+      });
+      chrome.storage.onChanged?.addListener((changes, area) => {
+        if (area === 'local' && changes[EXECUTION_MODE_STORAGE_KEY]) {
+          currentExecutionMode = normalizeExecutionMode(changes[EXECUTION_MODE_STORAGE_KEY].newValue);
+        }
+      });
+    }
+  } catch {
+    // Ignore storage read errors in restricted test contexts
+  }
+
+  window.addEventListener('mcp:execution-mode-changed', (ev: Event) => {
+    const mode = (ev as CustomEvent<{ mode?: unknown }>)?.detail?.mode;
+    if (mode !== undefined) {
+      currentExecutionMode = normalizeExecutionMode(mode);
+    }
+  });
+};
+
+initExecutionModeSync();
+
+const getRuntimeToolCatalog = (): ToolCatalogEntry[] => {
+  try {
+    const storeTools = useToolStore.getState()?.availableTools;
+    if (Array.isArray(storeTools) && storeTools.length > 0) {
+      return storeTools as unknown as ToolCatalogEntry[];
+    }
+  } catch {
+    // Fallback to window catalog in isolated/non-Zustand contexts
+  }
+  if (typeof window !== 'undefined' && Array.isArray((window as any).availableTools)) {
+    return (window as any).availableTools as ToolCatalogEntry[];
+  }
+  return [];
+};
+
+/**
+ * Classifies whether a tool is strictly read-only.
+ * Prefers live MCP `annotations.readOnlyHint` / `readOnly`, then falls back to `STATIC_READ_ONLY_TOOLS`.
+ * Unknown unannotated tools default to `false` (fail-safe: require approval in `safe-auto`).
+ */
+export const isToolReadOnly = (
+  functionName: string,
+  catalog?: ReadonlyArray<ToolCatalogEntry>,
+): boolean => {
+  const cleanName = typeof functionName === 'string' ? functionName.trim() : '';
+  if (!cleanName) return false;
+  const list = catalog ?? getRuntimeToolCatalog();
+  const match = list.find(t => t && t.name === cleanName);
+  if (match) {
+    if (typeof match.annotations?.readOnlyHint === 'boolean') {
+      return match.annotations.readOnlyHint;
+    }
+    if (typeof match.readOnly === 'boolean') {
+      return match.readOnly;
+    }
+  }
+  if (isMetaTool(cleanName)) {
+    return true;
+  }
+  return STATIC_READ_ONLY_TOOLS.has(cleanName);
+};
+
+const getToolRiskTier = (
+  functionName: string,
+): { tier: 'destructive' | 'exec' | 'write'; label: string } => {
+  const match = getRuntimeToolCatalog().find(t => t && t.name === functionName);
+  if (functionName === 'repo_delete' || match?.annotations?.destructiveHint === true) {
+    return { tier: 'destructive', label: 'DESTRUCTIVE' };
+  }
+  if (
+    functionName === 'exec_tool' ||
+    functionName === 'job_submit' ||
+    functionName === 'repo_run_command' ||
+    functionName === 'swarm_dispatch_cli' ||
+    functionName === 'repo_worktree_manage'
+  ) {
+    return { tier: 'exec', label: 'WRITE / EXEC' };
+  }
+  return { tier: 'write', label: 'WRITE / EXEC' };
+};
+
+export const extractUndoIdFromResultText = (text: string): string | null => {
+  if (typeof text !== 'string') return null;
+  const trimmed = text.trim();
+  if (!trimmed || !trimmed.includes('undoId')) return null;
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      if (typeof parsed?.undoId === 'string' && parsed.undoId.trim().length > 0) {
+        return parsed.undoId.trim();
+      }
+    } catch {
+      // Fall through to regex extraction for truncated/wrapped JSON
+    }
+  }
+  const match = /"undoId"\s*:\s*"([^"\\]+)"/.exec(trimmed);
+  return match?.[1]?.trim() || null;
+};
+
+const cardResultObservers = new WeakMap<HTMLElement, MutationObserver>();
+
+const injectUndoButtonIfPresent = (blockDiv: HTMLDivElement, resultsPanel: HTMLDivElement): void => {
+  // If results panel is visible or populated, clear any lingering approval banner
+  if (resultsPanel.style.display !== 'none' || resultsPanel.childElementCount > 0) {
+    blockDiv.querySelector('.mcp-approval-banner')?.remove();
+  }
+
+  const pre = resultsPanel.querySelector<HTMLElement>('.function-result-success .result-pre');
+  if (!pre) return;
+  const undoId = extractUndoIdFromResultText(pre.textContent || '');
+  if (!undoId) return;
+
+  const headerRight = resultsPanel.querySelector<HTMLElement>('.result-header-right');
+  if (!headerRight) return;
+
+  const existingButtons = Array.from(headerRight.querySelectorAll<HTMLButtonElement>('.mcp-undo-button'));
+  if (existingButtons.some(btn => btn.getAttribute('data-undo-id') === undoId)) return;
+
+  existingButtons.forEach(btn => btn.remove());
+
+  const undoBtn = document.createElement('button');
+  undoBtn.type = 'button';
+  undoBtn.className = 'mcp-undo-button';
+  undoBtn.setAttribute('data-undo-id', undoId);
+  undoBtn.textContent = 'Undo';
+  undoBtn.title = `Revert this file change (${undoId})`;
+
+  undoBtn.addEventListener('click', async e => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (undoBtn.disabled) return;
+    undoBtn.disabled = true;
+    undoBtn.classList.remove('mcp-undo-error');
+    undoBtn.textContent = 'Undoing…';
+
+    try {
+      const response = (await chrome.runtime.sendMessage({
+        type: 'mcp:undo-edit',
+        undoId,
+      })) as { ok?: boolean; path?: string; restoredAction?: string; error?: string } | undefined;
+
+      if (response?.ok) {
+        undoBtn.textContent = 'Undone ✓';
+        undoBtn.classList.add('mcp-undo-done');
+        undoBtn.title = response.path ? `Restored ${response.path}` : 'Edit reverted';
+      } else {
+        undoBtn.textContent = 'Undo failed';
+        undoBtn.classList.add('mcp-undo-error');
+        undoBtn.title = response?.error || 'Could not revert edit';
+        setTimeout(() => {
+          undoBtn.disabled = false;
+          undoBtn.classList.remove('mcp-undo-error');
+          undoBtn.textContent = 'Undo';
+        }, 2500);
+      }
+    } catch (err) {
+      undoBtn.textContent = 'Undo failed';
+      undoBtn.classList.add('mcp-undo-error');
+      undoBtn.title = err instanceof Error ? err.message : String(err);
+      setTimeout(() => {
+        undoBtn.disabled = false;
+        undoBtn.classList.remove('mcp-undo-error');
+        undoBtn.textContent = 'Undo';
+      }, 2500);
+    }
+  });
+
+  const toggleBtn = headerRight.querySelector('.result-toggle');
+  if (toggleBtn) {
+    headerRight.insertBefore(undoBtn, toggleBtn);
+  } else {
+    headerRight.appendChild(undoBtn);
+  }
+};
+
+const attachCardResultObserver = (blockDiv: HTMLDivElement): void => {
+  if (cardResultObservers.has(blockDiv)) return;
+  const resultsPanel = blockDiv.querySelector<HTMLDivElement>(
+    '.function-results-panel[data-call-id]:not(.xml-results-panel), .function-results-panel:not(.xml-results-panel)',
+  );
+  if (!resultsPanel || typeof MutationObserver === 'undefined') return;
+
+  const observer = new MutationObserver(() => {
+    injectUndoButtonIfPresent(blockDiv, resultsPanel);
+  });
+  observer.observe(resultsPanel, { childList: true, subtree: true });
+  cardResultObservers.set(blockDiv, observer);
+  injectUndoButtonIfPresent(blockDiv, resultsPanel);
+};
+
+const appendDiffLines = (
+  container: HTMLElement,
+  prefix: '-' | '+',
+  rawText: string,
+  cls: 'mcp-diff-del' | 'mcp-diff-add',
+  maxLines: number = 12,
+): void => {
+  const lines = rawText.split(/\r?\n/);
+  const shown = lines.slice(0, maxLines);
+  for (const line of shown) {
+    const row = document.createElement('div');
+    row.className = `mcp-diff-line ${cls}`;
+    row.textContent = `${prefix} ${line}`;
+    container.appendChild(row);
+  }
+  if (lines.length > maxLines) {
+    const more = document.createElement('div');
+    more.className = 'mcp-diff-more';
+    more.textContent = `… (${lines.length - maxLines} more lines)`;
+    container.appendChild(more);
+  }
+};
+
+const buildApprovalPreviewElement = (functionName: string, params: Record<string, any>): HTMLElement | null => {
+  if (!params || typeof params !== 'object') return null;
+
+  if (functionName === 'repo_patch_file') {
+    const box = document.createElement('div');
+    box.className = 'mcp-diff-preview';
+    if (typeof params.path === 'string' && params.path) {
+      const pathHeader = document.createElement('div');
+      pathHeader.className = 'mcp-approval-path';
+      pathHeader.textContent = params.path;
+      box.appendChild(pathHeader);
+    }
+    let edits: any[] = [];
+    if (Array.isArray(params.edits)) {
+      edits = params.edits;
+    } else if (typeof params.edits === 'string') {
+      try {
+        const parsed = JSON.parse(params.edits);
+        if (Array.isArray(parsed)) edits = parsed;
+      } catch {
+        edits = [];
+      }
+    }
+    const maxHunks = 5;
+    edits.slice(0, maxHunks).forEach((edit, idx) => {
+      if (!edit || typeof edit !== 'object') return;
+      const hunk = document.createElement('div');
+      hunk.className = 'mcp-diff-hunk';
+      if (edits.length > 1) {
+        const label = document.createElement('div');
+        label.className = 'mcp-diff-hunk-label';
+        label.textContent = `Hunk #${idx + 1}${edit.replaceAll ? ' (replaceAll)' : ''}`;
+        hunk.appendChild(label);
+      }
+      if (typeof edit.target === 'string') {
+        appendDiffLines(hunk, '-', edit.target, 'mcp-diff-del', 8);
+      }
+      if (typeof edit.replacement === 'string') {
+        appendDiffLines(hunk, '+', edit.replacement, 'mcp-diff-add', 8);
+      }
+      box.appendChild(hunk);
+    });
+    if (edits.length > maxHunks) {
+      const more = document.createElement('div');
+      more.className = 'mcp-diff-more';
+      more.textContent = `… (+${edits.length - maxHunks} more hunks)`;
+      box.appendChild(more);
+    }
+    return box;
+  }
+
+  if (functionName === 'vscode_apply_edit') {
+    const box = document.createElement('div');
+    box.className = 'mcp-diff-preview';
+    const pathParts: string[] = [];
+    if (typeof params.path === 'string' && params.path) pathParts.push(params.path);
+    if (params.startLine !== undefined) {
+      pathParts.push(`L${params.startLine}${params.endLine !== undefined ? `-${params.endLine}` : ''}`);
+    }
+    if (pathParts.length > 0) {
+      const pathHeader = document.createElement('div');
+      pathHeader.className = 'mcp-approval-path';
+      pathHeader.textContent = pathParts.join(' : ');
+      box.appendChild(pathHeader);
+    }
+    const hunk = document.createElement('div');
+    hunk.className = 'mcp-diff-hunk';
+    if (typeof params.oldText === 'string' && params.oldText.length > 0) {
+      appendDiffLines(hunk, '-', params.oldText, 'mcp-diff-del', 10);
+    }
+    if (typeof params.newText === 'string') {
+      appendDiffLines(hunk, '+', params.newText, 'mcp-diff-add', 10);
+    }
+    box.appendChild(hunk);
+    return box;
+  }
+
+  if (
+    functionName === 'exec_tool' ||
+    functionName === 'job_submit' ||
+    functionName === 'repo_run_command' ||
+    functionName === 'swarm_dispatch_cli'
+  ) {
+    const box = document.createElement('div');
+    box.className = 'mcp-exec-preview';
+    const cmdLine = document.createElement('div');
+    cmdLine.className = 'mcp-exec-cmd';
+    if (functionName === 'swarm_dispatch_cli') {
+      const agent = String(params.agent || 'cli');
+      const prompt = String(params.prompt || '').replace(/\s+/g, ' ').trim();
+      cmdLine.textContent = `$ ${agent} "${prompt.length > 140 ? prompt.slice(0, 140) + '…' : prompt}"`;
+    } else {
+      const bin = String(params.tool || params.command || '');
+      const rawArgs = Array.isArray(params.args)
+        ? params.args
+        : typeof params.args === 'string'
+          ? (() => {
+              try {
+                const p = JSON.parse(params.args);
+                return Array.isArray(p) ? p : [params.args];
+              } catch {
+                return [params.args];
+              }
+            })()
+          : [];
+      const argStr = rawArgs.map((a: unknown) => String(a)).join(' ');
+      cmdLine.textContent = `$ ${bin}${argStr ? ' ' + argStr : ''}`;
+    }
+    box.appendChild(cmdLine);
+
+    if (typeof params.cwd === 'string' && params.cwd.trim()) {
+      const cwdRow = document.createElement('div');
+      cwdRow.className = 'mcp-exec-cwd';
+      cwdRow.textContent = `cwd: ${params.cwd.trim()}`;
+      box.appendChild(cwdRow);
+    }
+    return box;
+  }
+
+  if (functionName === 'repo_write_file') {
+    const box = document.createElement('div');
+    box.className = 'mcp-diff-preview';
+    const contentStr = typeof params.content === 'string' ? params.content : '';
+    const lineCount = contentStr ? contentStr.split(/\r?\n/).length : 0;
+    const pathHeader = document.createElement('div');
+    pathHeader.className = 'mcp-approval-path';
+    pathHeader.textContent = `${String(params.path || '(path)')} · ${lineCount} lines (${contentStr.length.toLocaleString()} chars)`;
+    box.appendChild(pathHeader);
+    if (contentStr) {
+      const hunk = document.createElement('div');
+      hunk.className = 'mcp-diff-hunk';
+      appendDiffLines(hunk, '+', contentStr, 'mcp-diff-add', 6);
+      box.appendChild(hunk);
+    }
+    return box;
+  }
+
+  if (functionName === 'repo_move') {
+    const box = document.createElement('div');
+    box.className = 'mcp-diff-preview';
+    const hunk = document.createElement('div');
+    hunk.className = 'mcp-diff-hunk';
+    if (typeof params.src === 'string') appendDiffLines(hunk, '-', params.src, 'mcp-diff-del', 2);
+    if (typeof params.dst === 'string') appendDiffLines(hunk, '+', params.dst, 'mcp-diff-add', 2);
+    box.appendChild(hunk);
+    return box;
+  }
+
+  if (functionName === 'repo_delete') {
+    const box = document.createElement('div');
+    box.className = 'mcp-diff-preview';
+    const hunk = document.createElement('div');
+    hunk.className = 'mcp-diff-hunk';
+    if (typeof params.path === 'string') appendDiffLines(hunk, '-', params.path, 'mcp-diff-del', 2);
+    box.appendChild(hunk);
+    return box;
+  }
+
+  const keys = Object.keys(params).slice(0, 4);
+  if (keys.length === 0) return null;
+  const box = document.createElement('div');
+  box.className = 'mcp-exec-preview';
+  for (const k of keys) {
+    const row = document.createElement('div');
+    row.className = 'mcp-exec-cwd';
+    const v = typeof params[k] === 'string' ? params[k] : JSON.stringify(params[k]);
+    const clipped = v && v.length > 110 ? v.slice(0, 110) + '…' : v;
+    row.textContent = `${k}: ${clipped}`;
+    box.appendChild(row);
+  }
+  return box;
+};
+
+const renderApprovalBanner = (
+  blockDiv: HTMLDivElement,
+  cardId: string,
+  functionName: string,
+  params: Record<string, any>,
+): void => {
+  if (
+    blockDiv.querySelector('.mcp-approval-banner') ||
+    blockDiv.getAttribute('data-mcp-approved') === '1' ||
+    blockDiv.getAttribute('data-mcp-rejected') === '1' ||
+    blockDiv.getAttribute('data-mcp-manual-executed') === '1' ||
+    blockDiv.classList.contains('exec-success') ||
+    blockDiv.classList.contains('exec-running')
+  ) {
+    return;
+  }
+
+  const { tier, label } = getToolRiskTier(functionName);
+  const banner = document.createElement('div');
+  banner.className = 'mcp-approval-banner';
+  banner.setAttribute('data-risk', tier);
+  banner.addEventListener('click', e => e.stopPropagation());
+
+  const headerRow = document.createElement('div');
+  headerRow.className = 'mcp-approval-header';
+
+  const badge = document.createElement('span');
+  badge.className = 'mcp-risk-badge';
+  badge.setAttribute('data-risk', tier);
+  badge.textContent = label;
+  headerRow.appendChild(badge);
+
+  const title = document.createElement('span');
+  title.className = 'mcp-approval-title';
+  title.textContent = `Safe-Auto paused "${functionName}" for review`;
+  headerRow.appendChild(title);
+
+  banner.appendChild(headerRow);
+
+  const previewEl = buildApprovalPreviewElement(functionName, params);
+  if (previewEl) {
+    banner.appendChild(previewEl);
+  }
+
+  const actionsRow = document.createElement('div');
+  actionsRow.className = 'mcp-approval-actions';
+
+  const approveBtn = document.createElement('button');
+  approveBtn.type = 'button';
+  approveBtn.className = 'mcp-approve-btn';
+  approveBtn.textContent = 'Approve & Run';
+  approveBtn.addEventListener('click', e => {
+    e.preventDefault();
+    e.stopPropagation();
+    blockDiv.setAttribute('data-mcp-approved', '1');
+    banner.remove();
+    const executeBtn = blockDiv.querySelector<HTMLButtonElement>('.execute-button');
+    if (executeBtn) {
+      // Invoke handler with undefined event so components.ts treats this as an explicit manual approval
+      if (typeof executeBtn.onclick === 'function') {
+        void executeBtn.onclick(undefined as unknown as PointerEvent);
+      } else {
+        executeBtn.click();
+      }
+    }
+  });
+
+  const rejectBtn = document.createElement('button');
+  rejectBtn.type = 'button';
+  rejectBtn.className = 'mcp-reject-btn';
+  rejectBtn.textContent = 'Reject';
+  rejectBtn.addEventListener('click', e => {
+    e.preventDefault();
+    e.stopPropagation();
+    blockDiv.setAttribute('data-mcp-rejected', '1');
+    blockDiv.classList.add('exec-rejected');
+    cancelScheduledAutoExecution(cardId, null);
+    banner.classList.add('is-rejected');
+    while (banner.firstChild) banner.removeChild(banner.firstChild);
+    const dismissed = document.createElement('span');
+    dismissed.className = 'mcp-approval-dismissed';
+    dismissed.textContent = `Rejected "${functionName}" (use Run in header to execute manually)`;
+    banner.appendChild(dismissed);
+  });
+
+  actionsRow.appendChild(approveBtn);
+  actionsRow.appendChild(rejectBtn);
+  banner.appendChild(actionsRow);
+
+  const nameRow = blockDiv.querySelector('.function-name');
+  if (nameRow && nameRow.nextSibling) {
+    blockDiv.insertBefore(banner, nameRow.nextSibling);
+  } else {
+    blockDiv.appendChild(banner);
+  }
+};
+
 /**
  * Synchronous eligibility used at the schedule boundary and again immediately before each click.
- * On AI Studio the call must still belong to the current submission turn and the tool must still
- * be enabled. Other hosts keep their existing behavior.
+ * Enforces 3-tier execution mode (`safe-auto` | `manual` | `full-auto`) plus site turn gates.
  */
 const canAutoExecuteNow = (
   block: HTMLElement | null,
@@ -348,6 +893,14 @@ const canAutoExecuteNow = (
 ): boolean => {
   if (!isExtensionContextAlive()) return false;
   if (block?.getAttribute('data-mcp-manual-executed') === '1') return false;
+  if (block?.getAttribute('data-mcp-rejected') === '1') return false;
+
+  // 3-tier execution mode gate
+  if (currentExecutionMode === 'manual') return false;
+  if (currentExecutionMode === 'safe-auto' && !isToolReadOnly(details.functionName)) {
+    return false;
+  }
+
   const automationState = getAutomationState();
   const settingOn = automationState.autoExecute || (isMetaTool(details.functionName) && automationState.autoDiscovery);
   if (!settingOn) return false;
@@ -1922,6 +2475,7 @@ const renderCard = (
       if (!completeParameters) completeParameters = extractJSONParameters(rawContent);
       // Pass the SEGMENT string so the button parses its own name/callId/params.
       addExecuteButton(buttonContainer!, rawContent);
+      attachCardResultObserver(blockDiv);
 
       const automationState = getAutomationState();
       const autoExecuteEnabled = automationState.autoExecute;
@@ -1938,6 +2492,7 @@ const renderCard = (
       if (contentSignature && !alreadyExec) {
         if (
           isInUserMessage(block) ||
+          currentExecutionMode === 'manual' ||
           (autoExecuteEnabled !== true && !(isMeta && autoDiscovery)) ||
           isDiscoveryBlockedByDisableAll(functionName)
         ) {
@@ -1982,6 +2537,11 @@ const renderCard = (
         }
         if (isGeminiBusinessHost() && !canGeminiBusinessAutoExecute(block)) {
           logger.debug(`Auto-execution blocked for historical Gemini Business turn ${cardId} (${functionName})`);
+          return;
+        }
+        if (currentExecutionMode === 'safe-auto' && !isToolReadOnly(functionName)) {
+          renderApprovalBanner(blockDiv, cardId, functionName, completeParameters || {});
+          logger.debug(`Safe-Auto paused mutating tool ${functionName} (${cardId}) for user approval`);
           return;
         }
         if (executionTracker.isBlockExecuted(cardId) === true) {
@@ -2425,6 +2985,7 @@ export const renderFunctionCall = (block: HTMLPreElement, isProcessingRef: { cur
         }
       }
       addExecuteButton(buttonContainer!, rawContent);
+      attachCardResultObserver(blockDiv);
 
       // Setup auto-execution
       const automationState = getAutomationState();
@@ -2445,6 +3006,7 @@ export const renderFunctionCall = (block: HTMLPreElement, isProcessingRef: { cur
       if (contentSignature && !alreadyExec) {
         if (
           isInUserMessage(block) ||
+          currentExecutionMode === 'manual' ||
           (autoExecuteEnabled !== true && !(isMeta && autoDiscovery)) ||
           isDiscoveryBlockedByDisableAll(functionName)
         ) {
@@ -2487,6 +3049,11 @@ export const renderFunctionCall = (block: HTMLPreElement, isProcessingRef: { cur
         }
         if (isGeminiBusinessHost() && !canGeminiBusinessAutoExecute(block)) {
           logger.debug(`Auto-execution blocked for historical Gemini Business turn ${blockId} (${functionName})`);
+          return true;
+        }
+        if (currentExecutionMode === 'safe-auto' && !isToolReadOnly(functionName)) {
+          renderApprovalBanner(blockDiv, blockId, functionName, completeParameters || {});
+          logger.debug(`Safe-Auto paused mutating tool ${functionName} (${blockId}) for user approval`);
           return true;
         }
 

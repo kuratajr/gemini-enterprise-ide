@@ -26,6 +26,89 @@ const isOwnExtensionHost = (el: Element): boolean => {
   return false;
 };
 
+const SHADOW_ROOT_CACHE_TTL_MS = 120;
+const MAX_COLLECTED_ROOTS = 4000;
+
+interface ShadowRootCacheEntry {
+  root: ParentNode;
+  roots: ParentNode[];
+  at: number;
+}
+
+let shadowRootCache: ShadowRootCacheEntry | null = null;
+
+const nowMs = (): number =>
+  typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
+
+const isDefaultDocumentRoot = (root: ParentNode): boolean =>
+  typeof document !== 'undefined' && root === (document as unknown as ParentNode);
+
+/** Drop the cached ShadowRoot list so the next `collectShadowRoots()` call re-walks the page. */
+export function invalidateShadowRootCache(): void {
+  shadowRootCache = null;
+}
+
+const walkShadowRoots = (root: ParentNode): ParentNode[] => {
+  const roots: ParentNode[] = [];
+  const visited = new Set<ParentNode>();
+  const stack: ParentNode[] = [root];
+
+  while (stack.length > 0 && roots.length < MAX_COLLECTED_ROOTS) {
+    const current = stack.pop()!;
+    if (visited.has(current)) continue;
+    visited.add(current);
+    roots.push(current);
+
+    let elements: ArrayLike<Element>;
+    try {
+      elements = current.querySelectorAll('*');
+    } catch {
+      continue;
+    }
+    // Push in reverse document order so pops visit hosts in pre-order DFS document order.
+    for (let i = elements.length - 1; i >= 0; i--) {
+      const el = elements[i];
+      const sr = el.shadowRoot;
+      if (sr && !visited.has(sr) && !isOwnExtensionHost(el)) {
+        stack.push(sr);
+      }
+    }
+  }
+
+  return roots;
+};
+
+/**
+ * Collect `root` plus every reachable open ShadowRoot below it (skipping own-extension hosts and
+ * cycles, bounded at 4000 roots) in pre-order DFS document order. Each element belongs to exactly
+ * one root tree, so one walk is O(N) in page elements.
+ *
+ * For the default `document` root the list is cached for 120 ms so several deep queries within one
+ * tick share a single walk. The cache is dropped when `createDeepShadowObserver` attaches a new
+ * ShadowRoot or `invalidateShadowRootCache()` is called; detached roots are filtered from cached
+ * results. `bypassCache` forces a fresh walk (and refreshes the cache for `document`).
+ */
+export function collectShadowRoots(
+  root: ParentNode | undefined = typeof document !== 'undefined' ? (document as unknown as ParentNode) : undefined,
+  bypassCache: boolean = false,
+): ParentNode[] {
+  if (!root) return [];
+
+  const cacheable = isDefaultDocumentRoot(root);
+  if (cacheable && !bypassCache && shadowRootCache && shadowRootCache.root === root) {
+    if (nowMs() - shadowRootCache.at < SHADOW_ROOT_CACHE_TTL_MS) {
+      return shadowRootCache.roots.filter(r => r === root || (r as unknown as Node).isConnected !== false);
+    }
+  }
+
+  const roots = walkShadowRoots(root);
+  if (cacheable) {
+    shadowRootCache = { root, roots, at: nowMs() };
+    return roots.slice();
+  }
+  return roots;
+}
+
 /**
  * Find the first element matching `selector` within `root` or any descendant open ShadowRoot
  * in pre-order depth-first document order.
@@ -35,6 +118,19 @@ export function querySelectorDeep<T extends Element = HTMLElement>(
   root: ParentNode | undefined = typeof document !== 'undefined' ? document : undefined,
 ): T | null {
   if (!root) return null;
+
+  if (isDefaultDocumentRoot(root)) {
+    const roots = collectShadowRoots(root);
+    for (let i = 0; i < roots.length; i++) {
+      try {
+        const hit = roots[i].querySelector<T>(selector);
+        if (hit) return hit;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
 
   const stack: ParentNode[] = [root];
   const visited = new Set<ParentNode>();
@@ -76,6 +172,26 @@ export function querySelectorAllDeep<T extends Element = HTMLElement>(
 
   const results: T[] = [];
   const seen = new Set<Element>();
+
+  if (isDefaultDocumentRoot(root)) {
+    const roots = collectShadowRoots(root);
+    for (let r = 0; r < roots.length; r++) {
+      try {
+        const matches = roots[r].querySelectorAll<T>(selector);
+        for (let i = 0; i < matches.length; i++) {
+          const m = matches[i];
+          if (!seen.has(m)) {
+            seen.add(m);
+            results.push(m);
+          }
+        }
+      } catch {
+        return results;
+      }
+    }
+    return results;
+  }
+
   const visitedRoots = new Set<ParentNode>();
   const stack: ParentNode[] = [root];
 
@@ -275,6 +391,10 @@ export function createDeepShadowObserver(
     if (disconnected || observedRoots.has(target)) return;
     observedRoots.add(target);
     observer.observe(target, options);
+    if (target !== root) {
+      // A newly observed ShadowRoot changes the reachable root set.
+      invalidateShadowRootCache();
+    }
   };
 
   const inspectElement = (el: Element): void => {

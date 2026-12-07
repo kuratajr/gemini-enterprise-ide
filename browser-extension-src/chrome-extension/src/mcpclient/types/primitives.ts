@@ -1,5 +1,13 @@
 export type PrimitiveType = 'resource' | 'tool' | 'prompt';
 
+export interface ToolAnnotations {
+  title?: string;
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+}
+
 export interface PrimitiveValue {
   name: string;
   description?: string;
@@ -8,6 +16,8 @@ export interface PrimitiveValue {
   input_schema?: any;  // snake_case variant for compatibility
   arguments?: any[];
   schema?: string;     // JSON string representation for legacy compatibility
+  annotations?: ToolAnnotations;
+  readOnly?: boolean;
 }
 
 export interface Primitive {
@@ -22,6 +32,8 @@ export interface NormalizedTool {
   schema: string;
   uri?: string;
   arguments?: any[];
+  annotations?: ToolAnnotations;
+  readOnly?: boolean;
 }
 
 export interface ToolCallRequest {

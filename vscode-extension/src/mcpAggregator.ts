@@ -39,6 +39,7 @@ export interface AggregatedToolEntry {
   name: string;
   description?: string;
   inputSchema: Record<string, unknown>;
+  annotations?: Record<string, unknown>;
 }
 
 export interface AggregatedCallResult {
@@ -526,12 +527,16 @@ export class McpAggregator {
             const inputSchema = isPlainObject(t.inputSchema)
               ? (t.inputSchema as Record<string, unknown>)
               : { type: 'object', properties: {} };
+            const rawAnnotations = isPlainObject((t as { annotations?: unknown }).annotations)
+              ? ((t as { annotations?: Record<string, unknown> }).annotations as Record<string, unknown>)
+              : undefined;
             toolMap.set(namespaced, {
               rawName: rawToolName,
               schema: {
                 name: namespaced,
                 description: rawDesc ? `[${entry.name}] ${rawDesc}` : `[${entry.name}] ${rawToolName}`,
                 inputSchema,
+                ...(rawAnnotations ? { annotations: rawAnnotations } : {}),
               },
             });
           }

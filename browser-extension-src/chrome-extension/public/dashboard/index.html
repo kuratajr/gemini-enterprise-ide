@@ -35,7 +35,7 @@
             <div class="brand-row">
               <h1 class="brand-title">Supper Assistant GE</h1>
               <span class="brand-tag">Powertools Dashboard</span>
-              <span id="ext-version-badge" class="version-pill">v0.3.1</span>
+              <span id="ext-version-badge" class="version-pill">v0.4.0</span>
             </div>
             <p class="brand-subtitle">Giám sát hiệu năng tách riêng theo tài khoản, nhật ký Tool, VS Code MCP Hub &amp; Multi-Tab Swarm</p>
           </div>
@@ -276,6 +276,86 @@
             </div>
             <div id="extra-servers-container" class="servers-grid"></div>
           </article>
+
+          <div class="hub-v4-grid">
+            <article class="glass-panel section-card">
+              <div class="section-header">
+                <div>
+                  <h2 class="section-title">Bảo mật Hub (5-Layer Defense)</h2>
+                  <p id="hub-security-subtitle" class="section-subtitle">Số liệu từ Hub qua background (mcp:get-hub-health)</p>
+                </div>
+                <span id="hub-security-pill" class="status-pill status-neutral">
+                  <span class="status-dot" aria-hidden="true"></span>
+                  <span id="hub-security-pill-text">Đang kiểm tra…</span>
+                </span>
+              </div>
+              <div class="security-meta-grid">
+                <div class="hub-stat-tile">
+                  <span class="hub-stat-label">Transport</span>
+                  <strong id="hub-security-transport" class="hub-stat-value">--</strong>
+                </div>
+                <div class="hub-stat-tile">
+                  <span class="hub-stat-label">Auth</span>
+                  <strong id="hub-security-auth" class="hub-stat-value">--</strong>
+                </div>
+              </div>
+              <div class="security-counter-grid">
+                <div class="counter-tile counter-rose">
+                  <span class="counter-label">CSRF chặn</span>
+                  <strong id="hub-counter-origins" class="counter-value">--</strong>
+                </div>
+                <div class="counter-tile counter-amber">
+                  <span class="counter-label">Đường dẫn mật chặn</span>
+                  <strong id="hub-counter-paths" class="counter-value">--</strong>
+                </div>
+                <div class="counter-tile counter-gold">
+                  <span class="counter-label">Secret đã che</span>
+                  <strong id="hub-counter-secrets" class="counter-value">--</strong>
+                </div>
+                <div class="counter-tile counter-emerald">
+                  <span class="counter-label">Snapshot Undo</span>
+                  <strong id="hub-counter-undo" class="counter-value">--</strong>
+                </div>
+              </div>
+              <p id="hub-security-note" class="muted-meta security-note"></p>
+            </article>
+
+            <article class="glass-panel section-card">
+              <div class="section-header">
+                <div>
+                  <h2 class="section-title">Async Jobs Queue (FIFO)</h2>
+                  <p id="jobs-subtitle" class="section-subtitle">Hàng đợi job_submit trên Hub</p>
+                </div>
+              </div>
+              <div class="security-meta-grid jobs-kpi-grid">
+                <div class="hub-stat-tile">
+                  <span class="hub-stat-label">Đang chạy</span>
+                  <strong id="jobs-running" class="hub-stat-value">--</strong>
+                </div>
+                <div class="hub-stat-tile">
+                  <span class="hub-stat-label">Đang chờ</span>
+                  <strong id="jobs-queued" class="hub-stat-value">--</strong>
+                </div>
+                <div class="hub-stat-tile">
+                  <span class="hub-stat-label">Tổng đã ghi</span>
+                  <strong id="jobs-total" class="hub-stat-value">--</strong>
+                </div>
+              </div>
+              <div class="table-scroll">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Job ID</th>
+                      <th>Tool</th>
+                      <th>Trạng thái</th>
+                      <th>Thời lượng</th>
+                    </tr>
+                  </thead>
+                  <tbody id="jobs-tbody"></tbody>
+                </table>
+              </div>
+            </article>
+          </div>
 
           <article class="glass-panel section-card">
             <div class="section-header">

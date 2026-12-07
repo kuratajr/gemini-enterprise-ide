@@ -8,6 +8,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { McpHubLeader, validateGitIdentifier, type McpHubStatus } from './mcpHub.ts';
 import { McpAggregator, loadMergedMcpServerConfigs, sanitizeServerName } from './mcpAggregator.ts';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import {
   buildWindowsAutoSnapScript,
   clampChatSplitRatio,
@@ -57,7 +59,8 @@ async function connectSseClient(port: number, hostname = '127.0.0.1'): Promise<S
           reject(new Error(`GET /sse returned HTTP ${res.statusCode}`));
           return;
         }
-        assert.equal(res.headers['access-control-allow-origin'], '*');
+        assert.equal(res.headers['access-control-allow-origin'], undefined);
+        assert.equal(res.headers['vary'], 'Origin');
         assert.match(String(res.headers['content-type'] || ''), /text\/event-stream/i);
 
         let buffer = '';
@@ -296,6 +299,7 @@ test('SSE MCP Hub serves /health, /sse -> /message, all 10 tools, Bearer bridge,
     port: 0,
     registryPath,
     getAutoScanRoots: () => [realAutoScanDir],
+    persistSecurityState: false,
     retryIntervalMs: 100,
   });
 
@@ -306,21 +310,27 @@ test('SSE MCP Hub serves /health, /sse -> /message, all 10 tools, Bearer bridge,
     assert.equal(status.role, 'leader');
     assert.ok(status.port > 0);
 
-    // Check OPTIONS CORS preflight
+    // Check OPTIONS CORS preflight (no Origin -> no wildcard ACAO, Vary: Origin set)
     const optRes = await fetch(`http://127.0.0.1:${status.port}/sse`, { method: 'OPTIONS' });
     assert.equal(optRes.status, 204);
-    assert.equal(optRes.headers.get('access-control-allow-origin'), '*');
+    assert.equal(optRes.headers.get('access-control-allow-origin'), null);
+    assert.equal(optRes.headers.get('vary'), 'Origin');
 
     // Check GET /health
     const healthRes = await fetch(`http://127.0.0.1:${status.port}/health`);
     assert.equal(healthRes.status, 200);
     const healthJson = (await healthRes.json()) as Record<string, unknown>;
     assert.equal(healthJson.ok, true);
-    assert.equal(healthJson.version, '0.3.2');
+    assert.equal(healthJson.version, '0.4.0');
     assert.equal(healthJson.role, 'leader');
-    assert.equal(healthJson.builtInTools, 13);
+    assert.equal(healthJson.builtInTools, 25);
     assert.equal(healthJson.aggregatedTools, 0);
-    assert.equal(healthJson.tools, 13);
+    assert.equal(healthJson.tools, 25);
+    assert.equal(healthJson.streamableHttp, true);
+    assert.equal(healthJson.authRequired, false);
+    assert.equal(healthJson.undoCount, 0);
+    assert.ok(healthJson.security && typeof healthJson.security === 'object');
+    assert.ok(healthJson.jobs && typeof healthJson.jobs === 'object');
     assert.deepEqual(healthJson.extraServers, []);
 
     // Unknown sessionId returns 404
@@ -348,14 +358,30 @@ test('SSE MCP Hub serves /health, /sse -> /message, all 10 tools, Bearer bridge,
     const resourcesRes = await client.request('resources/list');
     assert.deepEqual(resourcesRes.resources, []);
 
-    // 3. tools/list -> all 13 built-in tools
+    // 3. tools/list -> all 25 built-in tools with MCP annotations
     const listRes = await client.request('tools/list');
-    const toolNames = (listRes.tools as Array<{ name: string }>).map(t => t.name).sort();
+    const listedTools = listRes.tools as Array<{
+      name: string;
+      annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean };
+    }>;
+    const toolNames = listedTools.map(t => t.name).sort();
     assert.deepEqual(toolNames, [
+      'exec_tool',
+      'job_cancel',
+      'job_list',
+      'job_status',
+      'job_submit',
+      'job_wait',
+      'repo_delete',
       'repo_list_files',
+      'repo_move',
+      'repo_patch_file',
       'repo_read_file',
+      'repo_read_image',
       'repo_run_command',
       'repo_search_text',
+      'repo_stat',
+      'repo_undo_edit',
       'repo_worktree_manage',
       'repo_write_file',
       'swarm_dispatch_cli',
@@ -366,6 +392,9 @@ test('SSE MCP Hub serves /health, /sse -> /message, all 10 tools, Bearer bridge,
       'vscode_list_workspaces',
       'vscode_open_file',
     ]);
+    for (const tool of listedTools) {
+      assert.equal(typeof tool.annotations?.readOnlyHint, 'boolean', `${tool.name} missing readOnlyHint`);
+    }
 
     // 4. vscode_list_workspaces (never exposes token)
     const wsCall = await client.request('tools/call', {
@@ -491,6 +520,7 @@ test('multi-window leader election: hub2 starts standby and promotes when hub1 s
   const hub1 = new McpHubLeader({
     port: 0,
     getAutoScanRoots: () => [],
+    persistSecurityState: false,
     retryIntervalMs: 80,
   });
 
@@ -506,6 +536,7 @@ test('multi-window leader election: hub2 starts standby and promotes when hub1 s
     hub2 = new McpHubLeader({
       port,
       getAutoScanRoots: () => [],
+      persistSecurityState: false,
       retryIntervalMs: 80,
       onStateChange: st => hub2Transitions.push(st.role),
     });
@@ -535,7 +566,7 @@ test('multi-window leader election: hub2 starts standby and promotes when hub1 s
     assert.equal(health.ok, true);
     assert.equal(health.role, 'leader');
     assert.equal(health.port, port);
-    assert.equal(health.tools, 13);
+    assert.equal(health.tools, 25);
 
     const localhostHealthRes = await fetch(`http://localhost:${port}/health`);
     assert.equal(localhostHealthRes.status, 200);
@@ -543,7 +574,7 @@ test('multi-window leader election: hub2 starts standby and promotes when hub1 s
     assert.equal(localhostHealth.ok, true);
     assert.equal(localhostHealth.role, 'leader');
     assert.equal(localhostHealth.port, port);
-    assert.equal(localhostHealth.tools, 13);
+    assert.equal(localhostHealth.tools, 25);
   } finally {
     await hub1.stop();
     if (hub2) await hub2.stop();
@@ -555,6 +586,7 @@ test('dual-stack loopback: /health and /sse work on 127.0.0.1, localhost, and [:
   const hub = new McpHubLeader({
     port: 0,
     getAutoScanRoots: () => [],
+    persistSecurityState: false,
     retryIntervalMs: 100,
   });
 
@@ -572,10 +604,10 @@ test('dual-stack loopback: /health and /sse work on 127.0.0.1, localhost, and [:
       assert.equal(res.status, 200, `GET ${url} should return 200`);
       const body = (await res.json()) as { ok: boolean; version: string; role: string; port: number; tools: number };
       assert.equal(body.ok, true);
-      assert.equal(body.version, '0.3.2');
+      assert.equal(body.version, '0.4.0');
       assert.equal(body.role, 'leader');
       assert.equal(body.port, port);
-      assert.equal(body.tools, 13);
+      assert.equal(body.tools, 25);
     };
 
     await checkHealth(`http://127.0.0.1:${port}/health`);
@@ -593,7 +625,7 @@ test('dual-stack loopback: /health and /sse work on 127.0.0.1, localhost, and [:
       clientInfo: { name: 'dual-stack-localhost-client', version: '1.0.0' },
     });
     assert.equal((localhostInit.serverInfo as { name: string; version: string }).name, 'gemini-enterprise-ide');
-    assert.equal((localhostInit.serverInfo as { name: string; version: string }).version, '0.3.2');
+    assert.equal((localhostInit.serverInfo as { name: string; version: string }).version, '0.4.0');
     localhostClient.close();
     localhostClient = null;
 
@@ -606,7 +638,7 @@ test('dual-stack loopback: /health and /sse work on 127.0.0.1, localhost, and [:
         clientInfo: { name: 'dual-stack-ipv6-client', version: '1.0.0' },
       });
       assert.equal((ipv6Init.serverInfo as { name: string; version: string }).name, 'gemini-enterprise-ide');
-      assert.equal((ipv6Init.serverInfo as { name: string; version: string }).version, '0.3.2');
+      assert.equal((ipv6Init.serverInfo as { name: string; version: string }).version, '0.4.0');
       ipv6Client.close();
       ipv6Client = null;
     }
@@ -617,10 +649,11 @@ test('dual-stack loopback: /health and /sse work on 127.0.0.1, localhost, and [:
   }
 });
 
-test('CORS preflight reflects mcp-protocol-version and allows Private Network Access', async () => {
+test('CORS preflight reflects mcp-protocol-version and echoes extension Origin without wildcard', async () => {
   const hub = new McpHubLeader({
     port: 0,
     getAutoScanRoots: () => [],
+    persistSecurityState: false,
     retryIntervalMs: 100,
   });
 
@@ -640,7 +673,8 @@ test('CORS preflight reflects mcp-protocol-version and allows Private Network Ac
     });
 
     assert.equal(preflightRes.status, 204);
-    assert.equal(preflightRes.headers.get('access-control-allow-origin'), '*');
+    assert.equal(preflightRes.headers.get('access-control-allow-origin'), 'chrome-extension://abcdef');
+    assert.equal(preflightRes.headers.get('vary'), 'Origin');
     assert.equal(preflightRes.headers.get('access-control-allow-private-network'), 'true');
     assert.match(preflightRes.headers.get('access-control-allow-methods') || '', /\bPOST\b/);
     assert.match(preflightRes.headers.get('access-control-allow-methods') || '', /\bDELETE\b/);
@@ -739,7 +773,7 @@ test('McpAggregator connects local stdio mock server, namespaces mock.ping, isol
       "  if (req.method === 'initialize') {",
       "    send({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: req.params?.protocolVersion || '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'mock-stdio', version: '1.0.0' } } });",
       "  } else if (req.method === 'tools/list') {",
-      "    send({ jsonrpc: '2.0', id: req.id, result: { tools: [{ name: 'ping', description: 'Return pong', inputSchema: { type: 'object', properties: { message: { type: 'string' } }, required: ['message'] } }] } });",
+      "    send({ jsonrpc: '2.0', id: req.id, result: { tools: [{ name: 'ping', description: 'Return pong', annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }, inputSchema: { type: 'object', properties: { message: { type: 'string' } }, required: ['message'] } }] } });",
       "  } else if (req.method === 'tools/call') {",
       "    const message = req.params?.arguments?.message ?? '';",
       "    send({ jsonrpc: '2.0', id: req.id, result: { content: [{ type: 'text', text: JSON.stringify({ pong: message }) }] } });",
@@ -772,6 +806,7 @@ test('McpAggregator connects local stdio mock server, namespaces mock.ping, isol
     getAutoScanRoots: () => [],
     getExtraMcpServers: () => ({}),
     getExtraMcpConfigPath: () => configFile,
+    persistSecurityState: false,
     retryIntervalMs: 100,
   });
 
@@ -793,10 +828,10 @@ test('McpAggregator connects local stdio mock server, namespaces mock.ping, isol
       extraServers: Array<{ name: string; transport: string; status: string; toolCount: number; lastError: string | null }>;
     };
     assert.equal(health.ok, true);
-    assert.equal(health.version, '0.3.2');
-    assert.equal(health.builtInTools, 13);
+    assert.equal(health.version, '0.4.0');
+    assert.equal(health.builtInTools, 25);
     assert.equal(health.aggregatedTools, 1);
-    assert.equal(health.tools, 14);
+    assert.equal(health.tools, 26);
 
     const mockStatus = health.extraServers.find(s => s.name === 'mock');
     assert.ok(mockStatus);
@@ -820,8 +855,13 @@ test('McpAggregator connects local stdio mock server, namespaces mock.ping, isol
     await client.notify('notifications/initialized');
 
     const toolsRes = await client.request('tools/list');
-    const names = (toolsRes.tools as Array<{ name: string }>).map(t => t.name);
-    assert.ok(names.includes('mock.ping'), 'mock.ping should be listed in aggregated tools/list');
+    const listedTools = toolsRes.tools as Array<{
+      name: string;
+      annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean };
+    }>;
+    const mockPingTool = listedTools.find(t => t.name === 'mock.ping');
+    assert.ok(mockPingTool, 'mock.ping should be listed in aggregated tools/list');
+    assert.equal(mockPingTool.annotations?.readOnlyHint, true);
 
     const pingCall = await client.request('tools/call', {
       name: 'mock.ping',
@@ -881,6 +921,7 @@ test('repo_worktree_manage validates git identifiers and manages isolated .workt
     port: 0,
     registryPath: path.join(tempDir, 'empty-registry.json'),
     getAutoScanRoots: () => [tempDir],
+    persistSecurityState: false,
     retryIntervalMs: 100,
   });
 
@@ -977,6 +1018,7 @@ test('opt-in guards: repo_run_command and swarm_dispatch_cli reject when disable
     getAutoScanRoots: () => [realWorkspaceDir],
     isShellToolEnabled: () => shellEnabled,
     isCliWorkersEnabled: () => cliEnabled,
+    persistSecurityState: false,
     retryIntervalMs: 100,
   });
 
@@ -1098,6 +1140,7 @@ test('v0.3.2 perf: async repo_search_text pre-skips binary extensions, supports 
     port: 0,
     registryPath,
     getAutoScanRoots: () => [],
+    persistSecurityState: false,
     retryIntervalMs: 100,
   });
 
@@ -1119,13 +1162,16 @@ test('v0.3.2 perf: async repo_search_text pre-skips binary extensions, supports 
     });
     assert.ok(!asciiRes.isError);
     const asciiData = JSON.parse((asciiRes.content as Array<{ text: string }>)[0].text) as {
+      engine?: string;
       searchedFiles: number;
       skippedLargeOrBinary: number;
       matchCount: number;
       matches: Array<{ path: string; line: number }>;
     };
     assert.equal(asciiData.searchedFiles, 1);
-    assert.equal(asciiData.skippedLargeOrBinary, 1);
+    if (asciiData.engine !== 'ripgrep') {
+      assert.equal(asciiData.skippedLargeOrBinary, 1);
+    }
     assert.equal(asciiData.matchCount, 1);
     assert.equal(asciiData.matches[0].path, 'doc.md');
     assert.equal(asciiData.matches[0].line, 2);
@@ -1169,6 +1215,652 @@ test('v0.3.2 perf: async repo_search_text pre-skips binary extensions, supports 
     assert.equal(bData.content.trim(), 'from workspace B');
   } finally {
     if (client) client.close();
+    await hub.stop();
+    fs.rmSync(baseDir, { recursive: true, force: true });
+  }
+});
+
+
+test('v0.4.0 Streamable HTTP POST /mcp & DELETE /mcp E2E (SDK Client + batch + SSE + 202/405)', async () => {
+  const baseDir = makeTempDir('mcp-streamable-v040-');
+  const wsDir = path.join(baseDir, 'ws');
+  fs.mkdirSync(wsDir, { recursive: true });
+  const realWsDir = fs.realpathSync(wsDir);
+  fs.writeFileSync(path.join(realWsDir, 'hello.txt'), 'streamable-ok\n', 'utf8');
+
+  const hub = new McpHubLeader({
+    port: 0,
+    registryPath: path.join(baseDir, 'empty-registry.json'),
+    getAutoScanRoots: () => [realWsDir],
+    persistSecurityState: false,
+    retryIntervalMs: 100,
+  });
+
+  let sdkClient: Client | null = null;
+  let sdkTransport: StreamableHTTPClientTransport | null = null;
+
+  try {
+    const st = await hub.start();
+    const mcpUrl = new URL(`http://127.0.0.1:${st.port}/mcp`);
+
+    // 1. Official @modelcontextprotocol/sdk Client + StreamableHTTPClientTransport roundtrip
+    sdkTransport = new StreamableHTTPClientTransport(mcpUrl);
+    sdkClient = new Client(
+      { name: 'v040-sdk-streamable-test', version: '0.4.0' },
+      { capabilities: {} },
+    );
+    await sdkClient.connect(sdkTransport);
+
+    assert.ok(sdkTransport.sessionId, 'StreamableHTTPClientTransport should receive Mcp-Session-Id');
+    const listed = await sdkClient.listTools();
+    assert.equal(listed.tools.length, 25);
+    const statTool = listed.tools.find(t => t.name === 'repo_stat');
+    assert.equal(statTool?.annotations?.readOnlyHint, true);
+
+    const readRes = await sdkClient.callTool({
+      name: 'repo_read_file',
+      arguments: { path: 'hello.txt' },
+    });
+    assert.ok(!readRes.isError);
+    const readJson = JSON.parse((readRes.content as Array<{ text: string }>)[0].text) as {
+      content: string;
+    };
+    assert.equal(readJson.content.trim(), 'streamable-ok');
+
+    // Explicit DELETE /mcp via SDK terminateSession() -> 204 & session cleared
+    await sdkTransport.terminateSession();
+    assert.equal(sdkTransport.sessionId, undefined);
+    await sdkClient.close();
+    sdkClient = null;
+    sdkTransport = null;
+
+    // 2. Notification-only POST returns HTTP 202 empty body
+    const notifRes = await fetch(mcpUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+    });
+    assert.equal(notifRes.status, 202);
+    assert.equal(await notifRes.text(), '');
+
+    // 3. JSON-RPC batch over POST /mcp
+    const batchRes = await fetch(mcpUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify([
+        { jsonrpc: '2.0', id: 'b1', method: 'ping' },
+        { jsonrpc: '2.0', id: 'b2', method: 'resources/list' },
+      ]),
+    });
+    assert.equal(batchRes.status, 200);
+    const batchJson = (await batchRes.json()) as Array<{ id: string; result?: unknown }>;
+    assert.equal(batchJson.length, 2);
+    assert.equal(batchJson[0].id, 'b1');
+    assert.equal(batchJson[1].id, 'b2');
+
+    // 4. Accept: text/event-stream (without application/json) frames response as SSE
+    const sseFrameRes = await fetch(mcpUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 77, method: 'ping' }),
+    });
+    assert.equal(sseFrameRes.status, 200);
+    assert.match(sseFrameRes.headers.get('content-type') || '', /text\/event-stream/i);
+    const sseText = await sseFrameRes.text();
+    assert.match(sseText, /^event: message\ndata: /m);
+    assert.ok(sseText.includes('"id":77'));
+
+    // 5. GET /mcp returns 405 Method Not Allowed with Allow header
+    const getRes = await fetch(mcpUrl, { method: 'GET', headers: { Accept: 'text/event-stream' } });
+    assert.equal(getRes.status, 405);
+    assert.match(getRes.headers.get('allow') || '', /POST/);
+
+    // 6. Oversized body triggers bounded JSON body 413 check -> invalid JSON returns 400
+    const badJsonRes = await fetch(mcpUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{not-valid-json',
+    });
+    assert.equal(badJsonRes.status, 400);
+  } finally {
+    if (sdkClient) await sdkClient.close().catch(() => undefined);
+    await hub.stop();
+    fs.rmSync(baseDir, { recursive: true, force: true });
+  }
+});
+
+test('v0.4.0 5-Layer HTTP Security: Host guard, Origin CSRF 403, /v1/pair, Bearer auth 401 -> 200, /v1/bridge/info', async () => {
+  const baseDir = makeTempDir('mcp-sec-http-v040-');
+  const wsDir = path.join(baseDir, 'ws');
+  const stateDir = path.join(baseDir, 'sec-state');
+  fs.mkdirSync(wsDir, { recursive: true });
+  const realWsDir = fs.realpathSync(wsDir);
+
+  const hub = new McpHubLeader({
+    port: 0,
+    registryPath: path.join(baseDir, 'empty-registry.json'),
+    getAutoScanRoots: () => [realWsDir],
+    requireBearerAuth: true,
+    securityStateDir: stateDir,
+    persistSecurityState: false,
+    retryIntervalMs: 100,
+  });
+
+  try {
+    const st = await hub.start();
+    const base = `http://127.0.0.1:${st.port}`;
+
+    // 1. Web Origin CSRF (https://evil.example and null) blocked with 403
+    const evilOriginRes = await fetch(`${base}/health`, {
+      headers: { Origin: 'https://evil.example' },
+    });
+    assert.equal(evilOriginRes.status, 403);
+    const nullOriginRes = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { Origin: 'null', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+    });
+    assert.equal(nullOriginRes.status, 403);
+
+    // 2. Non-loopback Host header (DNS rebinding) rejected with 403
+    const badHostRes = await new Promise<{ statusCode: number; body: string }>((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: '127.0.0.1',
+          port: st.port,
+          path: '/health',
+          method: 'GET',
+          headers: { Host: 'attacker.example:3006' },
+        },
+        res => {
+          const chunks: Buffer[] = [];
+          res.on('data', c => chunks.push(c as Buffer));
+          res.on('end', () =>
+            resolve({
+              statusCode: res.statusCode ?? 0,
+              body: Buffer.concat(chunks).toString('utf8'),
+            }),
+          );
+        },
+      );
+      req.on('error', reject);
+      req.end();
+    });
+    assert.equal(badHostRes.statusCode, 403);
+
+    // 3. Unauthenticated /v1/bridge/info, /mcp, and /sse return 401 when requireBearerAuth=true
+    const unauthInfo = await fetch(`${base}/v1/bridge/info`);
+    assert.equal(unauthInfo.status, 401);
+    assert.match(unauthInfo.headers.get('www-authenticate') || '', /Bearer/i);
+
+    const unauthMcp = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+    });
+    assert.equal(unauthMcp.status, 401);
+
+    const unauthSse = await fetch(`${base}/sse`);
+    assert.equal(unauthSse.status, 401);
+
+    // 4. GET /v1/pair refuses non-extension callers (403) and grants token to chrome-extension:// Origin (200)
+    const pairNoOrigin = await fetch(`${base}/v1/pair`);
+    assert.equal(pairNoOrigin.status, 403);
+
+    const extOrigin = 'chrome-extension://testpairabcdef12345';
+    const pairExt = await fetch(`${base}/v1/pair`, {
+      headers: { Origin: extOrigin },
+    });
+    assert.equal(pairExt.status, 200);
+    assert.equal(pairExt.headers.get('access-control-allow-origin'), extOrigin);
+    const pairJson = (await pairExt.json()) as {
+      ok: boolean;
+      token: string;
+      version: string;
+      port: number;
+      authRequired: boolean;
+    };
+    assert.equal(pairJson.ok, true);
+    assert.match(pairJson.token, /^[0-9a-f]{64}$/);
+    assert.equal(pairJson.version, '0.4.0');
+    assert.equal(pairJson.port, st.port);
+    assert.equal(pairJson.authRequired, true);
+
+    // 5. Authenticated GET /v1/bridge/info returns 25 tools with readOnly/destructive/annotations + security counters
+    const infoRes = await fetch(`${base}/v1/bridge/info`, {
+      headers: { Origin: extOrigin, Authorization: `Bearer ${pairJson.token}` },
+    });
+    assert.equal(infoRes.status, 200);
+    const infoJson = (await infoRes.json()) as {
+      ok: boolean;
+      toolCount: number;
+      tools: Array<{ name: string; readOnly?: boolean; destructive?: boolean }>;
+      security: { blockedOrigins: number; blockedAuth: number };
+    };
+    assert.equal(infoJson.ok, true);
+    assert.equal(infoJson.toolCount, 25);
+    const readTool = infoJson.tools.find(t => t.name === 'repo_read_file');
+    const delTool = infoJson.tools.find(t => t.name === 'repo_delete');
+    assert.equal(readTool?.readOnly, true);
+    assert.equal(delTool?.readOnly, false);
+    assert.equal(delTool?.destructive, true);
+    assert.ok(infoJson.security.blockedOrigins >= 3);
+    assert.ok(infoJson.security.blockedAuth >= 4);
+
+    // 6. Wrong Bearer token returns 401 and authenticated POST /mcp succeeds with 200
+    const badBearer = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer wrong-token-0000',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+    });
+    assert.equal(badBearer.status, 401);
+
+    const okMcp = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: {
+        Origin: extOrigin,
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${pairJson.token}`,
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'ping' }),
+    });
+    assert.equal(okMcp.status, 200);
+    assert.equal(okMcp.headers.get('access-control-allow-origin'), extOrigin);
+  } finally {
+    await hub.stop();
+    fs.rmSync(baseDir, { recursive: true, force: true });
+  }
+});
+
+test('v0.4.0 File security: .env/sensitive gate, always-blocked writes, hardlink block, and Layer 4 secret redaction', async () => {
+  const baseDir = makeTempDir('mcp-filesec-v040-');
+  const wsDir = path.join(baseDir, 'ws');
+  const outsideDir = path.join(baseDir, 'outside');
+  fs.mkdirSync(wsDir, { recursive: true });
+  fs.mkdirSync(outsideDir, { recursive: true });
+  const realWsDir = fs.realpathSync(wsDir);
+  const realOutsideDir = fs.realpathSync(outsideDir);
+
+  fs.writeFileSync(path.join(realWsDir, '.env'), 'DB_PASSWORD=supersecret_123\n', 'utf8');
+  fs.writeFileSync(path.join(realWsDir, 'normal.txt'), 'safe content\n', 'utf8');
+  fs.writeFileSync(
+    path.join(realWsDir, 'leaks.txt'),
+    [
+      'GITHUB=ghp_1234567890abcdefghij123456',
+      'GCP=AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namWX5123',
+      '-----BEGIN RSA PRIVATE KEY-----',
+      'MIIEowIBAAKCAQEAtestprivatekeybody',
+      '-----END RSA PRIVATE KEY-----',
+    ].join('\n'),
+    'utf8',
+  );
+
+  // Create a hardlinked file inside workspace pointing to an outside secret (does not require admin on NTFS)
+  const outsideSecret = path.join(realOutsideDir, 'outside-secret.txt');
+  const hardlinkInside = path.join(realWsDir, 'hardlinked.txt');
+  fs.writeFileSync(outsideSecret, 'TOP_SECRET_OUTSIDE_DATA\n', 'utf8');
+  fs.linkSync(outsideSecret, hardlinkInside);
+
+  let allowSensitive = false;
+  const hub = new McpHubLeader({
+    port: 0,
+    registryPath: path.join(baseDir, 'empty-registry.json'),
+    getAutoScanRoots: () => [realWsDir],
+    isSensitiveReadAllowed: () => allowSensitive,
+    persistSecurityState: false,
+    retryIntervalMs: 100,
+  });
+
+  let client: Client | null = null;
+  try {
+    const st = await hub.start();
+    const transport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${st.port}/mcp`));
+    client = new Client({ name: 'filesec-test', version: '0.4.0' }, { capabilities: {} });
+    await client.connect(transport);
+
+    // 1. Sensitive .env is hidden from repo_list_files and denied on repo_read_file by default
+    const listRes1 = await client.callTool({ name: 'repo_list_files', arguments: {} });
+    const listData1 = JSON.parse((listRes1.content as Array<{ text: string }>)[0].text) as {
+      entries: Array<{ path: string }>;
+    };
+    assert.equal(listData1.entries.some(e => e.path === '.env'), false);
+
+    const readEnvBlocked = await client.callTool({ name: 'repo_read_file', arguments: { path: '.env' } });
+    assert.equal(readEnvBlocked.isError, true);
+    assert.match((readEnvBlocked.content as Array<{ text: string }>)[0].text, /allowSensitiveRead|protected/i);
+
+    // 2. Hardlinked file (nlink > 1) is blocked
+    const readHardlink = await client.callTool({
+      name: 'repo_read_file',
+      arguments: { path: 'hardlinked.txt' },
+    });
+    assert.equal(readHardlink.isError, true);
+    assert.match((readHardlink.content as Array<{ text: string }>)[0].text, /hardlink/i);
+
+    // 3. Toggling allowSensitive = true permits reading .env, while writing .env remains ALWAYS blocked
+    allowSensitive = true;
+    const readEnvAllowed = await client.callTool({ name: 'repo_read_file', arguments: { path: '.env' } });
+    assert.ok(!readEnvAllowed.isError);
+    assert.match((readEnvAllowed.content as Array<{ text: string }>)[0].text, /DB_PASSWORD=supersecret_123/);
+
+    const writeEnvAlwaysBlocked = await client.callTool({
+      name: 'repo_write_file',
+      arguments: { path: '.env', content: 'HACKED=1\n' },
+    });
+    assert.equal(writeEnvAlwaysBlocked.isError, true);
+    assert.match((writeEnvAlwaysBlocked.content as Array<{ text: string }>)[0].text, /always blocked|Access denied/i);
+
+    // 4. Layer 4 Secret Redaction redacts GitHub PAT, Google API key, and PEM blocks from tool outputs
+    const readLeaks = await client.callTool({ name: 'repo_read_file', arguments: { path: 'leaks.txt' } });
+    assert.ok(!readLeaks.isError);
+    const leakedOut = (readLeaks.content as Array<{ text: string }>)[0].text;
+    assert.equal(leakedOut.includes('ghp_1234567890abcdefghij123456'), false);
+    assert.equal(leakedOut.includes('AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namWX5123'), false);
+    assert.equal(leakedOut.includes('MIIEowIBAAKCAQEAtestprivatekeybody'), false);
+    assert.match(leakedOut, /\[REDACTED_SECRET\]/);
+
+    const healthAfter = await (await fetch(`http://127.0.0.1:${st.port}/health`)).json() as {
+      security: { blockedPaths: number; redactedSecrets: number };
+    };
+    assert.ok(healthAfter.security.blockedPaths >= 3);
+    assert.ok(healthAfter.security.redactedSecrets >= 3);
+  } finally {
+    if (client) await client.close().catch(() => undefined);
+    await hub.stop();
+    fs.rmSync(baseDir, { recursive: true, force: true });
+  }
+});
+
+test('v0.4.0 New file tools: repo_stat, repo_read_image, repo_patch_file, repo_move, repo_delete, and repo_undo_edit', async () => {
+  const baseDir = makeTempDir('mcp-newtools-v040-');
+  const wsDir = path.join(baseDir, 'ws');
+  fs.mkdirSync(path.join(wsDir, 'sub', 'empty'), { recursive: true });
+  const realWsDir = fs.realpathSync(wsDir);
+
+  fs.writeFileSync(path.join(realWsDir, 'notes.txt'), 'alpha\nbeta\nalpha\n', 'utf8');
+  // Valid minimal PNG header (signature + IHDR chunk with 2x3 dimensions)
+  const pngHeader = Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0x00, 0x00, 0x00, 0x0d,
+    0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x02,
+    0x00, 0x00, 0x00, 0x03,
+    0x08, 0x06, 0x00, 0x00, 0x00,
+  ]);
+  fs.writeFileSync(path.join(realWsDir, 'tiny.png'), pngHeader);
+  fs.writeFileSync(path.join(realWsDir, 'spoofed.png'), 'not a real png file', 'utf8');
+
+  const hub = new McpHubLeader({
+    port: 0,
+    registryPath: path.join(baseDir, 'empty-registry.json'),
+    getAutoScanRoots: () => [realWsDir],
+    persistSecurityState: false,
+    retryIntervalMs: 100,
+  });
+
+  let client: Client | null = null;
+  try {
+    const st = await hub.start();
+    const transport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${st.port}/mcp`));
+    client = new Client({ name: 'new-tools-test', version: '0.4.0' }, { capabilities: {} });
+    await client.connect(transport);
+
+    // 1. repo_stat (existing file + missing file + directory)
+    const statFile = await client.callTool({ name: 'repo_stat', arguments: { path: 'notes.txt' } });
+    assert.ok(!statFile.isError);
+    const statData = JSON.parse((statFile.content as Array<{ text: string }>)[0].text) as {
+      exists: boolean;
+      type: string;
+      lineCount: number;
+      isBinary: boolean;
+    };
+    assert.equal(statData.exists, true);
+    assert.equal(statData.type, 'file');
+    assert.equal(statData.isBinary, false);
+    assert.equal(statData.lineCount, 4);
+
+    const statMissing = await client.callTool({ name: 'repo_stat', arguments: { path: 'missing.txt' } });
+    assert.equal(JSON.parse((statMissing.content as Array<{ text: string }>)[0].text).exists, false);
+
+    // 2. repo_read_image (valid PNG returns multimodal image content; spoofed .png rejected)
+    const imgRes = await client.callTool({ name: 'repo_read_image', arguments: { path: 'tiny.png' } });
+    assert.ok(!imgRes.isError);
+    const imgContent = imgRes.content as Array<{ type: string; data?: string; mimeType?: string; text?: string }>;
+    assert.equal(imgContent[0].type, 'image');
+    assert.equal(imgContent[0].mimeType, 'image/png');
+    assert.equal(imgContent[0].data, pngHeader.toString('base64'));
+    const imgMeta = JSON.parse(imgContent[1].text || '{}') as { width: number; height: number };
+    assert.equal(imgMeta.width, 2);
+    assert.equal(imgMeta.height, 3);
+
+    const badImg = await client.callTool({ name: 'repo_read_image', arguments: { path: 'spoofed.png' } });
+    assert.equal(badImg.isError, true);
+    assert.match((badImg.content as Array<{ text: string }>)[0].text, /magic/i);
+
+    // 3. repo_patch_file rejects ambiguous target unless replaceAll: true, then returns undoId
+    const ambigPatch = await client.callTool({
+      name: 'repo_patch_file',
+      arguments: { path: 'notes.txt', edits: [{ target: 'alpha', replacement: 'omega' }] },
+    });
+    assert.equal(ambigPatch.isError, true);
+    assert.match((ambigPatch.content as Array<{ text: string }>)[0].text, /ambiguous/i);
+
+    const okPatch = await client.callTool({
+      name: 'repo_patch_file',
+      arguments: {
+        path: 'notes.txt',
+        edits: [
+          { target: 'beta', replacement: 'BETA' },
+          { target: 'alpha', replacement: 'omega', replaceAll: true },
+        ],
+      },
+    });
+    assert.ok(!okPatch.isError);
+    const patchJson = JSON.parse((okPatch.content as Array<{ text: string }>)[0].text) as {
+      replacements: number;
+      undoId: string;
+    };
+    assert.equal(patchJson.replacements, 3);
+    assert.equal(fs.readFileSync(path.join(realWsDir, 'notes.txt'), 'utf8'), 'omega\nBETA\nomega\n');
+
+    // 4. repo_undo_edit reverts repo_patch_file cleanly
+    const undoPatch = await client.callTool({
+      name: 'repo_undo_edit',
+      arguments: { undoId: patchJson.undoId },
+    });
+    assert.ok(!undoPatch.isError);
+    assert.equal(fs.readFileSync(path.join(realWsDir, 'notes.txt'), 'utf8'), 'alpha\nbeta\nalpha\n');
+
+    // 5. repo_move moves file and refuses moving directory into itself
+    const moveRes = await client.callTool({
+      name: 'repo_move',
+      arguments: { src: 'notes.txt', dst: path.join('sub', 'moved.txt') },
+    });
+    assert.ok(!moveRes.isError);
+    assert.equal(fs.existsSync(path.join(realWsDir, 'notes.txt')), false);
+    assert.equal(fs.readFileSync(path.join(realWsDir, 'sub', 'moved.txt'), 'utf8'), 'alpha\nbeta\nalpha\n');
+
+    const selfMove = await client.callTool({
+      name: 'repo_move',
+      arguments: { src: 'sub', dst: path.join('sub', 'nested') },
+    });
+    assert.equal(selfMove.isError, true);
+
+    // 6. repo_delete deletes file with undoId, refuses non-empty dir, removes empty dir with allowEmptyDir
+    const delFile = await client.callTool({
+      name: 'repo_delete',
+      arguments: { path: path.join('sub', 'moved.txt') },
+    });
+    assert.ok(!delFile.isError);
+    const delFileJson = JSON.parse((delFile.content as Array<{ text: string }>)[0].text) as { undoId: string };
+    assert.equal(fs.existsSync(path.join(realWsDir, 'sub', 'moved.txt')), false);
+
+    const undoDelete = await client.callTool({
+      name: 'repo_undo_edit',
+      arguments: { undoId: delFileJson.undoId },
+    });
+    assert.ok(!undoDelete.isError);
+    assert.equal(fs.readFileSync(path.join(realWsDir, 'sub', 'moved.txt'), 'utf8'), 'alpha\nbeta\nalpha\n');
+
+    const nonEmptyDirDel = await client.callTool({
+      name: 'repo_delete',
+      arguments: { path: 'sub', allowEmptyDir: true },
+    });
+    assert.equal(nonEmptyDirDel.isError, true);
+
+    const emptyDirDel = await client.callTool({
+      name: 'repo_delete',
+      arguments: { path: path.join('sub', 'empty'), allowEmptyDir: true },
+    });
+    assert.ok(!emptyDirDel.isError);
+    assert.equal(fs.existsSync(path.join(realWsDir, 'sub', 'empty')), false);
+  } finally {
+    if (client) await client.close().catch(() => undefined);
+    await hub.stop();
+    fs.rmSync(baseDir, { recursive: true, force: true });
+  }
+});
+
+test('v0.4.0 exec_tool allowlist & Async FIFO Job Queue: job_submit, job_wait, job_status, job_list, job_cancel', async () => {
+  const baseDir = makeTempDir('mcp-exec-jobs-v040-');
+  const repoDir = path.join(baseDir, 'repo');
+  fs.mkdirSync(repoDir, { recursive: true });
+  const realRepoDir = fs.realpathSync(repoDir);
+
+  childProcess.execFileSync('git', ['init'], { cwd: realRepoDir, stdio: 'ignore' });
+  childProcess.execFileSync('git', ['config', 'user.email', 'ci@example.local'], { cwd: realRepoDir, stdio: 'ignore' });
+  childProcess.execFileSync('git', ['config', 'user.name', 'CI'], { cwd: realRepoDir, stdio: 'ignore' });
+  fs.writeFileSync(path.join(realRepoDir, 'a.txt'), 'init\n', 'utf8');
+  childProcess.execFileSync('git', ['add', 'a.txt'], { cwd: realRepoDir, stdio: 'ignore' });
+  childProcess.execFileSync('git', ['commit', '-m', 'initial-commit-msg'], { cwd: realRepoDir, stdio: 'ignore' });
+
+  const hub = new McpHubLeader({
+    port: 0,
+    registryPath: path.join(baseDir, 'empty-registry.json'),
+    getAutoScanRoots: () => [realRepoDir],
+    persistSecurityState: false,
+    retryIntervalMs: 100,
+  });
+
+  let client: Client | null = null;
+  try {
+    const st = await hub.start();
+    const transport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${st.port}/mcp`));
+    client = new Client({ name: 'exec-jobs-test', version: '0.4.0' }, { capabilities: {} });
+    await client.connect(transport);
+
+    // 1. exec_tool runs allowlisted git status cleanly and rejects dangerous `-c` injection flag
+    const gitStatus = await client.callTool({
+      name: 'exec_tool',
+      arguments: { tool: 'git', args: ['status', '--short'], cwd: realRepoDir },
+    });
+    assert.ok(!gitStatus.isError, `exec_tool git status failed: ${JSON.stringify(gitStatus)}`);
+    const statusJson = JSON.parse((gitStatus.content as Array<{ text: string }>)[0].text) as {
+      ok: boolean;
+      exitCode: number;
+    };
+    assert.equal(statusJson.ok, true);
+    assert.equal(statusJson.exitCode, 0);
+
+    const badGitFlag = await client.callTool({
+      name: 'exec_tool',
+      arguments: { tool: 'git', args: ['-c', 'core.fsmonitor=whoami', 'status'], cwd: realRepoDir },
+    });
+    assert.equal(badGitFlag.isError, true);
+
+    // 2. job_submit + job_wait + job_status + job_list + job_cancel
+    const submitRes = await client.callTool({
+      name: 'job_submit',
+      arguments: { tool: 'git', args: ['log', '-n', '1', '--oneline'], cwd: realRepoDir },
+    });
+    assert.ok(!submitRes.isError);
+    const submitted = JSON.parse((submitRes.content as Array<{ text: string }>)[0].text) as {
+      ok: boolean;
+      job: { jobId: string };
+    };
+    assert.equal(submitted.ok, true);
+    const jobId = submitted.job.jobId;
+
+    const waitRes = await client.callTool({
+      name: 'job_wait',
+      arguments: { jobId, waitSec: 15 },
+    });
+    assert.ok(!waitRes.isError);
+    const waited = JSON.parse((waitRes.content as Array<{ text: string }>)[0].text) as {
+      completed: boolean;
+      job: { status: string; stdout: string };
+    };
+    assert.equal(waited.completed, true);
+    assert.equal(waited.job.status, 'succeeded');
+    assert.match(waited.job.stdout, /initial-commit-msg/);
+
+    const statusCall = await client.callTool({ name: 'job_status', arguments: { jobId } });
+    assert.equal(JSON.parse((statusCall.content as Array<{ text: string }>)[0].text).job.jobId, jobId);
+
+    const listCall = await client.callTool({ name: 'job_list', arguments: { limit: 10 } });
+    const listData = JSON.parse((listCall.content as Array<{ text: string }>)[0].text) as {
+      jobs: Array<{ jobId: string }>;
+    };
+    assert.ok(listData.jobs.some(j => j.jobId === jobId));
+
+    const cancelCall = await client.callTool({ name: 'job_cancel', arguments: { jobId } });
+    assert.ok(!cancelCall.isError);
+  } finally {
+    if (client) await client.close().catch(() => undefined);
+    await hub.stop();
+    fs.rmSync(baseDir, { recursive: true, force: true });
+  }
+});
+
+test('v0.4.0 updatePort restart lifecycle preserves HubJobQueue and live setRequireBearerAuth toggle', async () => {
+  const baseDir = makeTempDir('mcp-restart-v040-');
+  const wsDir = path.join(baseDir, 'ws');
+  fs.mkdirSync(wsDir, { recursive: true });
+  const realWsDir = fs.realpathSync(wsDir);
+  childProcess.execFileSync('git', ['init'], { cwd: realWsDir, stdio: 'ignore' });
+
+  const hub = new McpHubLeader({
+    port: 0,
+    registryPath: path.join(baseDir, 'empty-registry.json'),
+    getAutoScanRoots: () => [realWsDir],
+    requireBearerAuth: true,
+    securityStateDir: path.join(baseDir, 'sec'),
+    persistSecurityState: false,
+    retryIntervalMs: 100,
+  });
+
+  try {
+    const s1 = await hub.start();
+    assert.equal(s1.role, 'leader');
+    assert.equal(s1.authRequired, true);
+
+    // Restart hub via updatePort(0) -> fresh HubJobQueue must accept jobs & live auth toggle must work
+    const s2 = await hub.updatePort(0);
+    assert.equal(s2.role, 'leader');
+    assert.equal((await fetch(`http://127.0.0.1:${s2.port}/mcp`, { method: 'POST', body: '{}' })).status, 401);
+
+    hub.setRequireBearerAuth(false);
+    assert.equal(hub.getStatus().authRequired, false);
+
+    const jobSubmit = await fetch(`http://127.0.0.1:${s2.port}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'job_submit', arguments: { tool: 'git', args: ['status'], cwd: realWsDir } },
+      }),
+    });
+    assert.equal(jobSubmit.status, 200);
+    const body = (await jobSubmit.json()) as {
+      result?: { isError?: boolean; content: Array<{ text: string }> };
+    };
+    assert.ok(!body.result?.isError, `Expected job_submit to succeed after updatePort: ${JSON.stringify(body)}`);
+  } finally {
     await hub.stop();
     fs.rmSync(baseDir, { recursive: true, force: true });
   }

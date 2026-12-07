@@ -110,6 +110,21 @@
     hubOfflineBanner: document.getElementById('hub-offline-banner'),
     extraServersCount: document.getElementById('extra-servers-count'),
     extraServersContainer: document.getElementById('extra-servers-container'),
+    hubSecuritySubtitle: document.getElementById('hub-security-subtitle'),
+    hubSecurityPill: document.getElementById('hub-security-pill'),
+    hubSecurityPillText: document.getElementById('hub-security-pill-text'),
+    hubSecurityTransport: document.getElementById('hub-security-transport'),
+    hubSecurityAuth: document.getElementById('hub-security-auth'),
+    hubCounterOrigins: document.getElementById('hub-counter-origins'),
+    hubCounterPaths: document.getElementById('hub-counter-paths'),
+    hubCounterSecrets: document.getElementById('hub-counter-secrets'),
+    hubCounterUndo: document.getElementById('hub-counter-undo'),
+    hubSecurityNote: document.getElementById('hub-security-note'),
+    jobsSubtitle: document.getElementById('jobs-subtitle'),
+    jobsRunning: document.getElementById('jobs-running'),
+    jobsQueued: document.getElementById('jobs-queued'),
+    jobsTotal: document.getElementById('jobs-total'),
+    jobsTbody: document.getElementById('jobs-tbody'),
     refreshScreenshotBtn: document.getElementById('refresh-screenshot-btn'),
     screenshotPreviewBox: document.getElementById('screenshot-preview-box'),
 
@@ -462,6 +477,30 @@
     state.hub.endpoint = endpoint;
     if (els.hubEndpointSubtitle) {
       els.hubEndpointSubtitle.textContent = `Endpoint: ${endpoint}`;
+    }
+
+    // Prefer background `mcp:get-hub-health` (attaches auto-paired loopback Bearer token cleanly).
+    const bgRes = await sendRuntimeMessage({ type: 'mcp:get-hub-health' });
+    if (bgRes && bgRes.ok && bgRes.health && typeof bgRes.health === 'object') {
+      state.hub.online = true;
+      state.hub.data = bgRes.health;
+      state.hub.error = null;
+      state.hub.loading = false;
+      renderGlobalBadges();
+      renderServersTab();
+      return;
+    }
+
+    const bgUnsupported =
+      !bgRes || /unhandled|unavailable|empty response/i.test(String(bgRes.error || ''));
+    if (!bgUnsupported) {
+      state.hub.online = false;
+      state.hub.data = null;
+      state.hub.error = bgRes.error || 'Hub offline';
+      state.hub.loading = false;
+      renderGlobalBadges();
+      renderServersTab();
+      return;
     }
 
     const controller = new AbortController();
@@ -1184,6 +1223,131 @@
     }
   }
 
+  function statusMetaForJob(status) {
+    switch (String(status || '').toLowerCase()) {
+      case 'running':
+        return { cls: 'status-ok', label: 'Running' };
+      case 'queued':
+        return { cls: 'status-warn', label: 'Queued' };
+      case 'succeeded':
+        return { cls: 'status-gold', label: 'Succeeded' };
+      case 'failed':
+        return { cls: 'status-danger', label: 'Failed' };
+      case 'timed_out':
+        return { cls: 'status-danger', label: 'Timed out' };
+      case 'cancelled':
+        return { cls: 'status-neutral', label: 'Cancelled' };
+      default:
+        return { cls: 'status-neutral', label: String(status || 'unknown') };
+    }
+  }
+
+  function renderHubSecurityAndJobs(health) {
+    // 1. Bảo mật Hub (5-Layer Defense)
+    if (els.hubSecurityPill && els.hubSecurityPillText) {
+      els.hubSecurityPill.classList.remove('status-ok', 'status-warn', 'status-danger', 'status-neutral');
+      if (!health) {
+        els.hubSecurityPill.classList.add('status-danger');
+        els.hubSecurityPillText.textContent = 'Offline';
+      } else if (health.authRequired === true) {
+        els.hubSecurityPill.classList.add('status-ok');
+        els.hubSecurityPillText.textContent = '5-Layer Active';
+      } else {
+        els.hubSecurityPill.classList.add('status-warn');
+        els.hubSecurityPillText.textContent = 'Origin Guard Only';
+      }
+    }
+
+    const sec = health && health.security && typeof health.security === 'object' ? health.security : null;
+    if (els.hubSecurityTransport) {
+      els.hubSecurityTransport.textContent = !health
+        ? '--'
+        : health.streamableHttp === true
+          ? 'Streamable HTTP /mcp + /sse'
+          : 'SSE /sse';
+    }
+    if (els.hubSecurityAuth) {
+      els.hubSecurityAuth.textContent = !health
+        ? '--'
+        : health.authRequired === true
+          ? 'Auto-Paired Bearer'
+          : 'Bearer tắt (chỉ Origin Guard)';
+    }
+    if (els.hubCounterOrigins) els.hubCounterOrigins.textContent = sec ? String(Number(sec.blockedOrigins) || 0) : '--';
+    if (els.hubCounterPaths) els.hubCounterPaths.textContent = sec ? String(Number(sec.blockedPaths) || 0) : '--';
+    if (els.hubCounterSecrets) els.hubCounterSecrets.textContent = sec ? String(Number(sec.redactedSecrets) || 0) : '--';
+    if (els.hubCounterUndo) {
+      els.hubCounterUndo.textContent =
+        health && health.undoCount !== undefined && health.undoCount !== null ? String(Number(health.undoCount) || 0) : '--';
+    }
+    if (els.hubSecurityNote) {
+      if (!health) {
+        els.hubSecurityNote.textContent = 'Hub đang ngoại tuyến — chưa thể đọc bộ đếm bảo mật.';
+      } else if (sec) {
+        const blockedAuth = Number(sec.blockedAuth) || 0;
+        els.hubSecurityNote.textContent = `Token sai / brute-force bị chặn: ${blockedAuth} · Tự che secret trên mọi kết quả tool và audit log.`;
+      } else {
+        els.hubSecurityNote.textContent = 'Hub hiện tại chưa trả trường security (cần VS Code Extension v0.4.0 trở lên).';
+      }
+    }
+
+    // 2. Async Jobs Queue (FIFO)
+    const jobs = health && health.jobs && typeof health.jobs === 'object' ? health.jobs : null;
+    if (els.jobsRunning) els.jobsRunning.textContent = jobs ? String(Number(jobs.running) || 0) : '--';
+    if (els.jobsQueued) els.jobsQueued.textContent = jobs ? String(Number(jobs.queued) || 0) : '--';
+    if (els.jobsTotal) els.jobsTotal.textContent = jobs ? String(Number(jobs.total) || 0) : '--';
+
+    if (els.jobsTbody) {
+      clearNode(els.jobsTbody);
+      const recent = jobs && Array.isArray(jobs.recent) ? jobs.recent : [];
+      if (!health) {
+        const tr = el('tr');
+        const td = el('td', 'muted-meta', 'Hub đang ngoại tuyến — không thể tải hàng đợi job.');
+        td.colSpan = 4;
+        tr.appendChild(td);
+        els.jobsTbody.appendChild(tr);
+        return;
+      }
+      if (recent.length === 0) {
+        const tr = el('tr');
+        const td = el('td', 'muted-meta', 'Chưa có job chạy nền nào trong phiên này (dùng tool job_submit để gửi lệnh chạy lâu).');
+        td.colSpan = 4;
+        tr.appendChild(td);
+        els.jobsTbody.appendChild(tr);
+        return;
+      }
+
+      for (const job of recent) {
+        const tr = el('tr');
+        const idText = typeof job.jobId === 'string' ? job.jobId : '--';
+        const tdId = el('td', 'mono-cell', idText.length > 14 ? `${idText.slice(0, 14)}…` : idText);
+        tdId.title = idText;
+        tr.appendChild(tdId);
+
+        const tdTool = el('td');
+        tdTool.appendChild(el('span', 'model-chip', job.tool || 'unknown'));
+        tr.appendChild(tdTool);
+
+        const tdStatus = el('td');
+        const meta = statusMetaForJob(job.status);
+        const pill = el('span', `status-pill ${meta.cls}`);
+        pill.appendChild(el('span', 'status-dot'));
+        pill.appendChild(el('span', '', meta.label));
+        tdStatus.appendChild(pill);
+        tr.appendChild(tdStatus);
+
+        const durText =
+          job.durationMs !== null && job.durationMs !== undefined
+            ? formatDurationMs(job.durationMs)
+            : job.createdAt
+              ? formatRelativeTime(job.createdAt)
+              : '--';
+        tr.appendChild(el('td', 'mono-cell', durText));
+        els.jobsTbody.appendChild(tr);
+      }
+    }
+  }
+
   function renderServersTab() {
     if (!els.hubStatusGrid || !els.extraServersContainer || !els.hubOfflineBanner) return;
     clearNode(els.hubStatusGrid);
@@ -1191,8 +1355,9 @@
 
     if (!state.hub.online || !state.hub.data) {
       els.hubOfflineBanner.classList.remove('is-hidden');
-      els.hubOfflineBanner.textContent = `Không thể kết nối tới VS Code MCP Hub (${state.hub.endpoint}). ${state.hub.error ? `Chi tiết: ${state.hub.error}. ` : ''}Hãy mở VS Code đã cài extension Gemini Enterprise IDE Bridge v0.3.1 để kích hoạt Hub.`;
+      els.hubOfflineBanner.textContent = `Không thể kết nối tới VS Code MCP Hub (${state.hub.endpoint}). ${state.hub.error ? `Chi tiết: ${state.hub.error}. ` : ''}Hãy mở VS Code đã cài extension Gemini Enterprise IDE Bridge v0.4.0 để kích hoạt Hub.`;
       if (els.extraServersCount) els.extraServersCount.textContent = 'Hub offline';
+      renderHubSecurityAndJobs(null);
       return;
     }
 
@@ -1205,7 +1370,7 @@
 
     const tiles = [
       { label: 'Trạng thái Hub', value: 'Connected' },
-      { label: 'Phiên bản', value: h.version ? `v${h.version}` : 'v0.3.1' },
+      { label: 'Phiên bản', value: h.version ? `v${h.version}` : 'v0.4.0' },
       { label: 'Vai trò (Leader)', value: String(roleLabel) },
       { label: 'Cổng (Port)', value: String(h.port ?? 3006) },
       { label: 'Tổng Tools', value: `${totalTools} (${builtInTools} core + ${aggregatedTools} extra)` },
@@ -1217,6 +1382,8 @@
       box.appendChild(el('strong', 'hub-stat-value', tile.value));
       els.hubStatusGrid.appendChild(box);
     }
+
+    renderHubSecurityAndJobs(h);
 
     const extraServers = Array.isArray(h.extraServers) ? h.extraServers : [];
     if (els.extraServersCount) {

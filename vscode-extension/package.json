@@ -1,120 +1,126 @@
 {
-    "name":  "gemini-enterprise-ide",
-    "displayName":  "Gemini Enterprise IDE Bridge",
-    "description":  "All-in-one MCP SSE Hub and multi-repo bridge for Gemini Enterprise (business.gemini.google)",
-    "version":  "0.3.2",
-    "publisher":  "local",
-    "license":  "MIT",
-    "repository":  "https://github.com/kuratajr/gemini-enterprise-ide",
-    "engines":  {
-                    "vscode":  "^1.85.0"
-                },
-    "categories":  [
-                       "Other"
-                   ],
-    "activationEvents":  [
-                             "onStartupFinished"
-                         ],
-    "main":  "./out/extension.js",
-    "contributes":  {
-                        "configuration":  {
-                                              "title":  "Gemini Enterprise IDE Bridge",
-                                              "properties":  {
-                                                                 "geminiIde.enableEmbeddedMcpServer":  {
-                                                                                                           "type":  "boolean",
-                                                                                                           "default":  true,
-                                                                                                           "description":  "Run the embedded MCP-over-SSE Hub inside VS Code so no external Node.js or proxy process is required."
-                                                                                                       },
-                                                                 "geminiIde.ssePort":  {
-                                                                                           "type":  "number",
-                                                                                           "default":  3006,
-                                                                                           "minimum":  1024,
-                                                                                           "maximum":  65535,
-                                                                                           "description":  "Localhost TCP port (127.0.0.1 and ::1) for the embedded MCP SSE Hub."
-                                                                                       },
-                                                                 "geminiIde.chatUrl":  {
-                                                                                           "type":  "string",
-                                                                                           "default":  "https://business.gemini.google",
-                                                                                           "description":  "Chat URL opened in Edge/Chrome App Mode by the Gemini Chat status bar button."
-                                                                                       },
-                                                                 "geminiIde.autoScanRoots":  {
-                                                                                                 "type":  "array",
-                                                                                                 "items":  {
-                                                                                                               "type":  "string"
-                                                                                                           },
-                                                                                                 "default":  [
-
-                                                                                                             ],
-                                                                                                 "description":  "Optional parent directories to auto-scan (up to depth 2) for git repositories exposed to MCP tools."
-                                                                                             },
-                                                                 "geminiIde.autoSnapSideBySide":  {
-                                                                                                      "type":  "boolean",
-                                                                                                      "default":  true,
-                                                                                                      "description":  "Automatically snap VS Code (left) and Gemini Chat (right) side-by-side on Windows"
-                                                                                                  },
-                                                                 "geminiIde.chatSplitRatio":  {
-                                                                                                  "type":  "number",
-                                                                                                  "default":  0.35,
-                                                                                                  "minimum":  0.25,
-                                                                                                  "maximum":  0.55,
-                                                                                                  "description":  "Width fraction of the monitor given to the Gemini Chat window when auto-snapping"
-                                                                                              },
-                                                                 "geminiIde.extraMcpServers":  {
-                                                                                                   "type":  "object",
-                                                                                                   "default":  {
-
-                                                                                                               },
-                                                                                                   "description":  "Additional external MCP servers (stdio or http/sse) aggregated into the embedded MCP Hub and namespaced as \u003cserverName\u003e.\u003ctoolName\u003e."
-                                                                                               },
-                                                                 "geminiIde.extraMcpConfigPath":  {
-                                                                                                      "type":  "string",
-                                                                                                      "default":  "",
-                                                                                                      "description":  "Optional path to an external MCP servers JSON file (default: ~/.gemini-enterprise-ide/mcp-servers.json with {\"mcpServers\": {...}} schema)."
-                                                                                                  },
-                                                                 "geminiIde.enableShellTool":  {
-                                                                                                   "type":  "boolean",
-                                                                                                   "default":  false,
-                                                                                                   "description":  "Opt-in: enable the path-jailed repo_run_command tool in the embedded MCP Hub."
-                                                                                               },
-                                                                 "geminiIde.enableCliWorkers":  {
-                                                                                                    "type":  "boolean",
-                                                                                                    "default":  false,
-                                                                                                    "description":  "Opt-in: enable swarm_dispatch_cli to dispatch headless claude, codex, or agy CLI workers."
-                                                                                                }
-                                                             }
-                                          },
-                        "commands":  [
-                                         {
-                                             "command":  "vscodeMcpBridge.openGeminiChat",
-                                             "title":  "Gemini IDE: Open Chat Window (Edge App Mode)"
-                                         },
-                                         {
-                                             "command":  "vscodeMcpBridge.snapLayout",
-                                             "title":  "Gemini IDE: Snap VS Code \u0026 Gemini Side-by-Side"
-                                         },
-                                         {
-                                             "command":  "vscodeMcpBridge.showStatus",
-                                             "title":  "Gemini IDE: Show Bridge \u0026 Hub Status"
-                                         },
-                                         {
-                                             "command":  "vscodeMcpBridge.restart",
-                                             "title":  "Gemini IDE: Restart Bridge \u0026 MCP Hub"
-                                         }
-                                     ]
-                    },
-    "scripts":  {
-                    "type-check":  "tsc --noEmit -p .",
-                    "build":  "node scripts/build.mjs",
-                    "package:vsix":  "npm run build \u0026\u0026 npx vsce package --no-dependencies --allow-missing-repository -o ../release/gemini-enterprise-ide-0.3.2.vsix"
-                },
-    "dependencies":  {
-                         "@modelcontextprotocol/sdk":  "^1.12.1"
-                     },
-    "devDependencies":  {
-                            "@types/node":  "^20.11.0",
-                            "@types/vscode":  "^1.85.0",
-                            "@vscode/vsce":  "^3.3.2",
-                            "esbuild":  "^0.25.12",
-                            "typescript":  "^5.7.2"
-                        }
+  "name": "gemini-enterprise-ide",
+  "displayName": "Gemini Enterprise IDE Bridge",
+  "description": "All-in-one MCP Hub (Streamable HTTP + SSE) and multi-repo bridge for Gemini Enterprise (business.gemini.google)",
+  "version": "0.4.0",
+  "publisher": "local",
+  "license": "MIT",
+  "repository": "https://github.com/kuratajr/gemini-enterprise-ide",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "configuration": {
+      "title": "Gemini Enterprise IDE Bridge",
+      "properties": {
+        "geminiIde.enableEmbeddedMcpServer": {
+          "type": "boolean",
+          "default": true,
+          "description": "Run the embedded MCP-over-SSE Hub inside VS Code so no external Node.js or proxy process is required."
+        },
+        "geminiIde.ssePort": {
+          "type": "number",
+          "default": 3006,
+          "minimum": 1024,
+          "maximum": 65535,
+          "description": "Localhost TCP port (127.0.0.1 and ::1) for the embedded MCP SSE Hub."
+        },
+        "geminiIde.chatUrl": {
+          "type": "string",
+          "default": "https://business.gemini.google",
+          "description": "Chat URL opened in Edge/Chrome App Mode by the Gemini Chat status bar button."
+        },
+        "geminiIde.autoScanRoots": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Optional parent directories to auto-scan (up to depth 2) for git repositories exposed to MCP tools."
+        },
+        "geminiIde.autoSnapSideBySide": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically snap VS Code (left) and Gemini Chat (right) side-by-side on Windows"
+        },
+        "geminiIde.chatSplitRatio": {
+          "type": "number",
+          "default": 0.35,
+          "minimum": 0.25,
+          "maximum": 0.55,
+          "description": "Width fraction of the monitor given to the Gemini Chat window when auto-snapping"
+        },
+        "geminiIde.extraMcpServers": {
+          "type": "object",
+          "default": {},
+          "description": "Additional external MCP servers (stdio or http/sse) aggregated into the embedded MCP Hub and namespaced as <serverName>.<toolName>."
+        },
+        "geminiIde.extraMcpConfigPath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional path to an external MCP servers JSON file (default: ~/.gemini-enterprise-ide/mcp-servers.json with {\"mcpServers\": {...}} schema)."
+        },
+        "geminiIde.enableShellTool": {
+          "type": "boolean",
+          "default": false,
+          "description": "Opt-in: enable the path-jailed repo_run_command tool in the embedded MCP Hub."
+        },
+        "geminiIde.enableCliWorkers": {
+          "type": "boolean",
+          "default": false,
+          "description": "Opt-in: enable swarm_dispatch_cli to dispatch headless claude, codex, or agy CLI workers."
+        },
+        "geminiIde.allowSensitiveRead": {
+          "type": "boolean",
+          "default": false,
+          "description": "Opt-in: allow read-only MCP tools to read sensitive workspace files (.env, keys, .git). Writes to sensitive paths are always blocked."
+        },
+        "geminiIde.requireHubAuth": {
+          "type": "boolean",
+          "default": true,
+          "description": "Require Bearer token authentication (auto-paired via chrome-extension:// /v1/pair) on MCP Hub endpoints (/mcp, /sse, /message, /v1/bridge/info)."
+        }
+      }
+    },
+    "commands": [
+      {
+        "command": "vscodeMcpBridge.openGeminiChat",
+        "title": "Gemini IDE: Open Chat Window (Edge App Mode)"
+      },
+      {
+        "command": "vscodeMcpBridge.snapLayout",
+        "title": "Gemini IDE: Snap VS Code & Gemini Side-by-Side"
+      },
+      {
+        "command": "vscodeMcpBridge.showStatus",
+        "title": "Gemini IDE: Show Bridge & Hub Status"
+      },
+      {
+        "command": "vscodeMcpBridge.restart",
+        "title": "Gemini IDE: Restart Bridge & MCP Hub"
+      }
+    ]
+  },
+  "scripts": {
+    "type-check": "tsc --noEmit -p .",
+    "build": "node scripts/build.mjs",
+    "package:vsix": "npm run build && npx vsce package --no-dependencies --allow-missing-repository -o ../release/gemini-enterprise-ide-0.4.0.vsix"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.1"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^3.3.2",
+    "esbuild": "^0.25.12",
+    "typescript": "^5.7.2"
+  }
 }

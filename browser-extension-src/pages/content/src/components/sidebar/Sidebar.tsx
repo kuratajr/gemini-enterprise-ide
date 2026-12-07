@@ -7,7 +7,14 @@ import ServerStatus, { AUTO_LAUNCH_VSCODE_KEY, launchVsCodeAndReconnect } from '
 import ConsentBanner from './ConsentBanner';
 import AvailableTools from './AvailableTools/AvailableTools';
 import InstructionManager from './Instructions/InstructionManager';
-import Settings from './Settings/Settings';
+import Settings, {
+  EXECUTION_MODE_EVENT,
+  EXECUTION_MODE_KEY,
+  DEFAULT_EXECUTION_MODE,
+  normalizeExecutionMode,
+  readExecutionMode,
+  type ExecutionMode,
+} from './Settings/Settings';
 import { useMcpCommunication } from '@src/hooks/useMcpCommunication';
 import { logMessage } from '@src/utils/helpers';
 import { eventBus } from '@src/events/event-bus';
@@ -75,6 +82,46 @@ interface SwarmWorkerSummary {
 interface SwarmStatePayload {
   workers?: Record<string, SwarmWorkerSummary>;
 }
+
+interface HubSecuritySnapshot {
+  authRequired: boolean;
+  streamableHttp: boolean;
+  blockedOrigins: number;
+  blockedAuth: number;
+  blockedPaths: number;
+  redactedSecrets: number;
+}
+
+const HUB_HEALTH_POLL_MS = 30_000;
+
+function toCount(value: unknown): number {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
+}
+
+/** Reduces a `mcp:get-hub-health` reply to the shield fields, or null when no v0.4 security block is present. */
+function parseHubSecurity(res: unknown): HubSecuritySnapshot | null {
+  if (!res || typeof res !== 'object') return null;
+  const reply = res as { ok?: unknown; health?: unknown };
+  if (reply.ok !== true || !reply.health || typeof reply.health !== 'object') return null;
+  const health = reply.health as Record<string, unknown>;
+  const security = health.security && typeof health.security === 'object' ? (health.security as Record<string, unknown>) : null;
+  if (!security && health.authRequired === undefined) return null;
+  return {
+    authRequired: health.authRequired === true,
+    streamableHttp: health.streamableHttp === true,
+    blockedOrigins: toCount(security?.blockedOrigins),
+    blockedAuth: toCount(security?.blockedAuth),
+    blockedPaths: toCount(security?.blockedPaths),
+    redactedSecrets: toCount(security?.redactedSecrets),
+  };
+}
+
+const EXECUTION_MODE_CHIP: Record<ExecutionMode, { label: string; title: string }> = {
+  'safe-auto': { label: 'Safe Auto', title: 'Safe Auto: tự chạy tool đọc, hỏi duyệt + Diff cho tool ghi / chạy lệnh' },
+  manual: { label: 'Manual', title: 'Thủ công: hỏi duyệt trước mọi tool' },
+  'full-auto': { label: 'YOLO', title: 'Full Auto: tự chạy tất cả tool, kể cả ghi / xoá / chạy lệnh' },
+};
 
 function formatCompactTokens(tokens: number): string {
   if (!Number.isFinite(tokens) || tokens <= 0) return '0';
@@ -284,6 +331,8 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
   const [usageSummary, setUsageSummary] = useState<UsageSummaryPayload | null>(null);
   const [activeSwarmWorkers, setActiveSwarmWorkers] = useState<number>(0);
   const [totalSwarmWorkers, setTotalSwarmWorkers] = useState<number>(0);
+  const [executionMode, setExecutionMode] = useState<ExecutionMode>(DEFAULT_EXECUTION_MODE);
+  const [hubSecurity, setHubSecurity] = useState<HubSecuritySnapshot | null>(null);
 
   // Viewport & Draggable Floating Orb position state
   const [viewport, setViewport] = useState(() => ({
@@ -625,6 +674,67 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
       // ignore invalidated context
     }
   }, []);
+
+  // Execution mode chip: storage is the source of truth, the window event gives same-tab updates instantly.
+  useEffect(() => {
+    let mounted = true;
+    void readExecutionMode().then(mode => {
+      if (mounted) setExecutionMode(mode);
+    });
+
+    const onModeEvent = (event: Event) => {
+      const detail = (event as CustomEvent<{ mode?: unknown }>).detail;
+      setExecutionMode(normalizeExecutionMode(detail?.mode));
+    };
+    window.addEventListener(EXECUTION_MODE_EVENT, onModeEvent);
+
+    let removeStorageListener: (() => void) | null = null;
+    if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
+      const onStorageChanged = (changes: Record<string, chrome.storage.StorageChange>, areaName: string) => {
+        if (areaName === 'local' && changes[EXECUTION_MODE_KEY]) {
+          setExecutionMode(normalizeExecutionMode(changes[EXECUTION_MODE_KEY].newValue));
+        }
+      };
+      chrome.storage.onChanged.addListener(onStorageChanged);
+      removeStorageListener = () => {
+        try {
+          chrome.storage.onChanged.removeListener(onStorageChanged);
+        } catch {
+          // ignore invalidated context
+        }
+      };
+    }
+
+    return () => {
+      mounted = false;
+      window.removeEventListener(EXECUTION_MODE_EVENT, onModeEvent);
+      removeStorageListener?.();
+    };
+  }, []);
+
+  // Hub security shield: poll only while the panel is open and the Hub is connected.
+  useEffect(() => {
+    if (!sidebarVisible || serverStatus !== 'connected') {
+      if (serverStatus !== 'connected') setHubSecurity(null);
+      return;
+    }
+    let mounted = true;
+    const loadHubSecurity = async () => {
+      if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) return;
+      try {
+        const res = await chrome.runtime.sendMessage({ type: 'mcp:get-hub-health' });
+        if (mounted) setHubSecurity(parseHubSecurity(res));
+      } catch {
+        if (mounted) setHubSecurity(null);
+      }
+    };
+    void loadHubSecurity();
+    const intervalId = setInterval(() => void loadHubSecurity(), HUB_HEALTH_POLL_MS);
+    return () => {
+      mounted = false;
+      clearInterval(intervalId);
+    };
+  }, [sidebarVisible, serverStatus]);
 
   const activeAccountId = useMemo(() => {
     const liveId = liveTelemetry.accountId;
@@ -1170,6 +1280,40 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
 
             {/* Inline Server Drawer / Disconnected Prompt + 3-Tab Pill Switcher */}
             <div className="px-2.5 pt-2.5 pb-2 space-y-2 flex-shrink-0">
+              {/* Execution mode + Hub security status strip */}
+              <div className="panel-mode-strip">
+                <button
+                  type="button"
+                  className={cn('exec-mode-chip', `mode-${executionMode}`)}
+                  title={`${EXECUTION_MODE_CHIP[executionMode].title} — bấm để đổi trong Cài đặt`}
+                  onClick={() => setActiveTab('settings')}>
+                  {EXECUTION_MODE_CHIP[executionMode].label}
+                </button>
+                {hubSecurity && (
+                  <span
+                    className={cn('hub-shield-badge', hubSecurity.authRequired ? 'secured' : 'guard-only')}
+                    title={[
+                      hubSecurity.authRequired ? 'Hub: Bearer token bật' : 'Hub: Bearer token tắt (chỉ Origin guard)',
+                      hubSecurity.streamableHttp ? 'Transport: Streamable HTTP /mcp + /sse' : 'Transport: SSE /sse',
+                      `CSRF chặn: ${hubSecurity.blockedOrigins} · Auth chặn: ${hubSecurity.blockedAuth}`,
+                      `Đường dẫn mật chặn: ${hubSecurity.blockedPaths} · Secret đã che: ${hubSecurity.redactedSecrets}`,
+                    ].join('\n')}>
+                    <svg
+                      width="11"
+                      height="11"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2.2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true">
+                      <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                    </svg>
+                    <span>{hubSecurity.authRequired ? 'Shield' : 'Guard'}</span>
+                  </span>
+                )}
+              </div>
               <ServerStatus
                 status={serverStatus}
                 compactHeaderMode

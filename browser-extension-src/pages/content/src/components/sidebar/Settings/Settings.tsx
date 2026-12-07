@@ -22,6 +22,63 @@ const FLOATING_ORB_POS_KEY = 'mcp_floating_orb_pos';
 const AUTO_INJECT_FIRST_TURN_KEY = 'mcp_auto_inject_first_turn';
 const AUTO_LAUNCH_VSCODE_KEY = 'mcp_auto_launch_vscode';
 
+/** 3-tier tool execution mode shared with functionBlock.ts (storage key + window event contract). */
+export const EXECUTION_MODE_KEY = 'mcpExecutionMode';
+export const EXECUTION_MODE_EVENT = 'mcp:execution-mode-changed';
+export type ExecutionMode = 'safe-auto' | 'manual' | 'full-auto';
+export const DEFAULT_EXECUTION_MODE: ExecutionMode = 'safe-auto';
+
+export function normalizeExecutionMode(value: unknown): ExecutionMode {
+  return value === 'manual' || value === 'full-auto' || value === 'safe-auto' ? value : DEFAULT_EXECUTION_MODE;
+}
+
+export async function readExecutionMode(): Promise<ExecutionMode> {
+  try {
+    if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+      const result = await chrome.storage.local.get(EXECUTION_MODE_KEY);
+      return normalizeExecutionMode(result?.[EXECUTION_MODE_KEY]);
+    }
+  } catch {
+    // invalidated context: fall back to default
+  }
+  return DEFAULT_EXECUTION_MODE;
+}
+
+const EXECUTION_MODE_OPTIONS: Array<{ mode: ExecutionMode; label: string; hint: string }> = [
+  {
+    mode: 'safe-auto',
+    label: 'Safe Auto',
+    hint: 'Mặc định — tự chạy tool đọc, hỏi duyệt kèm Diff cho tool ghi / chạy lệnh.',
+  },
+  { mode: 'manual', label: 'Thủ công', hint: 'Hỏi duyệt trước mọi tool, không tự chạy.' },
+  {
+    mode: 'full-auto',
+    label: 'Full Auto',
+    hint: 'Cảnh báo: tự chạy TẤT CẢ tool, kể cả ghi file / xoá / chạy lệnh, không hỏi duyệt.',
+  },
+];
+
+type DiagnosticAction = 'test' | 'pair' | 'ignore-old' | 'copy-prompt';
+
+interface DiagnosticFeedback {
+  action: DiagnosticAction;
+  tone: 'ok' | 'warn' | 'error' | 'pending';
+  message: string;
+}
+
+function describeTransport(transport: unknown): string {
+  switch (transport) {
+    case 'streamable-http':
+      return 'Streamable HTTP /mcp';
+    case 'sse':
+      return 'SSE /sse';
+    case 'websocket':
+      return 'WebSocket';
+    default:
+      return typeof transport === 'string' && transport ? transport : 'không rõ transport';
+  }
+}
+
 const DEFAULT_DELAYS = {
   autoInsertDelay: 2,
   autoSubmitDelay: 2,
@@ -47,6 +104,11 @@ const Settings: React.FC = () => {
   const [browserBridgeSettings, setBrowserBridgeSettings] = React.useState<BrowserBridgeSettings | null>(null);
   const [isUnlockingBrowser, setIsUnlockingBrowser] = React.useState(false);
 
+  const [executionMode, setExecutionMode] = React.useState<ExecutionMode>(DEFAULT_EXECUTION_MODE);
+  const [diagFeedback, setDiagFeedback] = React.useState<DiagnosticFeedback | null>(null);
+  const [diagBusy, setDiagBusy] = React.useState<DiagnosticAction | null>(null);
+  const pendingEventActionRef = React.useRef<DiagnosticAction | null>(null);
+
   const [serverUri, setServerUri] = React.useState<string>(serverConfig.uri || 'http://localhost:3006/sse');
   const [connectionType, setConnectionType] = React.useState<ConnectionType>(serverConfig.connectionType || 'sse');
   const [isEditingServer, setIsEditingServer] = React.useState(false);
@@ -68,14 +130,19 @@ const Settings: React.FC = () => {
     const loadQuickAutomationFlags = async () => {
       try {
         if (typeof chrome !== 'undefined' && chrome.storage?.local) {
-          const result = await chrome.storage.local.get([AUTO_INJECT_FIRST_TURN_KEY, AUTO_LAUNCH_VSCODE_KEY]);
+          const result = await chrome.storage.local.get([
+            AUTO_INJECT_FIRST_TURN_KEY,
+            AUTO_LAUNCH_VSCODE_KEY,
+            EXECUTION_MODE_KEY,
+          ]);
           if (mounted) {
             setAutoInjectFirstTurn(result?.[AUTO_INJECT_FIRST_TURN_KEY] !== false);
             setAutoLaunchVsCode(result?.[AUTO_LAUNCH_VSCODE_KEY] === true);
+            setExecutionMode(normalizeExecutionMode(result?.[EXECUTION_MODE_KEY]));
           }
         }
       } catch {
-        // retain defaults (true / false)
+        // retain defaults (true / false / safe-auto)
       }
     };
     void loadQuickAutomationFlags();
@@ -96,6 +163,9 @@ const Settings: React.FC = () => {
         }
         if (changes[AUTO_LAUNCH_VSCODE_KEY]) {
           setAutoLaunchVsCode(changes[AUTO_LAUNCH_VSCODE_KEY].newValue === true);
+        }
+        if (changes[EXECUTION_MODE_KEY]) {
+          setExecutionMode(normalizeExecutionMode(changes[EXECUTION_MODE_KEY].newValue));
         }
       };
       chrome.storage.onChanged.addListener(handleStorageChanged);
@@ -151,6 +221,158 @@ const Settings: React.FC = () => {
       window.removeEventListener('focus', onWindowFocus);
     };
   }, []);
+
+  // Feedback from adapter-side diagnostics (copy prompt / ignore old history).
+  React.useEffect(() => {
+    const onDiagnosticsFeedback = (event: Event) => {
+      const detail = (event as CustomEvent<{ ok?: boolean; message?: string }>).detail;
+      const action = pendingEventActionRef.current;
+      if (!action || !detail) return;
+      pendingEventActionRef.current = null;
+      setDiagBusy(prev => (prev === action ? null : prev));
+      setDiagFeedback({
+        action,
+        tone: detail.ok === false ? 'error' : 'ok',
+        message:
+          typeof detail.message === 'string' && detail.message
+            ? detail.message
+            : detail.ok === false
+              ? 'Thao tác thất bại'
+              : 'Đã xong',
+      });
+    };
+    window.addEventListener('mcp:diagnostics-feedback', onDiagnosticsFeedback);
+    return () => window.removeEventListener('mcp:diagnostics-feedback', onDiagnosticsFeedback);
+  }, []);
+
+  const handleExecutionModeChange = (mode: ExecutionMode) => {
+    setExecutionMode(mode);
+    try {
+      if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+        void chrome.storage.local.set({ [EXECUTION_MODE_KEY]: mode });
+      }
+    } catch (error) {
+      logger.error('[Settings] Failed to persist mcpExecutionMode:', error);
+    }
+    window.dispatchEvent(new CustomEvent(EXECUTION_MODE_EVENT, { detail: { mode } }));
+
+    // Manual never auto-runs; safe-auto/full-auto keep Auto Execute on and functionBlock.ts
+    // applies the read-only gate for safe-auto.
+    const nextAutoExecute = mode !== 'manual';
+    if (preferences.autoExecute !== nextAutoExecute) {
+      updatePreferences({ autoExecute: nextAutoExecute });
+      AutomationService.getInstance().updateAutomationStateOnWindow().catch(console.error);
+    }
+    logMessage(`[Settings] Execution mode set to: ${mode}`);
+  };
+
+  const sendRuntime = async <T,>(message: Record<string, unknown>): Promise<T | null> => {
+    if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) return null;
+    return ((await chrome.runtime.sendMessage(message)) ?? null) as T | null;
+  };
+
+  const handleTestHub = async () => {
+    setDiagBusy('test');
+    setDiagFeedback({ action: 'test', tone: 'pending', message: 'Đang kiểm tra Hub…' });
+    try {
+      const [res, healthRes] = await Promise.all([
+        sendRuntime<{
+          ok?: boolean;
+          latencyMs?: number;
+          count?: number;
+          version?: string;
+          transport?: string;
+          error?: string;
+        }>({ type: 'mcp:test-connection' }),
+        sendRuntime<{ ok?: boolean; health?: { authRequired?: boolean; version?: string } }>({
+          type: 'mcp:get-hub-health',
+        }).catch(() => null),
+      ]);
+      if (!res) {
+        setDiagFeedback({ action: 'test', tone: 'error', message: 'Background không phản hồi (thử tải lại trang)' });
+        return;
+      }
+      const parts: string[] = [];
+      if (typeof res.latencyMs === 'number' && Number.isFinite(res.latencyMs)) parts.push(`${Math.round(res.latencyMs)}ms`);
+      if (typeof res.count === 'number') parts.push(`${res.count} mục`);
+      parts.push(describeTransport(res.transport));
+      const version = res.version || healthRes?.health?.version;
+      if (version) parts.push(`v${version}`);
+      if (healthRes?.ok && healthRes.health) {
+        parts.push(healthRes.health.authRequired ? 'Auth Bearer ✓' : 'Auth tắt');
+      }
+      setDiagFeedback(
+        res.ok
+          ? { action: 'test', tone: 'ok', message: `Hub OK · ${parts.join(' · ')}` }
+          : { action: 'test', tone: 'error', message: `Hub lỗi: ${res.error || 'không kết nối được'}` },
+      );
+    } catch (error) {
+      setDiagFeedback({
+        action: 'test',
+        tone: 'error',
+        message: `Hub lỗi: ${error instanceof Error ? error.message : String(error)}`,
+      });
+    } finally {
+      setDiagBusy(prev => (prev === 'test' ? null : prev));
+    }
+  };
+
+  const handlePairHub = async () => {
+    setDiagBusy('pair');
+    setDiagFeedback({ action: 'pair', tone: 'pending', message: 'Đang ghép nối token với Hub…' });
+    try {
+      const res = await sendRuntime<{ ok?: boolean; paired?: boolean; version?: string; port?: number; error?: string }>({
+        type: 'mcp:pair-hub',
+      });
+      if (res?.ok && res.paired !== false) {
+        const meta = [res.port ? `:${res.port}` : '', res.version ? `v${res.version}` : ''].filter(Boolean).join(' · ');
+        setDiagFeedback({ action: 'pair', tone: 'ok', message: `Đã ghép nối token${meta ? ` · ${meta}` : ''}` });
+        if (communication.refreshTools) {
+          await communication.refreshTools(true).catch(() => undefined);
+        }
+      } else {
+        setDiagFeedback({
+          action: 'pair',
+          tone: 'error',
+          message: `Ghép nối thất bại: ${res?.error || 'Hub không trả token (mở VS Code / kiểm tra Hub v0.4.0)'}`,
+        });
+      }
+    } catch (error) {
+      setDiagFeedback({
+        action: 'pair',
+        tone: 'error',
+        message: `Ghép nối thất bại: ${error instanceof Error ? error.message : String(error)}`,
+      });
+    } finally {
+      setDiagBusy(prev => (prev === 'pair' ? null : prev));
+    }
+  };
+
+  const dispatchDiagnosticEvent = (action: 'ignore-old' | 'copy-prompt') => {
+    const eventName = action === 'ignore-old' ? 'mcp:ignore-old-history' : 'mcp:copy-tool-prompt';
+    pendingEventActionRef.current = action;
+    setDiagBusy(action);
+    setDiagFeedback({
+      action,
+      tone: 'pending',
+      message: action === 'ignore-old' ? 'Đang đánh dấu các thẻ tool cũ…' : 'Đang tạo prompt MCP…',
+    });
+    window.dispatchEvent(new CustomEvent(eventName));
+    // The adapter answers with 'mcp:diagnostics-feedback'; if it never does, say so instead of spinning.
+    window.setTimeout(() => {
+      if (pendingEventActionRef.current !== action) return;
+      pendingEventActionRef.current = null;
+      setDiagBusy(prev => (prev === action ? null : prev));
+      setDiagFeedback({
+        action,
+        tone: 'warn',
+        message:
+          action === 'ignore-old'
+            ? 'Đã gửi yêu cầu bỏ qua thẻ cũ (chưa nhận xác nhận từ trang)'
+            : 'Chưa nhận xác nhận copy — trang hiện tại có thể không hỗ trợ',
+      });
+    }, 2500);
+  };
 
   const handleUnlockBrowserTools = async () => {
     setIsUnlockingBrowser(true);
@@ -341,6 +563,90 @@ const Settings: React.FC = () => {
           </svg>
           <span>{orbResetFeedback ? 'Đã đặt lại vị trí' : 'Đặt lại vị trí Icon nổi'}</span>
         </button>
+      </div>
+
+      {/* 3-Tier Tool Execution Mode */}
+      <div className="sidebar-glass-card space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <div className={sectionLabelClass}>Chế độ thực thi Tool (3 mức)</div>
+          <span className={cn('exec-mode-chip', `mode-${executionMode}`)}>
+            {executionMode === 'safe-auto' ? 'Safe Auto' : executionMode === 'manual' ? 'Manual' : 'YOLO'}
+          </span>
+        </div>
+        <div className="sidebar-segment-group cols-3" role="radiogroup" aria-label="Chế độ thực thi Tool">
+          {EXECUTION_MODE_OPTIONS.map(option => (
+            <button
+              key={option.mode}
+              type="button"
+              role="radio"
+              aria-checked={executionMode === option.mode}
+              title={option.hint}
+              onClick={() => handleExecutionModeChange(option.mode)}
+              className={cn(
+                'sidebar-segment-btn',
+                executionMode === option.mode && 'active',
+                option.mode === 'full-auto' && 'segment-warn',
+              )}>
+              {option.label}
+            </button>
+          ))}
+        </div>
+        <p
+          className={cn(
+            'text-[11px] leading-snug',
+            executionMode === 'full-auto' ? 'exec-mode-warning' : 'text-slate-500 dark:text-slate-400',
+          )}>
+          {EXECUTION_MODE_OPTIONS.find(option => option.mode === executionMode)?.hint}
+        </p>
+        {executionMode !== 'manual' && preferences.autoExecute === false && (
+          <p className="text-[10.5px] leading-snug exec-mode-warning">
+            Auto Execute đang tắt trong popover MCP nên tool sẽ không tự chạy. Chọn lại chế độ để bật lại.
+          </p>
+        )}
+      </div>
+
+      {/* 1-Click Hub Diagnostics */}
+      <div className="sidebar-glass-card space-y-2">
+        <div className={sectionLabelClass}>Chẩn đoán &amp; Kết nối Hub 1 chạm</div>
+        <div className="diag-btn-grid">
+          <button
+            type="button"
+            className="sidebar-action-btn"
+            disabled={diagBusy !== null}
+            onClick={() => void handleTestHub()}
+            title="Gọi thử Hub qua background (mcp:test-connection)">
+            {diagBusy === 'test' ? 'Đang test…' : 'Test Hub'}
+          </button>
+          <button
+            type="button"
+            className="sidebar-action-btn"
+            disabled={diagBusy !== null}
+            onClick={() => void handlePairHub()}
+            title="Lấy Bearer token từ Hub loopback (GET /v1/pair)">
+            {diagBusy === 'pair' ? 'Đang ghép…' : 'Ghép nối Token'}
+          </button>
+          <button
+            type="button"
+            className="sidebar-action-btn"
+            disabled={diagBusy !== null}
+            onClick={() => dispatchDiagnosticEvent('ignore-old')}
+            title="Đánh dấu mọi thẻ tool đang có trên trang là lịch sử, không tự chạy lại">
+            Bỏ qua thẻ cũ
+          </button>
+          <button
+            type="button"
+            className="sidebar-action-btn"
+            disabled={diagBusy !== null}
+            onClick={() => dispatchDiagnosticEvent('copy-prompt')}
+            title="Copy hướng dẫn MCP hiện tại vào clipboard">
+            Copy Prompt
+          </button>
+        </div>
+        {diagFeedback && (
+          <div className={cn('diag-feedback-pill', `tone-${diagFeedback.tone}`)} role="status" aria-live="polite">
+            {diagFeedback.message}
+          </div>
+        )}
       </div>
 
       {/* Quick Automation (First-turn MCP auto-inject & Auto-launch VS Code) */}

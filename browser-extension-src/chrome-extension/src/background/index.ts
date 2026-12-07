@@ -14,8 +14,12 @@ import {
   resetMcpConnectionStateForRecovery,
   normalizeToolsFromPrimitives as normalizeTools,
   createMcpClient,
+  normalizeLoopbackUrl,
+  buildLoopbackAuthHeaders,
+  setStreamableHttpAuthCallbacks,
   type TransportType,
-  type ConnectionRequest
+  type ConnectionRequest,
+  type ToolAnnotations,
 } from '../mcpclient/index';
 import { telemetry, TELEMETRY_ALARM, HEARTBEAT_EVERY_MINUTES } from '../../utils/telemetry';
 import { failReason, msBucket, proxyVersion, serverCount } from '../../utils/telemetry-core';
@@ -66,18 +70,34 @@ const logger = createLogger('BACKGROUND');
 
 const DEFAULT_SSE_URL = 'http://localhost:3006/sse';
 const DEFAULT_WEBSOCKET_URL = 'ws://localhost:3006/message';
-const DEFAULT_STREAMABLE_HTTP_URL = 'http://localhost:3006';
+const DEFAULT_STREAMABLE_HTTP_URL = 'http://localhost:3006/mcp';
+const HUB_TOKEN_STORAGE_KEY = 'mcpHubToken';
+const HUB_MIGRATED_V040_KEY = 'mcpHubUrlMigratedV040';
 
-// Connection type management
+// Smart Head + Tail Context Truncation thresholds (preserve head context + tail stacktrace/summary)
+const MAX_TOOL_RESULT_CHARS = 24_000;
+const TRUNCATE_HEAD_CHARS = 8_000;
+const TRUNCATE_TAIL_CHARS = 15_000;
+
+// Connection type management — Streamable HTTP (/mcp) is primary in v0.4.0
 type ConnectionType = TransportType;
-const DEFAULT_CONNECTION_TYPE: ConnectionType = 'sse';
+const DEFAULT_CONNECTION_TYPE: ConnectionType = 'streamable-http';
 
 // Remote Config Manager
 let remoteConfigManager: RemoteConfigManager | null = null;
 
 // Background script state management with connection type support
-let serverUrl: string = DEFAULT_SSE_URL;
+let serverUrl: string = DEFAULT_STREAMABLE_HTTP_URL;
 let connectionType: ConnectionType = DEFAULT_CONNECTION_TYPE;
+let hubAuthToken: string | null = null;
+let pairInFlight: Promise<{
+  ok: boolean;
+  paired: boolean;
+  token?: string;
+  version?: string;
+  port?: number;
+  error?: string;
+}> | null = null;
 let isConnected: boolean = false;
 let connectionCount: number = 0;
 let isInitialized: boolean = false;
@@ -86,32 +106,340 @@ let markConnectionChecked!: () => void;
 const connectionChecked = new Promise<void>(resolve => (markConnectionChecked = resolve));
 
 /**
+ * Extract strict loopback origin (`http://localhost:3006`, `http://127.0.0.1:3006`, `http://[::1]:3006`)
+ * or `null` for any non-loopback URL so the Hub token is NEVER sent to remote domains.
+ */
+export function getLoopbackBaseUrl(rawUri: string): string | null {
+  const parsed = normalizeLoopbackUrl(rawUri);
+  return parsed ? parsed.origin : null;
+}
+
+/**
+ * Smart Head + Tail context truncation for large text tool results (>24,000 chars).
+ * Keeps the first 8,000 chars and last 15,000 chars so tail errors/stacktraces are preserved.
+ */
+export function truncateHeadTailText(
+  text: string,
+  maxChars: number = MAX_TOOL_RESULT_CHARS,
+  headChars: number = TRUNCATE_HEAD_CHARS,
+  tailChars: number = TRUNCATE_TAIL_CHARS,
+): { text: string; truncated: boolean; omittedChars: number } {
+  if (typeof text !== 'string' || text.length <= maxChars) {
+    return { text, truncated: false, omittedChars: 0 };
+  }
+  const safeHead = Math.max(0, Math.min(headChars, text.length));
+  const safeTail = Math.max(0, Math.min(tailChars, text.length - safeHead));
+  const omittedChars = Math.max(1, text.length - safeHead - safeTail);
+  return {
+    text: `${text.slice(0, safeHead)}\n... [truncated ${omittedChars} chars for context] ...\n${text.slice(text.length - safeTail)}`,
+    truncated: true,
+    omittedChars,
+  };
+}
+
+/**
+ * Apply Smart Head + Tail truncation to text parts of an MCP tool result while leaving
+ * multimodal payloads (e.g. `type: 'image'`) untouched.
+ */
+export function truncateToolCallResult(result: any): any {
+  if (typeof result === 'string') {
+    return truncateHeadTailText(result).text;
+  }
+  if (!result || typeof result !== 'object') {
+    return result;
+  }
+  if (Array.isArray(result.content)) {
+    let changed = false;
+    const nextContent = result.content.map((item: any) => {
+      if (item && item.type === 'text' && typeof item.text === 'string' && item.text.length > MAX_TOOL_RESULT_CHARS) {
+        changed = true;
+        return { ...item, text: truncateHeadTailText(item.text).text };
+      }
+      return item;
+    });
+    return changed ? { ...result, content: nextContent } : result;
+  }
+  return result;
+}
+
+/**
+ * Pair with the loopback MCP Hub via `GET <loopbackBase>/v1/pair` and persist `mcpHubToken`.
+ * Strictly refuses non-loopback targets.
+ */
+async function pairWithLoopbackHub(targetBaseOverride?: string): Promise<{
+  ok: boolean;
+  paired: boolean;
+  token?: string;
+  version?: string;
+  port?: number;
+  error?: string;
+}> {
+  const targetBase = targetBaseOverride
+    ? getLoopbackBaseUrl(targetBaseOverride)
+    : getLoopbackBaseUrl(getServerUrl()) || 'http://localhost:3006';
+
+  if (!targetBase) {
+    return { ok: false, paired: false, error: 'Refused to pair with non-loopback URL' };
+  }
+
+  if (pairInFlight) {
+    return pairInFlight;
+  }
+
+  pairInFlight = (async () => {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5000);
+      try {
+        const res = await fetch(`${targetBase}/v1/pair`, {
+          method: 'GET',
+          cache: 'no-store',
+          signal: controller.signal,
+        });
+        if (!res.ok) {
+          const text = await res.text().catch(() => '');
+          return {
+            ok: false,
+            paired: false,
+            error: `HTTP ${res.status}${text ? `: ${text.slice(0, 160)}` : ''}`,
+          };
+        }
+        const data = (await res.json()) as {
+          ok?: boolean;
+          token?: string;
+          version?: string;
+          port?: number;
+          error?: string;
+        };
+        if (data?.ok && typeof data.token === 'string' && data.token.trim().length > 0) {
+          const cleanToken = data.token.trim();
+          hubAuthToken = cleanToken;
+          await chrome.storage.local.set({ [HUB_TOKEN_STORAGE_KEY]: cleanToken }).catch(() => {});
+          logger.debug('[Background] Auto-paired with loopback MCP Hub:', {
+            version: data.version,
+            port: data.port,
+          });
+          return {
+            ok: true,
+            paired: true,
+            token: cleanToken,
+            version: data.version,
+            port: data.port,
+          };
+        }
+        return {
+          ok: false,
+          paired: false,
+          error: data?.error || 'Hub pairing response did not include a token',
+        };
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        paired: false,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    } finally {
+      pairInFlight = null;
+    }
+  })();
+
+  return pairInFlight;
+}
+
+// Wire dynamic loopback-only Bearer auth + 401 auto-pair into StreamableHttpPlugin
+setStreamableHttpAuthCallbacks({
+  getToken: () => hubAuthToken,
+  onUnauthorized: async (loopbackOrigin: string) => {
+    const paired = await pairWithLoopbackHub(loopbackOrigin);
+    return paired.ok && paired.token ? paired.token : null;
+  },
+});
+
+async function fetchLoopbackHubHealth(baseOverride?: string): Promise<{
+  ok: boolean;
+  health?: any;
+  error?: string;
+}> {
+  const targetBase = baseOverride
+    ? getLoopbackBaseUrl(baseOverride)
+    : getLoopbackBaseUrl(getServerUrl()) || 'http://localhost:3006';
+
+  if (!targetBase) {
+    return { ok: false, error: 'Configured server is not a loopback Hub URL' };
+  }
+
+  const healthUrl = `${targetBase}/health`;
+  const doFetch = async (token: string | null) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      return await fetch(healthUrl, {
+        method: 'GET',
+        cache: 'no-store',
+        headers: buildLoopbackAuthHeaders(healthUrl, token),
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  try {
+    let res = await doFetch(hubAuthToken);
+    if (res.status === 401) {
+      const paired = await pairWithLoopbackHub(targetBase);
+      if (paired.ok && paired.token) {
+        res = await doFetch(paired.token);
+      }
+    }
+    if (!res.ok) {
+      return { ok: false, error: `HTTP ${res.status}` };
+    }
+    const health = await res.json();
+    return { ok: true, health };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/**
+ * Best-effort enrichment of normalized MCP tools using `/v1/bridge/info` when tools lack
+ * `annotations` (e.g. over legacy SSE transport).
+ */
+async function enrichToolsWithBridgeInfo(tools: any[]): Promise<any[]> {
+  if (!Array.isArray(tools) || tools.length === 0) return tools;
+  const needsEnrichment = tools.some(t => t && t.annotations === undefined && t.readOnly === undefined);
+  if (!needsEnrichment) return tools;
+
+  const targetBase = getLoopbackBaseUrl(getServerUrl());
+  if (!targetBase) return tools;
+
+  const infoUrl = `${targetBase}/v1/bridge/info`;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 2500);
+    try {
+      const res = await fetch(infoUrl, {
+        method: 'GET',
+        cache: 'no-store',
+        headers: buildLoopbackAuthHeaders(infoUrl, hubAuthToken),
+        signal: controller.signal,
+      });
+      if (!res.ok) return tools;
+      const data = (await res.json()) as {
+        tools?: Array<{ name: string; readOnly?: boolean; destructive?: boolean }>;
+      };
+      if (!Array.isArray(data?.tools)) return tools;
+      const metaByName = new Map(data.tools.map(t => [t.name, t]));
+      return tools.map(tool => {
+        if (!tool || tool.annotations !== undefined || tool.readOnly !== undefined) return tool;
+        const meta = metaByName.get(tool.name);
+        if (!meta) return tool;
+        const annotations: ToolAnnotations = {};
+        if (typeof meta.readOnly === 'boolean') annotations.readOnlyHint = meta.readOnly;
+        if (typeof meta.destructive === 'boolean') annotations.destructiveHint = meta.destructive;
+        return {
+          ...tool,
+          ...(Object.keys(annotations).length > 0 ? { annotations } : {}),
+          ...(typeof meta.readOnly === 'boolean' ? { readOnly: meta.readOnly } : {}),
+        };
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    return tools;
+  }
+}
+
+function isDefaultLoopbackSseUrl(rawUrl: string): URL | null {
+  const parsed = normalizeLoopbackUrl(rawUrl);
+  if (!parsed) return null;
+  const port = parsed.port || (parsed.protocol === 'https:' ? '443' : '80');
+  const pathname = parsed.pathname.replace(/\/+$/, '');
+  if (port === '3006' && pathname === '/sse') {
+    return parsed;
+  }
+  return null;
+}
+
+/**
  * Initialize server URL from Chrome storage
  * Replaces mcpInterface initialization functionality
  */
 async function initializeServerConfig(): Promise<void> {
   try {
-    const result = await chrome.storage.local.get<{ mcpServerUrl?: string; mcpConnectionType?: ConnectionType }>(['mcpServerUrl', 'mcpConnectionType']);
-    
-    // Load connection type first to determine default URL
-    connectionType = (result.mcpConnectionType as ConnectionType) || DEFAULT_CONNECTION_TYPE;
-    const defaultUrl = connectionType === 'websocket' 
-      ? DEFAULT_WEBSOCKET_URL 
-      : connectionType === 'streamable-http'
-        ? DEFAULT_STREAMABLE_HTTP_URL
-        : DEFAULT_SSE_URL;
-    
-    serverUrl = result.mcpServerUrl || defaultUrl;
+    const result = await chrome.storage.local.get<{
+      mcpServerUrl?: string;
+      mcpConnectionType?: ConnectionType;
+      mcpHubToken?: string;
+      mcpHubUrlMigratedV040?: boolean;
+    }>(['mcpServerUrl', 'mcpConnectionType', HUB_TOKEN_STORAGE_KEY, HUB_MIGRATED_V040_KEY]);
+
+    hubAuthToken =
+      typeof result.mcpHubToken === 'string' && result.mcpHubToken.trim().length > 0
+        ? result.mcpHubToken.trim()
+        : null;
+
+    // One-time seamless upgrade of legacy default loopback `:3006/sse` -> `:3006/mcp` (Streamable HTTP).
+    // Custom non-default SSE server URLs stay untouched.
+    const storedUrl = typeof result.mcpServerUrl === 'string' ? result.mcpServerUrl.trim() : '';
+    const legacyLoopbackSse = storedUrl ? isDefaultLoopbackSseUrl(storedUrl) : null;
+
+    if (!storedUrl) {
+      connectionType = (result.mcpConnectionType as ConnectionType) || DEFAULT_CONNECTION_TYPE;
+      serverUrl =
+        connectionType === 'websocket'
+          ? DEFAULT_WEBSOCKET_URL
+          : connectionType === 'sse'
+            ? DEFAULT_SSE_URL
+            : DEFAULT_STREAMABLE_HTTP_URL;
+      if (!result.mcpConnectionType) {
+        connectionType = 'streamable-http';
+        serverUrl = DEFAULT_STREAMABLE_HTTP_URL;
+      }
+    } else if (legacyLoopbackSse && !result.mcpHubUrlMigratedV040) {
+      connectionType = 'streamable-http';
+      serverUrl = `${legacyLoopbackSse.origin}/mcp`;
+      await chrome.storage.local
+        .set({
+          mcpServerUrl: serverUrl,
+          mcpConnectionType: connectionType,
+          [HUB_MIGRATED_V040_KEY]: true,
+        })
+        .catch(() => {});
+    } else {
+      const storedPath = (() => {
+        try {
+          return new URL(storedUrl).pathname.replace(/\/+$/, '');
+        } catch {
+          return '';
+        }
+      })();
+      connectionType =
+        (result.mcpConnectionType as ConnectionType) ||
+        (storedUrl.startsWith('ws://') || storedUrl.startsWith('wss://')
+          ? 'websocket'
+          : storedPath === '/mcp' || storedPath.endsWith('/mcp')
+            ? 'streamable-http'
+            : 'sse');
+      serverUrl = storedUrl;
+    }
+
     isInitialized = true;
-    
+
     logger.debug('[Background] Server config loaded from storage:', {
       url: serverUrl,
-      type: connectionType
+      type: connectionType,
+      hasHubToken: Boolean(hubAuthToken),
     });
   } catch (error) {
     logger.warn('[Background] Failed to load server config from storage, using defaults:', error);
     connectionType = DEFAULT_CONNECTION_TYPE;
-    serverUrl = DEFAULT_SSE_URL;
+    serverUrl = DEFAULT_STREAMABLE_HTTP_URL;
     isInitialized = true;
   }
 }
@@ -336,10 +664,10 @@ async function initializeExtension() {
     if (isConnected) {
       try {
         logger.debug('[Background] Server connected, fetching and broadcasting initial tools...');
-        const primitives = await getPrimitivesWithBackwardsCompatibility(serverUrl, false, connectionType);
+        const primitives = await getPrimitivesWithBackwardsCompatibility(getServerUrl(), false, connectionType);
         logger.debug(`Retrieved ${primitives.length} primitives for initial broadcast`);
         
-        const tools = normalizeTools(primitives);
+        const tools = await enrichToolsWithBridgeInfo(normalizeTools(primitives));
         logger.debug(`Broadcasting ${tools.length} normalized initial tools`);
         
         broadcastToolsUpdateToContentScripts(tools);
@@ -376,7 +704,35 @@ async function tryConnectToServer(uri: string, type: ConnectionType = connection
   );
 
   try {
-    await runWithBackwardsCompatibility(uri, type);
+    // Proactively auto-pair with loopback Hub when no token is cached yet (silent no-op if unavailable)
+    const loopbackBase = getLoopbackBaseUrl(uri);
+    if (loopbackBase && !hubAuthToken) {
+      await pairWithLoopbackHub(loopbackBase).catch(() => {});
+    }
+
+    let activeUri = uri;
+    let activeType = type;
+
+    try {
+      await runWithBackwardsCompatibility(activeUri, activeType);
+    } catch (primaryErr: any) {
+      // Seamless fallback to legacy `/sse` ONLY if talking to a pre-v0.4.0 loopback Hub that lacks `/mcp`
+      const primaryMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+      if (activeType === 'streamable-http' && loopbackBase && /404|405|not found/i.test(primaryMsg)) {
+        const healthProbe = await fetchLoopbackHubHealth(loopbackBase);
+        if (healthProbe.ok && healthProbe.health?.ok && healthProbe.health?.streamableHttp !== true) {
+          logger.debug('[Background] Loopback Hub is pre-v0.4.0 (no /mcp); falling back to /sse for this session');
+          activeUri = `${loopbackBase}/sse`;
+          activeType = 'sse';
+          updateServerConfig(activeUri, activeType);
+          await runWithBackwardsCompatibility(activeUri, activeType);
+        } else {
+          throw primaryErr;
+        }
+      } else {
+        throw primaryErr;
+      }
+    }
 
     logger.debug('MCP client connected successfully');
     updateConnectionStatus(true);
@@ -385,10 +741,10 @@ async function tryConnectToServer(uri: string, type: ConnectionType = connection
     // Also broadcast available tools after successful connection
     try {
       logger.debug('[Background] Connection successful, fetching and broadcasting tools...');
-      const primitives = await getPrimitivesWithBackwardsCompatibility(uri, true, type);
+      const primitives = await getPrimitivesWithBackwardsCompatibility(activeUri, true, activeType);
       logger.debug(`Retrieved ${primitives.length} primitives after connection`);
       
-      const tools = normalizeTools(primitives);
+      const tools = await enrichToolsWithBridgeInfo(normalizeTools(primitives));
       logger.debug(`Broadcasting ${tools.length} normalized tools after successful connection`);
       
       broadcastToolsUpdateToContentScripts(tools);
@@ -421,7 +777,7 @@ async function tryConnectToServer(uri: string, type: ConnectionType = connection
 
       setTimeout(() => {
         isConnecting = false; // Reset connecting flag
-        tryConnectToServer(uri).catch(() => {}); // Try again
+        tryConnectToServer(getServerUrl(), connectionType).catch(() => {}); // Try again
       }, delayMs);
     } else {
       logger.debug('Maximum connection attempts reached. Will try again during periodic check.');
@@ -500,7 +856,8 @@ setInterval(async () => {
     // Came back without tryConnectToServer: also hand the pages the tools.
     try {
       const primitives = await getPrimitivesWithBackwardsCompatibility(getServerUrl(), true, connectionType);
-      broadcastToolsUpdateToContentScripts(normalizeTools(primitives));
+      const tools = await enrichToolsWithBridgeInfo(normalizeTools(primitives));
+      broadcastToolsUpdateToContentScripts(tools);
     } catch (error) {
       logger.warn('[Background] Error broadcasting tools after status change:', error);
     }
@@ -655,13 +1012,18 @@ initSwarmTools();
 // When browser-bridge settings change (e.g. tools toggled on/off), re-broadcast the
 // merged tool list so the sidebar reflects the new toggle immediately.
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area !== 'local' || !changes['browser-bridge-settings']) return;
+  if (area !== 'local') return;
+  if (changes[HUB_TOKEN_STORAGE_KEY]) {
+    const nextTok = changes[HUB_TOKEN_STORAGE_KEY].newValue;
+    hubAuthToken = typeof nextTok === 'string' && nextTok.trim().length > 0 ? nextTok.trim() : null;
+  }
+  if (!changes['browser-bridge-settings']) return;
   (async () => {
     let mcpTools: any[] = [];
     if (isMcpServerConnected()) {
       try {
         const primitives = await getPrimitivesWithBackwardsCompatibility(getServerUrl(), false, connectionType);
-        mcpTools = normalizeTools(primitives);
+        mcpTools = await enrichToolsWithBridgeInfo(normalizeTools(primitives));
       } catch (error) {
         logger.warn('[Background] Could not refresh MCP tools on settings change:', error);
       }
@@ -925,6 +1287,194 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
+  // v0.4.0 Direct Hub Diagnostics, Auto-Pairing, Health, and 1-Click Undo messages
+  if (message.type === 'mcp:pair-hub') {
+    (async () => {
+      await waitForInitialization();
+      const baseOverride = typeof message.baseUrl === 'string'
+        ? message.baseUrl
+        : typeof message.payload?.baseUrl === 'string'
+          ? message.payload.baseUrl
+          : undefined;
+      const paired = await pairWithLoopbackHub(baseOverride);
+      if (paired.ok && paired.paired) {
+        try {
+          if (!isMcpServerConnected()) {
+            await Promise.race([
+              forceReconnectToMcpServer(getServerUrl(), connectionType),
+              new Promise<void>((_, reject) => setTimeout(() => reject(new Error('Reconnect timeout')), 6000)),
+            ]);
+            const nowConnected = await checkMcpServerConnection();
+            updateConnectionStatus(nowConnected);
+            broadcastConnectionStatusToContentScripts(nowConnected);
+            if (nowConnected) {
+              const primitives = await getPrimitivesWithBackwardsCompatibility(getServerUrl(), true, connectionType);
+              const tools = await enrichToolsWithBridgeInfo(normalizeTools(primitives));
+              broadcastToolsUpdateToContentScripts(tools);
+            }
+          }
+        } catch (reconnectErr) {
+          logger.debug('[Background] Post-pair reconnect skipped/failed:', reconnectErr);
+        }
+      }
+      sendResponse({
+        ok: paired.ok,
+        paired: paired.paired,
+        version: paired.version,
+        port: paired.port,
+        ...(paired.error ? { error: paired.error } : {}),
+      });
+    })().catch(e => sendResponse({ ok: false, paired: false, error: e instanceof Error ? e.message : String(e) }));
+    return true;
+  }
+
+  if (message.type === 'mcp:get-hub-health') {
+    (async () => {
+      await waitForInitialization();
+      const baseOverride = typeof message.baseUrl === 'string'
+        ? message.baseUrl
+        : typeof message.payload?.baseUrl === 'string'
+          ? message.payload.baseUrl
+          : undefined;
+      const res = await fetchLoopbackHubHealth(baseOverride);
+      sendResponse(res);
+    })().catch(e => sendResponse({ ok: false, error: e instanceof Error ? e.message : String(e) }));
+    return true;
+  }
+
+  if (message.type === 'mcp:test-connection') {
+    (async () => {
+      await waitForInitialization();
+      const t0 = Date.now();
+      const loopbackBase = getLoopbackBaseUrl(getServerUrl());
+      if (loopbackBase && !hubAuthToken) {
+        await pairWithLoopbackHub(loopbackBase).catch(() => {});
+      }
+
+      const healthRes = await fetchLoopbackHubHealth();
+      let listCount: number | undefined;
+      let toolCallError: string | undefined;
+
+      try {
+        // Probe `vscode_list_workspaces` rather than `repo_list_files` so it succeeds even
+        // when no workspace folder is open, while still proving `/mcp` + Bearer auth work.
+        const res = await callToolWithBackwardsCompatibility(
+          getServerUrl(),
+          'vscode_list_workspaces',
+          {},
+          'diagnostics',
+          connectionType,
+        );
+        const text = Array.isArray(res?.content)
+          ? res.content
+              .filter((c: any) => c?.type === 'text' && typeof c.text === 'string')
+              .map((c: any) => c.text)
+              .join('\n')
+          : '';
+        if (res?.isError !== true && text) {
+          try {
+            const parsed = JSON.parse(text);
+            if (Array.isArray(parsed?.liveInstances)) {
+              listCount = parsed.liveInstances.length;
+            } else if (Array.isArray(parsed?.entries)) {
+              listCount = parsed.entries.length;
+            }
+          } catch {
+            // Non-JSON text still indicates a healthy round trip
+          }
+        } else if (res?.isError === true) {
+          toolCallError = text || 'vscode_list_workspaces returned an error';
+        }
+      } catch (err) {
+        toolCallError = err instanceof Error ? err.message : String(err);
+      }
+
+      const latencyMs = Date.now() - t0;
+      const health = healthRes.ok ? healthRes.health : undefined;
+      // Never let `/health` mask a real `/mcp` auth or transport failure.
+      const ok = !toolCallError;
+
+      sendResponse({
+        ok,
+        latencyMs,
+        count: typeof health?.tools === 'number' ? health.tools : listCount ?? mcpToolCount,
+        version: typeof health?.version === 'string' ? health.version : undefined,
+        transport: connectionType,
+        security: health?.security,
+        ...(!ok ? { error: toolCallError || healthRes.error || 'Connection test failed' } : {}),
+      });
+    })().catch(e =>
+      sendResponse({
+        ok: false,
+        latencyMs: 0,
+        transport: connectionType,
+        error: e instanceof Error ? e.message : String(e),
+      }),
+    );
+    return true;
+  }
+
+  if (message.type === 'mcp:undo-edit') {
+    (async () => {
+      await waitForInitialization();
+      const undoId = String(message.undoId ?? message.payload?.undoId ?? '').trim();
+      if (!undoId) {
+        sendResponse({ ok: false, error: 'undoId is required' });
+        return;
+      }
+
+      const loopbackBase = getLoopbackBaseUrl(getServerUrl());
+      if (loopbackBase && !hubAuthToken) {
+        await pairWithLoopbackHub(loopbackBase).catch(() => {});
+      }
+
+      const res = await callToolWithBackwardsCompatibility(
+        getServerUrl(),
+        'repo_undo_edit',
+        { undoId },
+        'undo',
+        connectionType,
+      );
+      const rawText = Array.isArray(res?.content)
+        ? res.content
+            .filter((c: any) => c?.type === 'text' && typeof c.text === 'string')
+            .map((c: any) => c.text)
+            .join('\n')
+        : typeof res === 'string'
+          ? res
+          : '';
+
+      let parsed: Record<string, any> | null = null;
+      if (rawText.trim().startsWith('{')) {
+        try {
+          parsed = JSON.parse(rawText);
+        } catch {
+          parsed = null;
+        }
+      }
+
+      if (res?.isError === true || parsed?.ok === false) {
+        sendResponse({
+          ok: false,
+          error: parsed?.error || rawText || 'Undo edit failed',
+        });
+        return;
+      }
+
+      sendResponse({
+        ok: true,
+        path: typeof parsed?.path === 'string' ? parsed.path : undefined,
+        restoredAction:
+          typeof parsed?.restoredAction === 'string'
+            ? parsed.restoredAction
+            : typeof parsed?.action === 'string'
+              ? parsed.action
+              : 'restored',
+      });
+    })().catch(e => sendResponse({ ok: false, error: e instanceof Error ? e.message : String(e) }));
+    return true;
+  }
+
   /* ------------------------------------------------------------------ */
   /* MCP ContextBridge integration                                       */
   /* ------------------------------------------------------------------ */
@@ -993,8 +1543,15 @@ async function handleMcpMessage(
             result = await executeSwarmTool(toolName, args || {}, sender);
           } else {
             logger.debug(`Calling tool: ${toolName} from adapter: ${adapterName || 'unknown'}`);
-            result = await callToolWithBackwardsCompatibility(getServerUrl(), toolName, args || {}, adapterName);
+            result = await callToolWithBackwardsCompatibility(
+              getServerUrl(),
+              toolName,
+              args || {},
+              adapterName,
+              connectionType,
+            );
           }
+          result = truncateToolCallResult(result);
           logger.debug(`Tool call completed: ${toolName}`);
         } catch (error) {
           const reason = failReason(error instanceof Error ? error.message : String(error));
@@ -1037,7 +1594,7 @@ async function handleMcpMessage(
           logger.debug(`Retrieved ${primitives.length} primitives from server`);
 
           // Use the helper function to normalize tools with proper schema handling
-          mcpTools = normalizeTools(primitives);
+          mcpTools = await enrichToolsWithBridgeInfo(normalizeTools(primitives));
           logger.debug(`Returning ${mcpTools.length} normalized tools to content script`);
         } catch (error) {
           logger.error('[Background] Error getting tools:', error);
@@ -1090,7 +1647,7 @@ async function handleMcpMessage(
               const primitives = await getPrimitivesWithBackwardsCompatibility(getServerUrl(), true, connectionType);
               logger.debug(`Retrieved ${primitives.length} primitives after reconnection`);
               
-              const tools = normalizeTools(primitives);
+              const tools = await enrichToolsWithBridgeInfo(normalizeTools(primitives));
               logger.debug(`Broadcasting ${tools.length} normalized tools after reconnection`);
               
               broadcastToolsUpdateToContentScripts(tools);
@@ -1123,7 +1680,12 @@ async function handleMcpMessage(
 
       case 'mcp:get-server-config': {
         const stored = await chrome.storage.local.get<{ mcpServerUrl?: string; mcpConnectionType?: ConnectionType }>(['mcpServerUrl', 'mcpConnectionType']);
-        const defaultUrl = connectionType === 'websocket' ? DEFAULT_WEBSOCKET_URL : DEFAULT_SSE_URL;
+        const defaultUrl =
+          connectionType === 'websocket'
+            ? DEFAULT_WEBSOCKET_URL
+            : connectionType === 'streamable-http'
+              ? DEFAULT_STREAMABLE_HTTP_URL
+              : DEFAULT_SSE_URL;
         result = { 
           uri: stored.mcpServerUrl || defaultUrl,
           connectionType: stored.mcpConnectionType || connectionType
@@ -1143,7 +1705,13 @@ async function handleMcpMessage(
         if (!newType) {
           try {
             const url = new URL(config.uri);
-            newType = (url.protocol === 'ws:' || url.protocol === 'wss:') ? 'websocket' : 'sse';
+            const pathname = url.pathname.replace(/\/+$/, '');
+            newType =
+              url.protocol === 'ws:' || url.protocol === 'wss:'
+                ? 'websocket'
+                : pathname === '/mcp' || pathname.endsWith('/mcp')
+                  ? 'streamable-http'
+                  : 'sse';
           } catch {
             newType = connectionType; // fallback to current type
           }
@@ -1153,7 +1721,8 @@ async function handleMcpMessage(
         // Update storage and background script state
         await chrome.storage.local.set({ 
           mcpServerUrl: config.uri,
-          mcpConnectionType: newType
+          mcpConnectionType: newType,
+          [HUB_MIGRATED_V040_KEY]: true,
         });
         updateServerConfig(config.uri, newType);
         
@@ -1176,7 +1745,7 @@ async function handleMcpMessage(
             if (isConnected) {
               try {
                 const primitives = await getPrimitivesWithBackwardsCompatibility(config.uri, true, newType);
-                const tools = normalizeTools(primitives);
+                const tools = await enrichToolsWithBridgeInfo(normalizeTools(primitives));
                 broadcastToolsUpdateToContentScripts(tools);
                 logger.debug(`Broadcasted ${tools.length} normalized tools after config update`);
               } catch (toolError) {

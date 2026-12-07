@@ -6,7 +6,9 @@ import { after, beforeEach, test } from 'node:test';
 import {
   GEMINI_BUSINESS_HOST,
   closestAcrossShadow,
+  collectShadowRoots,
   createDeepShadowObserver,
+  invalidateShadowRootCache,
   isGeminiBusinessHost,
   isInsideGeminiBusinessUserMessage,
   querySelectorAllDeep,
@@ -245,6 +247,7 @@ beforeEach(() => {
   delete g.Node;
   delete g.MutationObserver;
   MockMutationObserver.instances = [];
+  invalidateShadowRootCache();
   setDocument(new MockDocument());
   setHost(GEMINI_BUSINESS_HOST);
 });
@@ -607,4 +610,139 @@ test('createDeepShadowObserver uses a single MutationObserver, discovers initial
   assert.equal(obs.disconnectCalls, 1);
   obs.trigger([{ type: 'childList', addedNodes: [] }]);
   assert.equal(received.length, 2);
+});
+
+/**
+ * doc
+ *  ├─ msg-1 >> [s1] ├─ pre
+ *  │                └─ code >> [s1n]
+ *  ├─ mcp-sidebar-shadow-host >> [ext]   (own extension host, skipped)
+ *  ├─ msg-2 >> [s2] └─ cyclic (shadowRoot -> s1)
+ *  └─ msg-3 >> [s3]
+ */
+const buildRootOrderTree = () => {
+  const doc = new MockDocument();
+  const msg1 = new MockElement('ucs-chat-message', { id: 'msg-1' }, doc);
+  const s1 = msg1.attachShadow();
+  new MockElement('pre', {}, s1);
+  const nestedHost = new MockElement('ucs-code-block', {}, s1);
+  const s1n = nestedHost.attachShadow();
+
+  const extHost = new MockElement('div', { id: 'mcp-sidebar-shadow-host' }, doc);
+  const ext = extHost.attachShadow();
+
+  const msg2 = new MockElement('ucs-chat-message', { id: 'msg-2' }, doc);
+  const s2 = msg2.attachShadow();
+  const cyclic = new MockElement('div', {}, s2);
+  cyclic.shadowRoot = s1;
+
+  const msg3 = new MockElement('ucs-chat-message', { id: 'msg-3' }, doc);
+  const s3 = msg3.attachShadow();
+
+  return { doc, s1, s1n, ext, s2, s3 };
+};
+
+test('collectShadowRoots returns root + reachable ShadowRoots in pre-order DFS order, skipping own-extension hosts and cycles', () => {
+  const { doc, s1, s1n, ext, s2, s3 } = buildRootOrderTree();
+
+  // Explicit non-document root: uncached walk.
+  const roots = collectShadowRoots(doc as unknown as ParentNode);
+  assert.deepEqual(roots, [doc, s1, s1n, s2, s3]);
+  assert.ok(!roots.includes(ext as unknown as ParentNode));
+
+  // Default document root produces the identical order.
+  setDocument(doc);
+  assert.deepEqual(collectShadowRoots(), [doc, s1, s1n, s2, s3]);
+
+  // No document -> empty list.
+  setDocument(undefined);
+  assert.deepEqual(collectShadowRoots(), []);
+});
+
+test('collectShadowRoots caches the default document walk, honours bypassCache and invalidateShadowRootCache, and never caches explicit roots', () => {
+  const { doc, s1, s1n, s2, s3 } = buildRootOrderTree();
+  setDocument(doc);
+
+  const first = collectShadowRoots();
+  assert.deepEqual(first, [doc, s1, s1n, s2, s3]);
+
+  // Mutating the returned copy must not corrupt the cache.
+  first.length = 0;
+
+  // A ShadowRoot attached after the walk is not visible while the cache is warm.
+  const lateHost = new MockElement('ucs-summary', {}, doc);
+  const lateShadow = lateHost.attachShadow();
+  assert.deepEqual(collectShadowRoots(), [doc, s1, s1n, s2, s3]);
+
+  // Explicit (non-document) roots always walk fresh.
+  assert.deepEqual(collectShadowRoots(s1 as unknown as ParentNode), [s1, s1n]);
+
+  // bypassCache forces a fresh walk and refreshes the cache.
+  assert.deepEqual(collectShadowRoots(undefined, true), [doc, s1, s1n, s2, s3, lateShadow]);
+  assert.deepEqual(collectShadowRoots(), [doc, s1, s1n, s2, s3, lateShadow]);
+
+  // invalidateShadowRootCache drops the cache.
+  const lateHost2 = new MockElement('ucs-summary', {}, doc);
+  const lateShadow2 = lateHost2.attachShadow();
+  assert.ok(!collectShadowRoots().includes(lateShadow2 as unknown as ParentNode));
+  invalidateShadowRootCache();
+  assert.ok(collectShadowRoots().includes(lateShadow2 as unknown as ParentNode));
+
+  // Deep queries on the default document reuse the same cached root list.
+  const lateHost3 = new MockElement('ucs-summary', {}, doc);
+  const lateShadow3 = lateHost3.attachShadow();
+  new MockElement('pre', { id: 'late-pre' }, lateShadow3);
+  assert.equal(querySelectorDeep('#late-pre'), null);
+  invalidateShadowRootCache();
+  assert.ok(querySelectorDeep('#late-pre'));
+});
+
+test('collectShadowRoots cache expires after the 120 ms TTL', async () => {
+  const { doc, s1, s1n, s2, s3 } = buildRootOrderTree();
+  setDocument(doc);
+  assert.deepEqual(collectShadowRoots(), [doc, s1, s1n, s2, s3]);
+
+  const lateHost = new MockElement('ucs-summary', {}, doc);
+  const lateShadow = lateHost.attachShadow();
+  assert.ok(!collectShadowRoots().includes(lateShadow as unknown as ParentNode));
+
+  await new Promise(resolve => setTimeout(resolve, 160));
+  assert.ok(collectShadowRoots().includes(lateShadow as unknown as ParentNode));
+});
+
+test('collectShadowRoots filters detached roots out of cached results', () => {
+  const { doc, s1, s1n, s2, s3 } = buildRootOrderTree();
+  setDocument(doc);
+  assert.deepEqual(collectShadowRoots(), [doc, s1, s1n, s2, s3]);
+
+  // Simulate Lit tearing down msg-2 (its ShadowRoot becomes disconnected) inside the TTL window.
+  s2.isConnected = false;
+  assert.deepEqual(collectShadowRoots(), [doc, s1, s1n, s3]);
+});
+
+test('createDeepShadowObserver invalidates the cached root list when it attaches a new ShadowRoot', () => {
+  g.MutationObserver = MockMutationObserver;
+
+  const doc = new MockDocument();
+  const body = new MockElement('body', {}, doc);
+  doc.body = body;
+  const existingHost = new MockElement('ucs-conversation', {}, body);
+  const existingShadow = existingHost.attachShadow();
+  setDocument(doc);
+
+  const handle = createDeepShadowObserver(() => {}, body as unknown as Node);
+  const obs = MockMutationObserver.instances[0];
+
+  // Warm the cache after the observer finished its initial scan.
+  assert.deepEqual(collectShadowRoots(), [doc, existingShadow]);
+
+  const dynamicHost = new MockElement('ucs-chat-message', {}, existingShadow);
+  const dynamicShadow = dynamicHost.attachShadow();
+  assert.deepEqual(collectShadowRoots(), [doc, existingShadow]);
+
+  // Observer attaches the new ShadowRoot -> cache dropped -> next collect sees it without bypass.
+  obs.trigger([{ type: 'childList', addedNodes: [dynamicHost as unknown as Node] }]);
+  assert.deepEqual(collectShadowRoots(), [doc, existingShadow, dynamicShadow]);
+
+  handle.disconnect();
 });

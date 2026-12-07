@@ -1900,6 +1900,270 @@ const baseStyles = `
     font-size: 11.5px;
     line-height: 1.48;
   }
+
+  /* v0.4.0 Safe-Auto Approval Banner, Inline Diff Preview & 1-Click Undo */
+  .function-block .mcp-approval-banner {
+    margin: 0;
+    padding: 10px 12px;
+    border-top: 1px solid rgba(217, 119, 6, 0.24);
+    border-left: 3px solid #d97706;
+    background: linear-gradient(135deg, rgba(254, 243, 199, 0.55), rgba(255, 251, 235, 0.85));
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    box-sizing: border-box;
+    font-family: var(--font-system);
+  }
+  .function-block.theme-dark .mcp-approval-banner {
+    border-top-color: rgba(245, 158, 11, 0.24);
+    border-left-color: #f59e0b;
+    background: linear-gradient(135deg, rgba(30, 27, 22, 0.92), rgba(20, 22, 32, 0.94));
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+  }
+  .function-block .mcp-approval-banner[data-risk="destructive"] {
+    border-top-color: rgba(220, 38, 38, 0.28);
+    border-left-color: #dc2626;
+    background: linear-gradient(135deg, rgba(254, 226, 226, 0.52), rgba(255, 241, 242, 0.82));
+  }
+  .function-block.theme-dark .mcp-approval-banner[data-risk="destructive"] {
+    border-top-color: rgba(248, 113, 113, 0.30);
+    border-left-color: #f87171;
+    background: linear-gradient(135deg, rgba(38, 20, 24, 0.92), rgba(20, 22, 32, 0.94));
+  }
+  .function-block .mcp-approval-banner.is-rejected {
+    padding: 6px 12px;
+    border-left-color: rgba(100, 116, 139, 0.55);
+    background: var(--mcp-fill);
+  }
+  .function-block .mcp-approval-dismissed {
+    font-size: 11.5px;
+    opacity: 0.72;
+  }
+  .function-block .mcp-approval-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .function-block .mcp-risk-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    background: rgba(217, 119, 6, 0.14);
+    border: 1px solid rgba(217, 119, 6, 0.36);
+    color: #b45309;
+    flex-shrink: 0;
+  }
+  .function-block.theme-dark .mcp-risk-badge {
+    background: rgba(245, 158, 11, 0.16);
+    border-color: rgba(245, 158, 11, 0.42);
+    color: #fbbf24;
+  }
+  .function-block .mcp-risk-badge[data-risk="destructive"] {
+    background: rgba(220, 38, 38, 0.12);
+    border-color: rgba(220, 38, 38, 0.34);
+    color: #b91c1c;
+  }
+  .function-block.theme-dark .mcp-risk-badge[data-risk="destructive"] {
+    background: rgba(248, 113, 113, 0.18);
+    border-color: rgba(248, 113, 113, 0.42);
+    color: #fca5a5;
+  }
+  .function-block .mcp-approval-title {
+    font-size: 12px;
+    font-weight: 500;
+    opacity: 0.92;
+  }
+  .function-block .mcp-diff-preview,
+  .function-block .mcp-exec-preview {
+    border-radius: 8px;
+    border: 1px solid var(--mcp-line);
+    background: rgba(255, 255, 255, 0.78);
+    overflow: auto;
+    max-height: 180px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    line-height: 1.45;
+    scrollbar-width: thin;
+    scrollbar-color: var(--mcp-line) transparent;
+  }
+  .function-block.theme-dark .mcp-diff-preview,
+  .function-block.theme-dark .mcp-exec-preview {
+    background: rgba(10, 12, 18, 0.76);
+  }
+  .function-block .mcp-approval-path {
+    padding: 4px 8px;
+    font-size: 11px;
+    font-weight: 600;
+    border-bottom: 1px solid var(--mcp-line);
+    opacity: 0.82;
+    word-break: break-all;
+  }
+  .function-block .mcp-diff-hunk {
+    padding: 4px 0;
+  }
+  .function-block .mcp-diff-hunk + .mcp-diff-hunk {
+    border-top: 1px dashed var(--mcp-line);
+  }
+  .function-block .mcp-diff-hunk-label {
+    padding: 0 8px 3px;
+    font-size: 10px;
+    opacity: 0.56;
+  }
+  .function-block .mcp-diff-line {
+    padding: 1px 8px;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .function-block .mcp-diff-del {
+    background: rgba(220, 38, 38, 0.10);
+    color: #b91c1c;
+  }
+  .function-block.theme-dark .mcp-diff-del {
+    background: rgba(248, 113, 113, 0.14);
+    color: #fca5a5;
+  }
+  .function-block .mcp-diff-add {
+    background: rgba(5, 150, 105, 0.10);
+    color: #047857;
+  }
+  .function-block.theme-dark .mcp-diff-add {
+    background: rgba(52, 211, 153, 0.14);
+    color: #6ee7b7;
+  }
+  .function-block .mcp-diff-more {
+    padding: 2px 8px;
+    font-size: 10.5px;
+    opacity: 0.60;
+    font-style: italic;
+  }
+  .function-block .mcp-exec-cmd {
+    padding: 6px 8px;
+    font-weight: 600;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .function-block .mcp-exec-cwd {
+    padding: 3px 8px 6px;
+    font-size: 10.5px;
+    opacity: 0.68;
+    word-break: break-all;
+  }
+  .function-block .mcp-approval-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .function-block .mcp-approve-btn,
+  .function-block .mcp-reject-btn {
+    height: 27px;
+    padding: 0 12px;
+    border-radius: 999px;
+    font-family: var(--font-system);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: all 150ms ease;
+  }
+  .function-block .mcp-approve-btn {
+    background: linear-gradient(135deg, rgba(5, 150, 105, 0.14), rgba(16, 185, 129, 0.20));
+    border: 1px solid rgba(5, 150, 105, 0.42);
+    color: #047857;
+  }
+  .function-block .mcp-approve-btn:hover {
+    background: linear-gradient(135deg, rgba(5, 150, 105, 0.22), rgba(16, 185, 129, 0.28));
+    border-color: rgba(5, 150, 105, 0.64);
+  }
+  .function-block.theme-dark .mcp-approve-btn {
+    background: linear-gradient(135deg, rgba(52, 211, 153, 0.18), rgba(16, 185, 129, 0.24));
+    border-color: rgba(52, 211, 153, 0.48);
+    color: #a7f3d0;
+  }
+  .function-block.theme-dark .mcp-approve-btn:hover {
+    background: linear-gradient(135deg, rgba(52, 211, 153, 0.28), rgba(16, 185, 129, 0.34));
+    color: #ecfdf5;
+    box-shadow: 0 0 12px rgba(52, 211, 153, 0.20);
+  }
+  .function-block .mcp-reject-btn {
+    background: var(--mcp-fill);
+    border: 1px solid var(--mcp-line);
+    color: inherit;
+    opacity: 0.78;
+  }
+  .function-block .mcp-reject-btn:hover {
+    opacity: 1;
+    border-color: rgba(220, 38, 38, 0.42);
+    color: #dc2626;
+    background: rgba(220, 38, 38, 0.08);
+  }
+  .function-block.theme-dark .mcp-reject-btn:hover {
+    border-color: rgba(248, 113, 113, 0.46);
+    color: #fca5a5;
+    background: rgba(248, 113, 113, 0.14);
+  }
+
+  /* 1-Click Undo Button on completed mutating tool results */
+  .function-block .mcp-undo-button {
+    border: 1px solid var(--mcp-line);
+    background: var(--mcp-fill);
+    color: inherit;
+    border-radius: 999px;
+    padding: 2px 9px;
+    height: 22px;
+    font-family: var(--font-system);
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    opacity: 0.85;
+    transition: all 150ms ease;
+    display: inline-flex;
+    align-items: center;
+    white-space: nowrap;
+  }
+  .function-block .mcp-undo-button:hover:not(:disabled) {
+    opacity: 1;
+    background: rgba(217, 119, 6, 0.12);
+    border-color: rgba(217, 119, 6, 0.40);
+    color: #b45309;
+  }
+  .function-block.theme-dark .mcp-undo-button:hover:not(:disabled) {
+    background: rgba(245, 158, 11, 0.16);
+    border-color: rgba(245, 158, 11, 0.44);
+    color: #fbbf24;
+  }
+  .function-block .mcp-undo-button.mcp-undo-done {
+    opacity: 1;
+    cursor: default;
+    background: rgba(5, 150, 105, 0.12);
+    border-color: rgba(5, 150, 105, 0.36);
+    color: #047857;
+  }
+  .function-block.theme-dark .mcp-undo-button.mcp-undo-done {
+    background: rgba(52, 211, 153, 0.16);
+    border-color: rgba(52, 211, 153, 0.40);
+    color: #6ee7b7;
+  }
+  .function-block .mcp-undo-button.mcp-undo-error {
+    opacity: 1;
+    background: rgba(220, 38, 38, 0.10);
+    border-color: rgba(220, 38, 38, 0.36);
+    color: #dc2626;
+  }
+  .function-block.theme-dark .mcp-undo-button.mcp-undo-error {
+    background: rgba(248, 113, 113, 0.16);
+    border-color: rgba(248, 113, 113, 0.42);
+    color: #fca5a5;
+  }
 `;
 
 const currentHostname = typeof location !== 'undefined' ? location.hostname : '';

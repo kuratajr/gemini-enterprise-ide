@@ -60,6 +60,8 @@ interface ExtensionSettings {
   extraMcpConfigPath: string;
   enableShellTool: boolean;
   enableCliWorkers: boolean;
+  allowSensitiveRead: boolean;
+  requireHubAuth: boolean;
 }
 
 class BridgeController {
@@ -106,6 +108,8 @@ class BridgeController {
       getExtraMcpConfigPath: () => this.getSettings().extraMcpConfigPath,
       isShellToolEnabled: () => this.getSettings().enableShellTool,
       isCliWorkersEnabled: () => this.getSettings().enableCliWorkers,
+      isSensitiveReadAllowed: () => this.getSettings().allowSensitiveRead,
+      requireBearerAuth: initialSettings.requireHubAuth,
       onStateChange: state => {
         this.hubStatus = state;
         this.updateStatusBar();
@@ -266,6 +270,8 @@ class BridgeController {
     const extraMcpConfigPath = typeof rawExtraConfigPath === 'string' ? rawExtraConfigPath.trim() : '';
     const enableShellTool = cfg.get<boolean>('enableShellTool', false);
     const enableCliWorkers = cfg.get<boolean>('enableCliWorkers', false);
+    const allowSensitiveRead = cfg.get<boolean>('allowSensitiveRead', false);
+    const requireHubAuth = cfg.get<boolean>('requireHubAuth', true);
 
     return {
       enableEmbeddedMcpServer,
@@ -278,6 +284,8 @@ class BridgeController {
       extraMcpConfigPath,
       enableShellTool,
       enableCliWorkers,
+      allowSensitiveRead,
+      requireHubAuth,
     };
   }
 
@@ -333,13 +341,18 @@ class BridgeController {
         this.hubStatus = this.hub.getStatus();
         this.updateStatusBar();
       });
+    } else if (event.affectsConfiguration('geminiIde.requireHubAuth')) {
+      this.hub.setRequireBearerAuth(this.getSettings().requireHubAuth);
+      this.hubStatus = this.hub.getStatus();
+      this.updateStatusBar();
     } else if (
       event.affectsConfiguration('geminiIde.chatUrl') ||
       event.affectsConfiguration('geminiIde.autoScanRoots') ||
       event.affectsConfiguration('geminiIde.autoSnapSideBySide') ||
       event.affectsConfiguration('geminiIde.chatSplitRatio') ||
       event.affectsConfiguration('geminiIde.enableShellTool') ||
-      event.affectsConfiguration('geminiIde.enableCliWorkers')
+      event.affectsConfiguration('geminiIde.enableCliWorkers') ||
+      event.affectsConfiguration('geminiIde.allowSensitiveRead')
     ) {
       this.updateStatusBar();
     }
@@ -499,15 +512,26 @@ class BridgeController {
 
   private async showStatus(): Promise<void> {
     const settings = this.getSettings();
+    const liveStatus = this.hub.getStatus();
+    this.hubStatus = liveStatus;
     const folders = this.getWorkspaceFolders();
     const folderNames = folders.length > 0 ? folders.map(f => f.name).join(', ') : '(none)';
     const hubLine = !settings.enableEmbeddedMcpServer
       ? 'Disabled (geminiIde.enableEmbeddedMcpServer = false)'
-      : this.hubStatus.role === 'leader'
-        ? `Leader on http://127.0.0.1:${this.hubStatus.port}/sse (${this.hubStatus.activeSessions} active SSE session${this.hubStatus.activeSessions === 1 ? '' : 's'})`
-        : this.hubStatus.role === 'standby'
-          ? `Standby Worker (another VS Code window owns :${this.hubStatus.port}; auto-failover active)`
-          : `Stopped${this.hubStatus.lastError ? ` (${this.hubStatus.lastError})` : ''}`;
+      : liveStatus.role === 'leader'
+        ? `Leader on http://127.0.0.1:${liveStatus.port}/mcp & /sse (${liveStatus.activeSessions} active session${liveStatus.activeSessions === 1 ? '' : 's'})`
+        : liveStatus.role === 'standby'
+          ? `Standby Worker (another VS Code window owns :${liveStatus.port}; auto-failover active)`
+          : `Stopped${liveStatus.lastError ? ` (${liveStatus.lastError})` : ''}`;
+
+    const sec = liveStatus.security;
+    const secLine = sec
+      ? `Auth: ${liveStatus.authRequired ? 'ON' : 'OFF'} | Sensitive Read: ${settings.allowSensitiveRead ? 'ON' : 'OFF'} | Blocked Origins: ${sec.blockedOrigins}, Auth: ${sec.blockedAuth}, Paths: ${sec.blockedPaths} | Redacted: ${sec.redactedSecrets}`
+      : `Auth: ${settings.requireHubAuth ? 'ON' : 'OFF'} | Sensitive Read: ${settings.allowSensitiveRead ? 'ON' : 'OFF'}`;
+    const jobs = liveStatus.jobs;
+    const jobsLine = jobs
+      ? `${jobs.running} running, ${jobs.queued} queued (${jobs.total} tracked) | Undo snapshots: ${liveStatus.undoCount ?? 0}`
+      : `Undo snapshots: ${liveStatus.undoCount ?? 0}`;
 
     const bridgeLine =
       this.port !== null
@@ -553,6 +577,12 @@ class BridgeController {
       },
       {
         label: `$(radio-tower) MCP Hub: ${hubLine}`,
+      },
+      {
+        label: `$(shield) Security: ${secLine}`,
+      },
+      {
+        label: `$(tasks-list-unordered) Jobs & Undo: ${jobsLine}`,
       },
       {
         label: `$(plug) Window Bridge: ${bridgeLine}`,
@@ -608,16 +638,24 @@ class BridgeController {
       this.statusBarItem.text = '$(plug) MCP Off';
     }
 
+    const sec = this.hubStatus.security;
+    const jobs = this.hubStatus.jobs;
     const tooltipLines = [
       'Gemini Enterprise IDE Bridge',
       !settings.enableEmbeddedMcpServer
         ? 'MCP Hub: Disabled'
         : this.hubStatus.role === 'leader'
-          ? `MCP Hub: Leader (http://127.0.0.1:${this.hubStatus.port}/sse)`
+          ? `MCP Hub: Leader (http://127.0.0.1:${this.hubStatus.port}/mcp & /sse)`
           : this.hubStatus.role === 'standby'
             ? `MCP Hub: Standby Worker (watching :${this.hubStatus.port})`
             : `MCP Hub: Stopped${this.hubStatus.lastError ? ` (${this.hubStatus.lastError})` : ''}`,
-      `Active SSE sessions: ${this.hubStatus.activeSessions}`,
+      `Active sessions: ${this.hubStatus.activeSessions} | Auth: ${this.hubStatus.authRequired ?? settings.requireHubAuth ? 'ON' : 'OFF'}`,
+      ...(sec
+        ? [`Security: blocked origins=${sec.blockedOrigins}, auth=${sec.blockedAuth}, paths=${sec.blockedPaths}, redacted=${sec.redactedSecrets}`]
+        : []),
+      ...(jobs
+        ? [`Jobs: ${jobs.running} running, ${jobs.queued} queued | Undo snapshots: ${this.hubStatus.undoCount ?? 0}`]
+        : []),
       this.port !== null
         ? `Window Bridge: 127.0.0.1:${this.port}`
         : `Window Bridge: ${this.bridgeError ? `Error (${this.bridgeError})` : 'Starting...'}`,

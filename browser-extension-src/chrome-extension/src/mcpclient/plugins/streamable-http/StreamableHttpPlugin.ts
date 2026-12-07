@@ -1,25 +1,87 @@
-import { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
+import type { Transport, FetchLike } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { ITransportPlugin, PluginMetadata, PluginConfig } from '../../types/plugin.js';
+import type { ToolAnnotations } from '../../types/primitives.js';
 import { createLogger } from '@extension/shared/lib/logger';
 
 
 const logger = createLogger('StreamableHttpPlugin');
 
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+
+/**
+ * Strictly validates that `rawUrl` is an HTTP(S) loopback URL (`localhost`, `127.0.0.1`, `[::1]`).
+ * Returns the parsed `URL` when strictly loopback, or `null` for any remote or non-HTTP(S) URL.
+ */
+export function normalizeLoopbackUrl(rawUrl: string): URL | null {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (!LOOPBACK_HOSTS.has(host)) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Attaches the Hub Bearer token ONLY when `targetUrl` resolves to a strict loopback origin.
+ * Never leaks the local Hub token to remote domains.
+ */
+export function buildLoopbackAuthHeaders(
+  targetUrl: string | URL,
+  token: string | null | undefined,
+  existingHeaders?: HeadersInit,
+): Headers {
+  const headers = new Headers(existingHeaders);
+  const cleanToken = typeof token === 'string' ? token.trim() : '';
+  if (!cleanToken) return headers;
+  const urlString = typeof targetUrl === 'string' ? targetUrl : targetUrl.toString();
+  if (normalizeLoopbackUrl(urlString) !== null) {
+    headers.set('Authorization', `Bearer ${cleanToken}`);
+  }
+  return headers;
+}
+
+export interface StreamableHttpAuthCallbacks {
+  getToken: () => string | null;
+  onUnauthorized?: (loopbackOrigin: string) => Promise<string | null>;
+}
+
+let streamableAuthCallbacks: StreamableHttpAuthCallbacks | null = null;
+const cachedToolAnnotations = new Map<string, ToolAnnotations>();
+
+export function setStreamableHttpAuthCallbacks(callbacks: StreamableHttpAuthCallbacks | null): void {
+  streamableAuthCallbacks = callbacks;
+}
+
+export function getLastStreamableToolAnnotations(): ReadonlyMap<string, ToolAnnotations> {
+  return cachedToolAnnotations;
+}
+
 export class StreamableHttpPlugin implements ITransportPlugin {
   readonly metadata: PluginMetadata = {
     name: 'StreamableHttpPlugin',
-    version: '1.0.0',
+    version: '1.1.0',
     transportType: 'streamable-http',
     description: 'Streamable HTTP transport for MCP protocol',
     author: 'MCP SuperAssistant'
   };
 
   private transport: Transport | null = null;
+  private config: PluginConfig = {};
 
   async initialize(config: PluginConfig): Promise<void> {
-    // Configuration can be used for future enhancements
+    this.config = { ...config };
     logger.debug(`Initialized with config:`, config);
   }
 
@@ -43,8 +105,41 @@ export class StreamableHttpPlugin implements ITransportPlugin {
       const url = new URL(uri);
       logger.debug(`Creating Streamable HTTP transport for: ${url.toString()}`);
 
-      // Create streamable HTTP transport
-      const transport = new StreamableHTTPClientTransport(url);
+      const staticHeaders =
+        this.config && typeof this.config.headers === 'object' && this.config.headers !== null
+          ? (this.config.headers as Record<string, string>)
+          : undefined;
+
+      const guardedFetch: FetchLike = async (input, init) => {
+        const targetStr = typeof input === 'string' ? input : input.toString();
+        const baseHeaders = new Headers(staticHeaders);
+        if (init?.headers) {
+          new Headers(init.headers).forEach((value, key) => baseHeaders.set(key, value));
+        }
+
+        const currentToken = streamableAuthCallbacks?.getToken?.() ?? null;
+        const reqHeaders = buildLoopbackAuthHeaders(targetStr, currentToken, baseHeaders);
+        let response = await fetch(input, { ...init, headers: reqHeaders });
+
+        // Auto-pair once on 401 for strictly loopback Hub URLs (e.g. rotated/fresh hub token)
+        if (response.status === 401 && streamableAuthCallbacks?.onUnauthorized) {
+          const loopback = normalizeLoopbackUrl(targetStr);
+          if (loopback) {
+            const refreshedToken = await streamableAuthCallbacks.onUnauthorized(loopback.origin).catch(() => null);
+            if (refreshedToken && refreshedToken !== currentToken) {
+              const retryHeaders = buildLoopbackAuthHeaders(targetStr, refreshedToken, baseHeaders);
+              response = await fetch(input, { ...init, headers: retryHeaders });
+            }
+          }
+        }
+
+        return response;
+      };
+
+      // Create streamable HTTP transport with loopback-scoped Bearer auth
+      const transport = new StreamableHTTPClientTransport(url, {
+        fetch: guardedFetch,
+      });
 
       // Return the transport without testing
       // The main client will handle the connection test
@@ -167,7 +262,14 @@ export class StreamableHttpPlugin implements ITransportPlugin {
       if (capabilities?.tools) {
         promises.push(
           client.listTools().then(({ tools }) => {
-            tools.forEach(item => primitives.push({ type: 'tool', value: item }));
+            cachedToolAnnotations.clear();
+            tools.forEach(item => {
+              const annotations = (item as { annotations?: ToolAnnotations }).annotations;
+              if (item?.name && annotations && typeof annotations === 'object') {
+                cachedToolAnnotations.set(item.name, annotations);
+              }
+              primitives.push({ type: 'tool', value: item });
+            });
           }).catch(error => {
             logger.warn('[StreamableHttpPlugin] Failed to list tools:', error);
           }),

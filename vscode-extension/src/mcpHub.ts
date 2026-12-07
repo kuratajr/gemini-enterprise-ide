@@ -1,4 +1,5 @@
 import childProcess from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import os from 'node:os';
@@ -7,8 +8,10 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import {
   CallToolRequestSchema,
+  LATEST_PROTOCOL_VERSION,
   ListResourcesRequestSchema,
   ListToolsRequestSchema,
+  SUPPORTED_PROTOCOL_VERSIONS,
 } from '@modelcontextprotocol/sdk/types.js';
 import {
   McpAggregator,
@@ -16,6 +19,34 @@ import {
   type AggregatedServerStatus,
   type ExternalMcpServersMap,
 } from './mcpAggregator.ts';
+import {
+  HubAuditLogger,
+  HubAuthManager,
+  HubHttpError,
+  UndoManager,
+  applyGuardedCorsHeaders,
+  atomicWriteFile,
+  buildSafeSubprocessEnv,
+  ensureEmptyGitHooksDir,
+  evaluateOriginGuard,
+  getHubStateDir,
+  getSafeGitPrefixArgs,
+  isHardlinkedFile,
+  isSensitiveWorkspacePath,
+  isSymlinkOrJunction,
+  readBoundedJsonBody,
+  redactSecrets,
+  redactToolResult,
+  validateRawPathHygiene,
+  type HubSecurityMetrics,
+  type OriginGuardResult,
+} from './hubSecurity.ts';
+import {
+  HubJobQueue,
+  buildAllowlistedExecCommand,
+  execProcessBounded,
+  tryRipgrepSearch,
+} from './hubExecAndJobs.ts';
 
 export interface McpHubOptions {
   port: number;
@@ -25,9 +56,23 @@ export interface McpHubOptions {
   getExtraMcpConfigPath?: () => string;
   isShellToolEnabled?: () => boolean;
   isCliWorkersEnabled?: () => boolean;
+  /** Read-only tools may read protected files (.env, keys, .git) only when this returns true. Writes are always blocked. */
+  isSensitiveReadAllowed?: () => boolean;
+  /** Require `Authorization: Bearer <token>` (or `?token=`) on /mcp, /sse, /message and /v1/bridge/info. Default false. */
+  requireBearerAuth?: boolean;
+  /** Directory holding hub-token, audit logs, undo snapshots, job state and empty git hooks. Default ~/.gemini-enterprise-ide. */
+  securityStateDir?: string;
+  /** Persist audit JSONL and async job history to disk under securityStateDir. Default true. */
+  persistSecurityState?: boolean;
   onStateChange?: (state: McpHubStatus) => void;
   log?: (msg: string) => void;
   retryIntervalMs?: number;
+}
+
+export interface McpHubJobsSummary {
+  queued: number;
+  running: number;
+  total: number;
 }
 
 export interface McpHubStatus {
@@ -36,6 +81,10 @@ export interface McpHubStatus {
   activeSessions: number;
   lastError: string | null;
   extraServers?: AggregatedServerStatus[];
+  authRequired?: boolean;
+  security?: HubSecurityMetrics;
+  jobs?: McpHubJobsSummary;
+  undoCount?: number;
 }
 
 export interface WorkspaceFolderEntry {
@@ -71,14 +120,42 @@ interface SessionEntry {
   transport: SSEServerTransport;
 }
 
+type ToolContentItem =
+  | { type: 'text'; text: string }
+  | { type: 'image'; data: string; mimeType: string };
+
 interface ToolResult {
   [key: string]: unknown;
   isError?: boolean;
-  content: Array<{ type: 'text'; text: string }>;
+  content: ToolContentItem[];
+}
+
+interface JsonRpcResponse {
+  jsonrpc: '2.0';
+  id: string | number | null;
+  result?: unknown;
+  error?: { code: number; message: string; data?: unknown };
+}
+
+/** Thrown when a path violates the workspace security policy (hygiene, sensitive file, symlink, hardlink). */
+class PathPolicyError extends Error {
+  readonly statusCode = 403;
 }
 
 const HUB_SERVER_NAME = 'gemini-enterprise-ide';
-const HUB_SERVER_VERSION = '0.3.2';
+const HUB_SERVER_VERSION = '0.4.0';
+const MAX_MCP_BODY_BYTES = 8 * 1024 * 1024;
+const MAX_JSONRPC_BATCH = 64;
+const MAX_STREAMABLE_SESSIONS = 256;
+const STREAMABLE_SESSION_TTL_MS = 30 * 60 * 1000;
+const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
+const MAX_PATCH_EDITS = 50;
+const MAX_MOVE_ENTRIES = 5_000;
+const MAX_EXEC_TOOL_TIMEOUT_SEC = 30;
+const EXEC_TOOL_STREAM_BYTES = 32 * 1024;
+const SAFE_SESSION_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+const SAFE_UNDO_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const SAFE_JOB_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const REGISTRY_CACHE_TTL_MS = 1_500;
 const AUTOSCAN_CACHE_TTL_MS = 5_000;
 const SEARCH_CONCURRENCY = 16;
@@ -89,9 +166,6 @@ const BRIDGE_KEEP_ALIVE_AGENT = new http.Agent({
   keepAliveMsecs: 15_000,
   maxSockets: 16,
 });
-const DEFAULT_CORS_ALLOW_HEADERS =
-  'Content-Type, Authorization, Accept, Cache-Control, Last-Event-ID, mcp-protocol-version, mcp-session-id';
-
 const DEFAULT_RETRY_INTERVAL_MS = 5000;
 const MAX_READ_FILE_BYTES = 5 * 1024 * 1024;
 const MAX_READ_OUTPUT_BYTES = 32 * 1024;
@@ -158,7 +232,7 @@ interface ExecFileCapture {
 function execFileSafe(
   command: string,
   args: string[],
-  options: { cwd: string; timeoutMs: number; maxOutputBytes?: number },
+  options: { cwd: string; timeoutMs: number; maxOutputBytes?: number; env?: NodeJS.ProcessEnv },
 ): Promise<ExecFileCapture> {
   const maxBytes = options.maxOutputBytes ?? MAX_CMD_OUTPUT_BYTES;
   return new Promise<ExecFileCapture>(resolve => {
@@ -171,6 +245,7 @@ function execFileSafe(
         maxBuffer: 4 * 1024 * 1024,
         windowsHide: true,
         encoding: 'utf8',
+        ...(options.env ? { env: options.env } : {}),
       },
       (err, stdoutRaw, stderrRaw) => {
         const stdoutRes = truncateUtf8Bytes(typeof stdoutRaw === 'string' ? stdoutRaw : '', maxBytes);
@@ -998,9 +1073,99 @@ async function callBridge(
   return parsed ?? { ok: true };
 }
 
+/**
+ * DNS-rebinding guard: only loopback Host headers are accepted. Requests without a Host header
+ * (raw HTTP/1.0 clients) are allowed because browsers always send Host.
+ */
+export function isAllowedHostHeader(hostHeader: string | undefined): boolean {
+  if (hostHeader === undefined) return true;
+  const raw = String(hostHeader).trim().toLowerCase();
+  if (raw.length === 0 || raw.length > 255) return false;
+  let host = raw;
+  if (host.startsWith('[')) {
+    const end = host.indexOf(']');
+    if (end === -1) return false;
+    const rest = host.slice(end + 1);
+    if (rest.length > 0 && !/^:\d{1,5}$/.test(rest)) return false;
+    host = host.slice(0, end + 1);
+  } else {
+    const colon = host.lastIndexOf(':');
+    if (colon !== -1) {
+      if (!/^\d{1,5}$/.test(host.slice(colon + 1))) return false;
+      host = host.slice(0, colon);
+    }
+  }
+  return host === '127.0.0.1' || host === 'localhost' || host === '[::1]';
+}
+
+export function countOccurrences(haystack: string, needle: string): number {
+  if (needle.length === 0) return 0;
+  let count = 0;
+  let from = 0;
+  for (;;) {
+    const idx = haystack.indexOf(needle, from);
+    if (idx === -1) return count;
+    count++;
+    from = idx + needle.length;
+  }
+}
+
+export interface DetectedImage {
+  mimeType: 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp';
+  width: number | null;
+  height: number | null;
+}
+
+/** Identify PNG / JPEG / GIF / WebP strictly by magic bytes (never by file extension). */
+export function detectImageByMagic(buf: Buffer): DetectedImage | null {
+  if (
+    buf.length >= 24 &&
+    buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 &&
+    buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a
+  ) {
+    const hasIhdr = buf.toString('ascii', 12, 16) === 'IHDR';
+    return {
+      mimeType: 'image/png',
+      width: hasIhdr ? buf.readUInt32BE(16) : null,
+      height: hasIhdr ? buf.readUInt32BE(20) : null,
+    };
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return { mimeType: 'image/jpeg', width: null, height: null };
+  }
+  if (buf.length >= 10) {
+    const sig = buf.toString('ascii', 0, 6);
+    if (sig === 'GIF87a' || sig === 'GIF89a') {
+      return { mimeType: 'image/gif', width: buf.readUInt16LE(6), height: buf.readUInt16LE(8) };
+    }
+  }
+  if (buf.length >= 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') {
+    return { mimeType: 'image/webp', width: null, height: null };
+  }
+  return null;
+}
+
+const ANN_READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } as const;
+const ANN_UI = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false } as const;
+const ANN_WRITE = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false } as const;
+const ANN_WRITE_IDEMPOTENT = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+} as const;
+const ANN_DESTRUCTIVE = {
+  readOnlyHint: false,
+  destructiveHint: true,
+  idempotentHint: false,
+  openWorldHint: false,
+} as const;
+const ANN_EXEC = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true } as const;
+
 export const HUB_TOOLS = [
   {
     name: 'vscode_list_workspaces',
+    annotations: ANN_READ,
     description:
       'List all live VS Code windows (focused status, active file, workspace folders) and all auto-discovered git repositories under configured autoScanRoots.',
     inputSchema: {
@@ -1011,6 +1176,7 @@ export const HUB_TOOLS = [
   },
   {
     name: 'vscode_get_active_selection',
+    annotations: ANN_READ,
     description:
       'Get the active editor, cursor/selection range, selected text, and surrounding context snippet from a live VS Code window (defaults to the focused window).',
     inputSchema: {
@@ -1026,6 +1192,7 @@ export const HUB_TOOLS = [
   },
   {
     name: 'vscode_get_diagnostics',
+    annotations: ANN_READ,
     description:
       'Get live compiler/linter diagnostics (errors and warnings) from a running VS Code window.',
     inputSchema: {
@@ -1050,6 +1217,7 @@ export const HUB_TOOLS = [
   },
   {
     name: 'vscode_get_open_tabs',
+    annotations: ANN_READ,
     description:
       'List currently open editor tab file paths in a live VS Code window (defaults to the focused window).',
     inputSchema: {
@@ -1065,6 +1233,7 @@ export const HUB_TOOLS = [
   },
   {
     name: 'vscode_open_file',
+    annotations: ANN_UI,
     description:
       'Open a workspace file in the owning VS Code window and optionally reveal a specific 1-based line and column.',
     inputSchema: {
@@ -1095,6 +1264,7 @@ export const HUB_TOOLS = [
   },
   {
     name: 'vscode_apply_edit',
+    annotations: ANN_WRITE,
     description:
       'Apply an edit to a file through VS Code WorkspaceEdit (preserving native Ctrl+Z Undo). Provide either unique oldText + newText OR 1-based inclusive startLine + endLine + newText.',
     inputSchema: {
@@ -1137,6 +1307,7 @@ export const HUB_TOOLS = [
   },
   {
     name: 'repo_list_files',
+    annotations: ANN_READ,
     description:
       'List files and directories inside any live VS Code workspace or autoScanRoots repository.',
     inputSchema: {
@@ -1168,6 +1339,7 @@ export const HUB_TOOLS = [
   },
   {
     name: 'repo_read_file',
+    annotations: ANN_READ,
     description:
       'Read a UTF-8 text file slice (default lines 1..250, capped at 400 lines / 32 KB) from any allowed VS Code workspace or autoScanRoots repository.',
     inputSchema: {
@@ -1198,8 +1370,9 @@ export const HUB_TOOLS = [
   },
   {
     name: 'repo_search_text',
+    annotations: ANN_READ,
     description:
-      'Fast recursive text search across any allowed VS Code workspace or autoScanRoots repository (skips .git, node_modules, dist, and binary/large files >512 KB; max 100 matches).',
+      'Fast recursive text search across any allowed VS Code workspace or autoScanRoots repository (uses ripgrep when available, otherwise a 16-way async Node engine; skips .git, node_modules, dist, protected secret files, and binary/large files >512 KB; max 100 matches).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1232,8 +1405,9 @@ export const HUB_TOOLS = [
   },
   {
     name: 'repo_write_file',
+    annotations: ANN_WRITE_IDEMPOTENT,
     description:
-      'Create or overwrite a UTF-8 file inside an allowed VS Code workspace or autoScanRoots repository (max 2 MB, strict symlink-safe path jail).',
+      'Create or overwrite a UTF-8 file inside an allowed VS Code workspace or autoScanRoots repository (max 2 MB, atomic write, symlink/hardlink/secret-file protected; returns undoId for repo_undo_edit).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1260,6 +1434,7 @@ export const HUB_TOOLS = [
   },
   {
     name: 'repo_worktree_manage',
+    annotations: ANN_DESTRUCTIVE,
     description:
       'List, create, or remove isolated Git worktrees inside <repo>/.worktrees/<dirName> for parallel agent tasks (strictly path-jailed, zero shell injection).',
     inputSchema: {
@@ -1297,6 +1472,7 @@ export const HUB_TOOLS = [
   },
   {
     name: 'repo_run_command',
+    annotations: ANN_EXEC,
     description:
       'Opt-in only (requires geminiIde.enableShellTool = true): execute a binary command directly via execFile inside a path-jailed workspace directory (max timeout 120s, output capped at 24 KB).',
     inputSchema: {
@@ -1332,6 +1508,7 @@ export const HUB_TOOLS = [
   },
   {
     name: 'swarm_dispatch_cli',
+    annotations: ANN_EXEC,
     description:
       'Opt-in only (requires geminiIde.enableCliWorkers = true): dispatch a non-interactive task to a local CLI worker (claude, codex, or agy) inside a path-jailed directory and return stdout/stderr + git diff --stat.',
     inputSchema: {
@@ -1365,12 +1542,226 @@ export const HUB_TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'repo_stat',
+    annotations: ANN_READ,
+    description:
+      'Get metadata for a path inside an allowed workspace: existence, type (file/dir), size, mtime, binary detection, and an estimated line count for text files.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'File or directory path (absolute or relative to workspaceId).' },
+        workspaceId: { type: 'string', description: 'Optional VS Code instance ID, workspace folder name, or repo name.' },
+      },
+      required: ['path'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'repo_read_image',
+    annotations: ANN_READ,
+    description:
+      'Read a PNG, JPEG, GIF, or WebP image (max 4 MiB, verified by magic bytes) from an allowed workspace and return it as multimodal MCP image content.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Image file path (absolute or relative to workspaceId).' },
+        workspaceId: { type: 'string', description: 'Optional VS Code instance ID, workspace folder name, or repo name.' },
+      },
+      required: ['path'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'repo_patch_file',
+    annotations: ANN_WRITE,
+    description:
+      'Apply exact search/replace edits to an existing UTF-8 file atomically (max 2 MiB, max 50 edits). Each target must match exactly once unless replaceAll is true. Returns undoId for repo_undo_edit.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'File path (absolute or relative to workspaceId).' },
+        edits: {
+          type: 'array',
+          minItems: 1,
+          maxItems: MAX_PATCH_EDITS,
+          description: 'Ordered list of exact text replacements applied sequentially.',
+          items: {
+            type: 'object',
+            properties: {
+              target: { type: 'string', description: 'Exact existing text to replace (include enough context to be unique).' },
+              replacement: { type: 'string', description: 'Replacement text.' },
+              replaceAll: { type: 'boolean', description: 'Replace every occurrence instead of requiring a unique match (default: false).' },
+            },
+            required: ['target', 'replacement'],
+            additionalProperties: false,
+          },
+        },
+        workspaceId: { type: 'string', description: 'Optional VS Code instance ID, workspace folder name, or repo name.' },
+      },
+      required: ['path', 'edits'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'repo_move',
+    annotations: ANN_WRITE,
+    description:
+      'Move or rename a file or directory inside allowed workspaces (rejects symlinks, junctions, hardlinks, protected secret files, and moving a directory into itself; directories up to 5,000 entries).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        src: { type: 'string', description: 'Source path (absolute or relative to workspaceId).' },
+        dst: { type: 'string', description: 'Destination path (absolute or relative to workspaceId).' },
+        overwrite: { type: 'boolean', description: 'Overwrite an existing destination file (default: false; directories are never overwritten).' },
+        workspaceId: { type: 'string', description: 'Optional VS Code instance ID, workspace folder name, or repo name.' },
+      },
+      required: ['src', 'dst'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'repo_delete',
+    annotations: ANN_DESTRUCTIVE,
+    description:
+      'Delete a single regular file (snapshotting it first and returning undoId) or an empty directory when allowEmptyDir is true. Recursive deletion is never performed.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'File or empty directory path (absolute or relative to workspaceId).' },
+        allowEmptyDir: { type: 'boolean', description: 'Allow removing an empty directory (default: false).' },
+        workspaceId: { type: 'string', description: 'Optional VS Code instance ID, workspace folder name, or repo name.' },
+      },
+      required: ['path'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'repo_undo_edit',
+    annotations: ANN_WRITE,
+    description:
+      'Restore a file to its state before a repo_write_file / repo_patch_file / repo_delete call using the returned undoId (newly created files are deleted).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        undoId: { type: 'string', description: 'undoId returned by a previous mutating tool call.' },
+      },
+      required: ['undoId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'exec_tool',
+    annotations: ANN_EXEC,
+    description:
+      'Run an allowlisted developer tool synchronously inside a path-jailed directory (git read/inspect subcommands, rg, tsc, npm_test, pnpm_test, bun_test, pytest, go_test, cargo_check; max 30 s, bounded output, secrets redacted). Use job_submit for longer runs.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tool: {
+          type: 'string',
+          enum: ['git', 'rg', 'tsc', 'npm_test', 'pnpm_test', 'bun_test', 'pytest', 'go_test', 'cargo_check'],
+          description: 'Allowlisted tool name.',
+        },
+        args: { type: 'array', items: { type: 'string' }, maxItems: 64, description: 'Arguments passed to the tool (validated per tool).' },
+        cwd: { type: 'string', description: 'Optional working directory inside an allowed workspace root.' },
+        timeoutSec: { type: 'integer', minimum: 1, maximum: MAX_EXEC_TOOL_TIMEOUT_SEC, description: 'Timeout in seconds (default: 30, max: 30).' },
+        workspaceId: { type: 'string', description: 'Optional VS Code instance ID, workspace folder name, or repo name.' },
+      },
+      required: ['tool'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'job_submit',
+    annotations: ANN_EXEC,
+    description:
+      'Queue an allowlisted developer tool (same allowlist as exec_tool) as an async FIFO background job (max 3 parallel, 20 queued, timeout 5..600 s). Returns jobId for job_wait / job_status / job_cancel.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tool: {
+          type: 'string',
+          enum: ['git', 'rg', 'tsc', 'npm_test', 'pnpm_test', 'bun_test', 'pytest', 'go_test', 'cargo_check'],
+          description: 'Allowlisted tool name.',
+        },
+        args: { type: 'array', items: { type: 'string' }, maxItems: 64, description: 'Arguments passed to the tool (validated per tool).' },
+        cwd: { type: 'string', description: 'Optional working directory inside an allowed workspace root.' },
+        timeoutSec: { type: 'integer', minimum: 5, maximum: 600, description: 'Job timeout in seconds (default: 120).' },
+        workspaceId: { type: 'string', description: 'Optional VS Code instance ID, workspace folder name, or repo name.' },
+      },
+      required: ['tool'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'job_wait',
+    annotations: ANN_READ,
+    description: 'Long-poll an async job for up to waitSec seconds (1..25, default 20), returning as soon as it completes.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        jobId: { type: 'string', description: 'Job ID returned by job_submit.' },
+        waitSec: { type: 'integer', minimum: 1, maximum: 25, description: 'Maximum seconds to wait (default: 20).' },
+      },
+      required: ['jobId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'job_status',
+    annotations: ANN_READ,
+    description: 'Get the current status, queue position, and captured output of an async job.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        jobId: { type: 'string', description: 'Job ID returned by job_submit.' },
+      },
+      required: ['jobId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'job_list',
+    annotations: ANN_READ,
+    description: 'List recent async jobs with queued/running counters (newest first).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'integer', minimum: 1, maximum: 200, description: 'Maximum jobs to return (default: 20).' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'job_cancel',
+    annotations: ANN_WRITE_IDEMPOTENT,
+    description: 'Cancel a queued or running async job (terminates the whole process tree).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        jobId: { type: 'string', description: 'Job ID returned by job_submit.' },
+      },
+      required: ['jobId'],
+      additionalProperties: false,
+    },
+  },
 ] as const;
 
 export class McpHubLeader {
   private readonly options: McpHubOptions;
   private readonly retryIntervalMs: number;
   private readonly aggregator: McpAggregator;
+  private readonly stateDir: string;
+  private readonly persistSecurityState: boolean;
+  private readonly auth: HubAuthManager;
+  private readonly audit: HubAuditLogger;
+  private readonly undo: UndoManager;
+  private jobQueue: HubJobQueue;
+  private jobQueueStopped = false;
+  private emptyGitHooksDir: string | null = null;
+  private tempHooksParentDir: string | null = null;
+  private readonly streamableSessions = new Map<string, { createdAt: number; lastSeenAt: number }>();
   private port: number;
   private boundPort: number;
   private role: 'leader' | 'standby' | 'stopped' = 'stopped';
@@ -1406,6 +1797,20 @@ export class McpHubLeader {
     this.port = options.port;
     this.boundPort = options.port;
     this.retryIntervalMs = options.retryIntervalMs ?? DEFAULT_RETRY_INTERVAL_MS;
+    this.stateDir = options.securityStateDir ?? getHubStateDir();
+    this.persistSecurityState = options.persistSecurityState ?? true;
+    this.auth = new HubAuthManager({
+      tokenFilePath: path.join(this.stateDir, 'hub-token'),
+      enabled: Boolean(options.requireBearerAuth),
+    });
+    this.audit = new HubAuditLogger({
+      logDir: this.persistSecurityState ? path.join(this.stateDir, 'audit') : null,
+    });
+    this.undo = new UndoManager({
+      maxSnapshots: 20,
+      ...(this.persistSecurityState ? { snapshotDir: path.join(this.stateDir, 'undo') } : {}),
+    });
+    this.jobQueue = this.createJobQueue();
     this.aggregator = new McpAggregator({
       log: msg => this.logMsg(msg),
       onChange: () => {
@@ -1415,13 +1820,83 @@ export class McpHubLeader {
     });
   }
 
+  private createJobQueue(): HubJobQueue {
+    return new HubJobQueue({
+      statePath: this.persistSecurityState ? path.join(this.stateDir, 'jobs.json') : null,
+      redactFn: text => redactSecrets(text, this.getLiveSecretStrings()),
+      onRedacted: n => this.audit.addRedactedSecrets(n),
+    });
+  }
+
+  private getLiveSecretStrings(): string[] {
+    const secrets: string[] = [];
+    if (this.auth.isEnabled()) {
+      try {
+        secrets.push(this.auth.getToken());
+      } catch {
+        // ignore token read failure during best-effort redaction
+      }
+    }
+    if (this.cachedRegistry?.instances) {
+      for (const inst of this.cachedRegistry.instances) {
+        if (typeof inst.token === 'string' && inst.token.length >= 12) {
+          secrets.push(inst.token);
+        }
+      }
+    }
+    return secrets;
+  }
+
+  private getEmptyGitHooksDir(): string {
+    if (this.emptyGitHooksDir) return this.emptyGitHooksDir;
+    let base = this.stateDir;
+    if (!this.persistSecurityState && !this.options.securityStateDir) {
+      if (!this.tempHooksParentDir) {
+        this.tempHooksParentDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ge-hub-hooks-'));
+      }
+      base = this.tempHooksParentDir;
+    }
+    this.emptyGitHooksDir = ensureEmptyGitHooksDir(base);
+    return this.emptyGitHooksDir;
+  }
+
+  public setRequireBearerAuth(enabled: boolean): void {
+    this.auth.setEnabled(Boolean(enabled));
+    this.emitState();
+  }
+
+  private pruneExpiredStreamableSessions(now = Date.now()): void {
+    for (const [sid, meta] of this.streamableSessions) {
+      if (now - meta.lastSeenAt > STREAMABLE_SESSION_TTL_MS) {
+        this.streamableSessions.delete(sid);
+      }
+    }
+    while (this.streamableSessions.size > MAX_STREAMABLE_SESSIONS) {
+      let oldestSid: string | null = null;
+      let oldestSeen = Infinity;
+      for (const [sid, meta] of this.streamableSessions) {
+        if (meta.lastSeenAt < oldestSeen) {
+          oldestSeen = meta.lastSeenAt;
+          oldestSid = sid;
+        }
+      }
+      if (!oldestSid) break;
+      this.streamableSessions.delete(oldestSid);
+    }
+  }
+
   public getStatus(): McpHubStatus {
+    this.pruneExpiredStreamableSessions();
     return {
       role: this.role,
       port: this.boundPort,
-      activeSessions: this.sessions.size,
+      activeSessions: this.sessions.size + this.streamableSessions.size,
       lastError: this.lastError,
       extraServers: this.aggregator.getServerStatuses(),
+      authRequired: this.auth.isEnabled(),
+      security: this.audit.getMetrics(),
+      jobs: this.jobQueue.getSummary(),
+      undoCount: this.undo.count(),
     };
   }
 
@@ -1460,6 +1935,10 @@ export class McpHubLeader {
   public async start(): Promise<McpHubStatus> {
     this.stopped = false;
     this.clearRetryTimer();
+    if (this.jobQueueStopped) {
+      this.jobQueue = this.createJobQueue();
+      this.jobQueueStopped = false;
+    }
 
     if (this.role === 'leader' && this.httpServerV4) {
       return this.getStatus();
@@ -1472,6 +1951,7 @@ export class McpHubLeader {
   public async stop(): Promise<void> {
     this.stopped = true;
     this.clearRetryTimer();
+    this.streamableSessions.clear();
 
     const active = Array.from(this.sessions.entries());
     this.sessions.clear();
@@ -1490,6 +1970,9 @@ export class McpHubLeader {
       }),
     );
 
+    this.jobQueueStopped = true;
+    await this.jobQueue.stopAll();
+    await this.undo.dispose();
     await this.aggregator.stopAll();
 
     const srvV6 = this.httpServerV6;
@@ -1501,12 +1984,20 @@ export class McpHubLeader {
     await this.closeHttpServer(srvV6);
     await this.closeHttpServer(srvV4);
 
+    if (this.tempHooksParentDir) {
+      const hooksParent = this.tempHooksParentDir;
+      this.tempHooksParentDir = null;
+      this.emptyGitHooksDir = null;
+      await fs.promises.rm(hooksParent, { recursive: true, force: true }).catch(() => undefined);
+    }
+
     this.role = 'stopped';
     this.lastError = null;
     this.cachedMergedTools = null;
     this.cachedRegistry = null;
     this.cachedAutoScan = null;
     this.cachedWorkspaceCtx = null;
+    await this.audit.flush();
     this.emitState();
   }
 
@@ -1712,117 +2203,525 @@ export class McpHubLeader {
     }
   }
 
-  private setCorsHeaders(req: IncomingMessage, res: ServerResponse): void {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
-
-    const rawRequested = req.headers['access-control-request-headers'];
-    const requestedHeaders =
-      typeof rawRequested === 'string'
-        ? rawRequested
-            .replace(/[^A-Za-z0-9!#$%&'*+\-.^_`|~,\s]/g, '')
-            .trim()
-            .slice(0, 512)
-        : '';
-    res.setHeader(
-      'Access-Control-Allow-Headers',
-      requestedHeaders.length > 0 ? requestedHeaders : DEFAULT_CORS_ALLOW_HEADERS,
-    );
-    res.setHeader('Access-Control-Allow-Private-Network', 'true');
-    res.setHeader('Access-Control-Expose-Headers', 'mcp-session-id, mcp-protocol-version');
+  private getMergedToolsList(): Array<Record<string, unknown>> {
+    if (!this.cachedMergedTools) {
+      this.cachedMergedTools = [
+        ...(HUB_TOOLS as unknown as Array<Record<string, unknown>>),
+        ...(this.aggregator.listAggregatedTools() as unknown as Array<Record<string, unknown>>),
+      ];
+    }
+    return this.cachedMergedTools;
   }
 
-  private async handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    this.setCorsHeaders(req, res);
+  private sendJsonResponse(
+    res: ServerResponse,
+    statusCode: number,
+    payload: unknown,
+    extraHeaders?: Record<string, string>,
+  ): void {
+    if (res.headersSent) return;
+    res.writeHead(statusCode, {
+      'Content-Type': 'application/json; charset=utf-8',
+      ...extraHeaders,
+    });
+    res.end(JSON.stringify(payload));
+  }
 
-    const method = (req.method || 'GET').toUpperCase();
-    if (method === 'OPTIONS') {
-      res.writeHead(204);
+  private async executeToolWithSecurity(
+    name: string,
+    args: Record<string, unknown>,
+    remote?: string,
+  ): Promise<ToolResult> {
+    const startMs = Date.now();
+    let result: ToolResult;
+    try {
+      result = await this.dispatchTool(name, args);
+    } catch (err: unknown) {
+      const msg = (err as Error)?.message || String(err);
+      this.logMsg(`Tool "${name}" error: ${msg}`);
+      result = errorResult(msg);
+    }
+
+    const extraSecrets = this.getLiveSecretStrings();
+    const { result: redacted, redactedCount } = redactToolResult(result, extraSecrets);
+    if (redactedCount > 0) {
+      this.audit.addRedactedSecrets(redactedCount);
+    }
+    this.audit.record({
+      event: 'tool_call',
+      tool: name,
+      ok: !redacted.isError,
+      durationMs: Date.now() - startMs,
+      ...(remote ? { remote } : {}),
+      ...(redactedCount > 0 ? { detail: { redactedCount } } : {}),
+    });
+    return redacted;
+  }
+
+  private async processJsonRpcItem(
+    rawItem: unknown,
+    remote: string,
+    sessionState: { negotiatedProtocol: string | null },
+  ): Promise<JsonRpcResponse | null> {
+    if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
+      return {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32600, message: 'Invalid Request: expected JSON-RPC object' },
+      };
+    }
+
+    const item = rawItem as Record<string, unknown>;
+    const hasId = Object.prototype.hasOwnProperty.call(item, 'id') && item.id !== undefined;
+    const rawId = item.id;
+    const id: string | number | null =
+      typeof rawId === 'string' || typeof rawId === 'number' || rawId === null ? rawId : null;
+
+    if (item.jsonrpc !== '2.0' || typeof item.method !== 'string' || item.method.length === 0) {
+      if (!hasId) return null;
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32600, message: 'Invalid Request: missing jsonrpc="2.0" or method' },
+      };
+    }
+
+    const method = item.method;
+    const params =
+      item.params && typeof item.params === 'object' && !Array.isArray(item.params)
+        ? (item.params as Record<string, unknown>)
+        : {};
+
+    // Notifications (no `id`) receive no JSON-RPC response object.
+    if (!hasId) {
+      return null;
+    }
+
+    switch (method) {
+      case 'initialize': {
+        const requestedVer =
+          typeof params.protocolVersion === 'string' ? params.protocolVersion : '';
+        const negotiated = SUPPORTED_PROTOCOL_VERSIONS.includes(requestedVer)
+          ? requestedVer
+          : LATEST_PROTOCOL_VERSION;
+        sessionState.negotiatedProtocol = negotiated;
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            protocolVersion: negotiated,
+            capabilities: { tools: {}, resources: {} },
+            serverInfo: { name: HUB_SERVER_NAME, version: HUB_SERVER_VERSION },
+          },
+        };
+      }
+      case 'ping':
+        return { jsonrpc: '2.0', id, result: {} };
+      case 'resources/list':
+        return { jsonrpc: '2.0', id, result: { resources: [] } };
+      case 'tools/list':
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: { tools: this.getMergedToolsList() },
+        };
+      case 'tools/call': {
+        const toolName = typeof params.name === 'string' ? params.name : '';
+        if (!toolName) {
+          return {
+            jsonrpc: '2.0',
+            id,
+            error: { code: -32602, message: 'Invalid params: tool "name" is required' },
+          };
+        }
+        const toolArgs =
+          params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments)
+            ? (params.arguments as Record<string, unknown>)
+            : {};
+        const result = await this.executeToolWithSecurity(toolName, toolArgs, remote);
+        return { jsonrpc: '2.0', id, result };
+      }
+      default:
+        return {
+          jsonrpc: '2.0',
+          id,
+          error: { code: -32601, message: `Method not found: ${method}` },
+        };
+    }
+  }
+
+  private async handleStreamableMcpPost(
+    req: IncomingMessage,
+    res: ServerResponse,
+    remote: string,
+  ): Promise<void> {
+    const rawSid = req.headers['mcp-session-id'];
+    const incomingSid = Array.isArray(rawSid) ? rawSid[0] : rawSid;
+    if (incomingSid !== undefined && !SAFE_SESSION_ID_RE.test(incomingSid)) {
+      this.sendJsonResponse(res, 400, {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32600, message: 'Invalid Mcp-Session-Id header' },
+      });
+      return;
+    }
+
+    let parsed: unknown;
+    try {
+      const body = await readBoundedJsonBody(req, MAX_MCP_BODY_BYTES);
+      parsed = body.parsed;
+    } catch (err: unknown) {
+      const statusCode = err instanceof HubHttpError ? err.statusCode : 400;
+      const rpcCode = statusCode === 413 ? -32000 : -32700;
+      this.sendJsonResponse(res, statusCode, {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: rpcCode, message: (err as Error)?.message || 'Invalid request body' },
+      });
+      return;
+    }
+
+    const isBatch = Array.isArray(parsed);
+    const items: unknown[] = isBatch ? (parsed as unknown[]) : [parsed];
+    if (items.length === 0 || items.length > MAX_JSONRPC_BATCH) {
+      this.sendJsonResponse(res, 400, {
+        jsonrpc: '2.0',
+        id: null,
+        error: {
+          code: -32600,
+          message: `Invalid JSON-RPC batch size (allowed 1..${MAX_JSONRPC_BATCH})`,
+        },
+      });
+      return;
+    }
+
+    const hasInitialize = items.some(
+      it => it && typeof it === 'object' && !Array.isArray(it) && (it as Record<string, unknown>).method === 'initialize',
+    );
+    const now = Date.now();
+    this.pruneExpiredStreamableSessions(now);
+
+    let sessionId = incomingSid;
+    let sessionCreated = false;
+    if (!sessionId && hasInitialize) {
+      sessionId = crypto.randomUUID();
+      sessionCreated = true;
+    }
+    if (sessionId) {
+      const existing = this.streamableSessions.get(sessionId);
+      if (existing) {
+        existing.lastSeenAt = now;
+      } else {
+        this.streamableSessions.set(sessionId, { createdAt: now, lastSeenAt: now });
+        this.pruneExpiredStreamableSessions(now);
+        sessionCreated = true;
+      }
+      if (sessionCreated) {
+        this.emitState();
+      }
+    }
+
+    const sessionState: { negotiatedProtocol: string | null } = { negotiatedProtocol: null };
+    const responses: JsonRpcResponse[] = [];
+    for (const item of items) {
+      const resp = await this.processJsonRpcItem(item, remote, sessionState);
+      if (resp !== null) responses.push(resp);
+    }
+
+    const extraHeaders: Record<string, string> = {};
+    if (sessionId) {
+      extraHeaders['Mcp-Session-Id'] = sessionId;
+    }
+    if (sessionState.negotiatedProtocol) {
+      extraHeaders['Mcp-Protocol-Version'] = sessionState.negotiatedProtocol;
+    }
+
+    if (responses.length === 0) {
+      res.writeHead(202, extraHeaders);
       res.end();
       return;
     }
 
-    const url = new URL(req.url || '/', `http://127.0.0.1:${this.boundPort || this.port || 3006}`);
+    const payload = isBatch ? responses : responses[0];
+    const acceptHeader = (
+      Array.isArray(req.headers.accept) ? req.headers.accept.join(',') : (req.headers.accept ?? '')
+    ).toLowerCase();
+    const wantsSseOnly =
+      acceptHeader.includes('text/event-stream') && !acceptHeader.includes('application/json');
 
-    if (method === 'GET' && url.pathname === '/health') {
-      const builtInTools = HUB_TOOLS.length;
-      const aggregatedTools = this.aggregator.listAggregatedTools().length;
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(
-        JSON.stringify({
-          ok: true,
-          version: HUB_SERVER_VERSION,
-          role: this.role,
-          port: this.boundPort,
-          activeSessions: this.sessions.size,
-          builtInTools,
-          aggregatedTools,
-          tools: builtInTools + aggregatedTools,
-          extraServers: this.aggregator.getServerStatuses(),
-        }),
-      );
+    if (wantsSseOnly) {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache',
+        ...extraHeaders,
+      });
+      res.write(`event: message\ndata: ${JSON.stringify(payload)}\n\n`);
+      res.end();
       return;
     }
 
-    if (method === 'GET' && url.pathname === '/sse') {
-      const transport = new SSEServerTransport('/message', res);
-      const server = this.createMcpSessionServer();
-      const sessionId = transport.sessionId;
-      this.sessions.set(sessionId, { server, transport });
+    this.sendJsonResponse(res, 200, payload, extraHeaders);
+  }
 
-      let cleaned = false;
-      const cleanup = () => {
-        if (cleaned) return;
-        cleaned = true;
-        if (this.sessions.delete(sessionId)) {
-          this.emitState();
-        }
-        void server.close().catch(() => undefined);
-      };
+  private async handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    try {
+      const remote = req.socket?.remoteAddress || 'unknown';
+      const method = (req.method || 'GET').toUpperCase();
+      const rawHost = Array.isArray(req.headers.host) ? req.headers.host[0] : req.headers.host;
 
-      res.on('close', cleanup);
-      transport.onclose = cleanup;
-
-      try {
-        await server.connect(transport);
-        this.emitState();
-      } catch (err: unknown) {
-        cleanup();
-        this.logMsg(`SSE connect failed: ${(err as Error)?.message || err}`);
-        if (!res.headersSent) {
-          res.writeHead(500, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Failed to establish SSE session' }));
-        }
-      }
-      return;
-    }
-
-    if (method === 'POST' && url.pathname === '/message') {
-      const sessionId = url.searchParams.get('sessionId') || '';
-      const session = sessionId ? this.sessions.get(sessionId) : undefined;
-      if (!session) {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: `Unknown sessionId: ${sessionId || '(missing)'}` }));
+      if (!isAllowedHostHeader(rawHost)) {
+        this.audit.incBlockedOrigin();
+        this.audit.record({
+          event: 'blocked_host',
+          ok: false,
+          remote,
+          detail: { host: String(rawHost ?? '') },
+        });
+        this.sendJsonResponse(res, 403, { error: 'Forbidden Host header (loopback only)' });
         return;
       }
 
-      try {
-        await session.transport.handlePostMessage(req, res);
-      } catch (err: unknown) {
-        this.logMsg(`POST /message error: ${(err as Error)?.message || err}`);
-        if (!res.headersSent) {
-          res.writeHead(500, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: (err as Error)?.message || String(err) }));
+      const guard: OriginGuardResult = evaluateOriginGuard(req);
+      if (!guard.allowed) {
+        this.audit.incBlockedOrigin();
+        this.audit.record({
+          event: 'blocked_origin',
+          ok: false,
+          remote,
+          detail: { origin: String(req.headers.origin ?? ''), url: req.url ?? '/' },
+        });
+        res.setHeader('Vary', 'Origin');
+        this.sendJsonResponse(res, guard.statusCode ?? 403, {
+          error: guard.error || 'Cross-origin web requests to loopback MCP Hub are forbidden',
+        });
+        return;
+      }
+
+      applyGuardedCorsHeaders(req, res, guard);
+
+      if (method === 'OPTIONS') {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+
+      const url = new URL(req.url || '/', `http://127.0.0.1:${this.boundPort || this.port || 3006}`);
+
+      if (method === 'GET' && url.pathname === '/v1/pair') {
+        if (!guard.isExtensionOrigin || !this.auth.isLoopbackRemote(req)) {
+          this.audit.incBlockedAuth();
+          this.audit.record({
+            event: 'pair_denied',
+            ok: false,
+            remote,
+            detail: { isExtensionOrigin: guard.isExtensionOrigin },
+          });
+          this.sendJsonResponse(res, 403, {
+            ok: false,
+            error: 'Hub pairing requires a browser extension Origin from a loopback client',
+          });
+          return;
+        }
+        const token = this.auth.getToken();
+        this.audit.record({ event: 'pair_granted', ok: true, remote });
+        this.sendJsonResponse(
+          res,
+          200,
+          {
+            ok: true,
+            token,
+            version: HUB_SERVER_VERSION,
+            port: this.boundPort,
+            authRequired: this.auth.isEnabled(),
+          },
+          { 'Cache-Control': 'no-store' },
+        );
+        return;
+      }
+
+      if (method === 'GET' && url.pathname === '/health') {
+        this.pruneExpiredStreamableSessions();
+        const builtInTools = HUB_TOOLS.length;
+        const aggregatedTools = this.aggregator.listAggregatedTools().length;
+        this.sendJsonResponse(
+          res,
+          200,
+          {
+            ok: true,
+            version: HUB_SERVER_VERSION,
+            role: this.role,
+            port: this.boundPort,
+            activeSessions: this.sessions.size + this.streamableSessions.size,
+            builtInTools,
+            aggregatedTools,
+            tools: builtInTools + aggregatedTools,
+            streamableHttp: true,
+            authRequired: this.auth.isEnabled(),
+            security: this.audit.getMetrics(),
+            jobs: this.jobQueue.getSummary(),
+            undoCount: this.undo.count(),
+            extraServers: this.aggregator.getServerStatuses(),
+          },
+          { 'Cache-Control': 'no-store' },
+        );
+        return;
+      }
+
+      // Layer 2: Bearer authentication gate on all MCP & info endpoints
+      const authResult = this.auth.verifyRequest(req);
+      if (!authResult.ok) {
+        this.audit.incBlockedAuth();
+        this.audit.record({
+          event: 'blocked_auth',
+          ok: false,
+          remote,
+          detail: { statusCode: authResult.statusCode ?? 401, path: url.pathname, method },
+        });
+        this.sendJsonResponse(
+          res,
+          authResult.statusCode ?? 401,
+          { error: authResult.error || 'Unauthorized' },
+          { 'WWW-Authenticate': 'Bearer realm="gemini-enterprise-ide"' },
+        );
+        return;
+      }
+
+      if (method === 'GET' && url.pathname === '/v1/bridge/info') {
+        const allTools = this.getMergedToolsList();
+        const tools = allTools.map(t => {
+          const ann =
+            t.annotations && typeof t.annotations === 'object'
+              ? (t.annotations as Record<string, unknown>)
+              : undefined;
+          const readOnly = typeof ann?.readOnlyHint === 'boolean' ? ann.readOnlyHint : undefined;
+          const destructive =
+            typeof ann?.destructiveHint === 'boolean' ? ann.destructiveHint : undefined;
+          return {
+            name: t.name,
+            description: t.description,
+            ...(readOnly !== undefined ? { readOnly } : {}),
+            ...(destructive !== undefined ? { destructive } : {}),
+            inputSchema: t.inputSchema,
+            ...(ann ? { annotations: ann } : {}),
+          };
+        });
+        this.sendJsonResponse(
+          res,
+          200,
+          {
+            ok: true,
+            server: HUB_SERVER_NAME,
+            version: HUB_SERVER_VERSION,
+            port: this.boundPort,
+            streamableHttp: true,
+            authRequired: this.auth.isEnabled(),
+            toolCount: tools.length,
+            tools,
+            security: this.audit.getMetrics(),
+            jobs: this.jobQueue.getSummary(),
+            undoCount: this.undo.count(),
+          },
+          { 'Cache-Control': 'no-store' },
+        );
+        return;
+      }
+
+      if (url.pathname === '/mcp') {
+        if (method === 'POST') {
+          await this.handleStreamableMcpPost(req, res, remote);
+          return;
+        }
+        if (method === 'DELETE') {
+          const rawSid = req.headers['mcp-session-id'];
+          const sid = Array.isArray(rawSid) ? rawSid[0] : rawSid;
+          if (sid !== undefined && !SAFE_SESSION_ID_RE.test(sid)) {
+            this.sendJsonResponse(res, 400, { error: 'Invalid Mcp-Session-Id header' });
+            return;
+          }
+          if (sid && this.streamableSessions.delete(sid)) {
+            this.emitState();
+          }
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (method === 'GET') {
+          this.sendJsonResponse(
+            res,
+            405,
+            {
+              error:
+                'Method Not Allowed: standalone GET SSE stream is not offered on /mcp; use POST /mcp or legacy GET /sse',
+            },
+            { Allow: 'POST, DELETE, OPTIONS' },
+          );
+          return;
         }
       }
-      return;
-    }
 
-    res.writeHead(404, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: 'Not found' }));
+      if (method === 'GET' && url.pathname === '/sse') {
+        const transport = new SSEServerTransport('/message', res);
+        const server = this.createMcpSessionServer(remote);
+        const sessionId = transport.sessionId;
+        this.sessions.set(sessionId, { server, transport });
+
+        let cleaned = false;
+        const cleanup = () => {
+          if (cleaned) return;
+          cleaned = true;
+          if (this.sessions.delete(sessionId)) {
+            this.emitState();
+          }
+          void server.close().catch(() => undefined);
+        };
+
+        res.on('close', cleanup);
+        transport.onclose = cleanup;
+
+        try {
+          await server.connect(transport);
+          this.emitState();
+        } catch (err: unknown) {
+          cleanup();
+          this.logMsg(`SSE connect failed: ${(err as Error)?.message || err}`);
+          if (!res.headersSent) {
+            this.sendJsonResponse(res, 500, { error: 'Failed to establish SSE session' });
+          }
+        }
+        return;
+      }
+
+      if (method === 'POST' && url.pathname === '/message') {
+        const sessionId = url.searchParams.get('sessionId') || '';
+        const session = sessionId ? this.sessions.get(sessionId) : undefined;
+        if (!session) {
+          this.sendJsonResponse(res, 404, {
+            error: `Unknown sessionId: ${sessionId || '(missing)'}`,
+          });
+          return;
+        }
+
+        try {
+          await session.transport.handlePostMessage(req, res);
+        } catch (err: unknown) {
+          this.logMsg(`POST /message error: ${(err as Error)?.message || err}`);
+          if (!res.headersSent) {
+            this.sendJsonResponse(res, 500, { error: (err as Error)?.message || String(err) });
+          }
+        }
+        return;
+      }
+
+      this.sendJsonResponse(res, 404, { error: 'Not found' });
+    } catch (err: unknown) {
+      this.logMsg(`HTTP handler error: ${(err as Error)?.message || err}`);
+      if (!res.headersSent) {
+        this.sendJsonResponse(res, 500, { error: (err as Error)?.message || 'Internal server error' });
+      }
+    }
   }
 
-  private createMcpSessionServer(): Server {
+  private createMcpSessionServer(remote?: string): Server {
     const server = new Server(
       { name: HUB_SERVER_NAME, version: HUB_SERVER_VERSION },
       { capabilities: { tools: {}, resources: {} } },
@@ -1832,26 +2731,14 @@ export class McpHubLeader {
       resources: [],
     }));
 
-    server.setRequestHandler(ListToolsRequestSchema, async () => {
-      if (!this.cachedMergedTools) {
-        this.cachedMergedTools = [
-          ...(HUB_TOOLS as unknown as Array<Record<string, unknown>>),
-          ...(this.aggregator.listAggregatedTools() as unknown as Array<Record<string, unknown>>),
-        ];
-      }
-      return { tools: this.cachedMergedTools };
-    });
+    server.setRequestHandler(ListToolsRequestSchema, async () => ({
+      tools: this.getMergedToolsList(),
+    }));
 
     server.setRequestHandler(CallToolRequestSchema, async request => {
       const name = request.params?.name;
       const args = (request.params?.arguments ?? {}) as Record<string, unknown>;
-      try {
-        return await this.dispatchTool(name, args);
-      } catch (err: unknown) {
-        const msg = (err as Error)?.message || String(err);
-        this.logMsg(`Tool "${name}" error: ${msg}`);
-        return errorResult(msg);
-      }
+      return this.executeToolWithSecurity(name, args, remote);
     });
 
     return server;
@@ -1962,6 +2849,109 @@ export class McpHubLeader {
     return ctx;
   }
 
+  private async resolveSecureWorkspacePath(
+    inputPath: unknown,
+    ctx: WorkspaceContext,
+    workspaceId: string | undefined,
+    mode: 'read' | 'write' | 'stat',
+  ): Promise<{ resolved: string; matchedRoot: string; relPosix: string }> {
+    const block = (msg: string): never => {
+      this.audit.incBlockedPath();
+      throw new PathPolicyError(msg);
+    };
+
+    if (typeof inputPath !== 'string' || inputPath.trim().length === 0) {
+      throw new HubHttpError(400, 'Parameter "path" is required and must be a non-empty string.', 'invalid_path');
+    }
+
+    try {
+      validateRawPathHygiene(inputPath);
+    } catch (err: unknown) {
+      this.audit.incBlockedPath();
+      throw err;
+    }
+
+    let resolved: string;
+    try {
+      resolved = resolveSafePath(inputPath, ctx.allowedRoots, workspaceId, ctx);
+    } catch (err: unknown) {
+      this.audit.incBlockedPath();
+      throw err;
+    }
+
+    const matchedRoot = ctx.allowedRoots.find(r => isPathInsideRoot(resolved, r));
+    if (!matchedRoot) {
+      block(`Access denied: path "${inputPath}" resolves outside allowed workspace roots.`);
+    }
+
+    const candidateAbs = path.isAbsolute(inputPath)
+      ? stripWinExtendedPrefix(path.resolve(inputPath))
+      : path.resolve(resolveWorkspaceBaseDir(ctx.allowedRoots, workspaceId, ctx), inputPath);
+
+    if (
+      (await isSymlinkOrJunction(candidateAbs)) ||
+      (normalizePathForCompare(resolved) !== normalizePathForCompare(candidateAbs) &&
+        (await isSymlinkOrJunction(resolved)))
+    ) {
+      block(`Access denied: symlinks and junctions are forbidden ("${inputPath}").`);
+    }
+
+    // Walk ancestors of candidateAbs up to matchedRoot to catch intermediate symlinks/junctions
+    let cur = path.dirname(candidateAbs);
+    const rootCmp = normalizePathForCompare(matchedRoot!);
+    for (let i = 0; i < 64; i++) {
+      if (!isPathInsideRoot(cur, matchedRoot!) || normalizePathForCompare(cur) === rootCmp) {
+        break;
+      }
+      if (await isSymlinkOrJunction(cur)) {
+        block(`Access denied: path traverses a symlink or junction ("${inputPath}").`);
+      }
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+
+    // Also walk ancestors of resolved up to matchedRoot (if candidateAbs wasn't under matchedRoot due to unresolved alias)
+    let curRes = path.dirname(resolved);
+    for (let i = 0; i < 64; i++) {
+      if (!isPathInsideRoot(curRes, matchedRoot!) || normalizePathForCompare(curRes) === rootCmp) {
+        break;
+      }
+      if (await isSymlinkOrJunction(curRes)) {
+        block(`Access denied: path traverses a symlink or junction ("${inputPath}").`);
+      }
+      const parent = path.dirname(curRes);
+      if (parent === curRes) break;
+      curRes = parent;
+    }
+
+    if (mode === 'read' || mode === 'write') {
+      try {
+        const st = await fs.promises.lstat(resolved);
+        if (isHardlinkedFile(st)) {
+          block(`Access denied: hardlinked files (nlink > 1) are forbidden ("${inputPath}").`);
+        }
+      } catch {
+        // ENOENT handled by the calling tool handler
+      }
+    }
+
+    const relPosix = toPosixRelative(matchedRoot!, resolved);
+    if (isSensitiveWorkspacePath(resolved, relPosix)) {
+      const allowRead =
+        (mode === 'read' || mode === 'stat') && this.options.isSensitiveReadAllowed?.() === true;
+      if (!allowRead) {
+        block(
+          mode === 'write'
+            ? `Access denied: modifying protected workspace path "${relPosix}" is always blocked.`
+            : `Access denied: reading protected workspace path "${relPosix}" requires geminiIde.allowSensitiveRead = true.`,
+        );
+      }
+    }
+
+    return { resolved, matchedRoot: matchedRoot!, relPosix };
+  }
+
   private async dispatchTool(
     name: string,
     args: Record<string, unknown>,
@@ -1987,6 +2977,30 @@ export class McpHubLeader {
         return this.handleRepoSearchText(args);
       case 'repo_write_file':
         return this.handleRepoWriteFile(args);
+      case 'repo_stat':
+        return this.handleRepoStat(args);
+      case 'repo_read_image':
+        return this.handleRepoReadImage(args);
+      case 'repo_patch_file':
+        return this.handleRepoPatchFile(args);
+      case 'repo_move':
+        return this.handleRepoMove(args);
+      case 'repo_delete':
+        return this.handleRepoDelete(args);
+      case 'repo_undo_edit':
+        return this.handleRepoUndoEdit(args);
+      case 'exec_tool':
+        return this.handleExecTool(args);
+      case 'job_submit':
+        return this.handleJobSubmit(args);
+      case 'job_wait':
+        return this.handleJobWait(args);
+      case 'job_status':
+        return this.handleJobStatus(args);
+      case 'job_list':
+        return this.handleJobList(args);
+      case 'job_cancel':
+        return this.handleJobCancel(args);
       case 'repo_worktree_manage':
         return this.handleRepoWorktreeManage(args);
       case 'repo_run_command':
@@ -2064,7 +3078,7 @@ export class McpHubLeader {
       if (typeof args.path !== 'string' || args.path.trim().length === 0) {
         return errorResult('Parameter "path" must be a non-empty string when provided.');
       }
-      safePath = resolveSafePath(args.path, ctx.allowedRoots, workspaceId, ctx);
+      safePath = (await this.resolveSecureWorkspacePath(args.path, ctx, workspaceId, 'stat')).resolved;
       inst =
         findInstanceForPath(safePath, ctx.liveInstances, workspaceId) ||
         selectVsCodeInstance(ctx.liveInstances, workspaceId);
@@ -2113,7 +3127,7 @@ export class McpHubLeader {
       return errorResult(noVsCodeMessage());
     }
 
-    const safePath = resolveSafePath(args.path, ctx.allowedRoots, workspaceId, ctx);
+    const safePath = (await this.resolveSecureWorkspacePath(args.path, ctx, workspaceId, 'read')).resolved;
     const inst = findInstanceForPath(safePath, ctx.liveInstances, workspaceId);
     if (!inst) {
       return errorResult(
@@ -2180,7 +3194,7 @@ export class McpHubLeader {
       return errorResult(noVsCodeMessage());
     }
 
-    const safePath = resolveSafePath(args.path, ctx.allowedRoots, workspaceId, ctx);
+    const safePath = (await this.resolveSecureWorkspacePath(args.path, ctx, workspaceId, 'write')).resolved;
     const inst = findInstanceForPath(safePath, ctx.liveInstances, workspaceId);
     if (!inst) {
       return errorResult(
@@ -2209,17 +3223,25 @@ export class McpHubLeader {
     const maxDepth = clampInt(args.maxDepth, 0, 8, 2);
     const maxEntries = clampInt(args.maxEntries, 1, MAX_LIST_ENTRIES, 200);
     const workspaceId = typeof args.workspaceId === 'string' ? args.workspaceId : undefined;
+    const allowSensitive = this.options.isSensitiveReadAllowed?.() === true;
 
     const targetDir =
       typeof args.path === 'string' && args.path.trim().length > 0
-        ? resolveSafePath(args.path, ctx.allowedRoots, workspaceId, ctx)
+        ? (await this.resolveSecureWorkspacePath(args.path, ctx, workspaceId, 'read')).resolved
         : resolveWorkspaceBaseDir(ctx.allowedRoots, workspaceId, ctx);
+
+    const matchedRoot =
+      ctx.allowedRoots.find(r => isPathInsideRoot(targetDir, r)) ?? targetDir;
 
     let stat: fs.Stats;
     try {
-      stat = await fs.promises.stat(targetDir);
+      stat = await fs.promises.lstat(targetDir);
     } catch {
       return errorResult(`Directory not found: "${targetDir}"`);
+    }
+    if (stat.isSymbolicLink() || (await isSymlinkOrJunction(targetDir))) {
+      this.audit.incBlockedPath();
+      return errorResult(`Access denied: symlinks and junctions are forbidden ("${targetDir}").`);
     }
     if (!stat.isDirectory()) {
       return errorResult(`Path is not a directory: "${targetDir}"`);
@@ -2227,7 +3249,6 @@ export class McpHubLeader {
 
     const entries: Array<{ path: string; type: 'file' | 'dir' }> = [];
     let truncated = false;
-    const canonicalRoots = ctx.allowedRoots;
     const visitedDirs = new Set<string>([targetDir]);
 
     const walk = async (dir: string, depth: number): Promise<void> => {
@@ -2248,33 +3269,28 @@ export class McpHubLeader {
           return;
         }
 
+        if (d.isSymbolicLink()) continue;
+
         const full = path.join(dir, d.name);
-        let realFull = full;
-        let isDir = d.isDirectory();
-        let isFile = d.isFile();
+        if (await isSymlinkOrJunction(full)) continue;
 
-        if (d.isSymbolicLink()) {
-          try {
-            realFull = resolveRealPathSafe(full);
-            if (!canonicalRoots.some(r => isPathInsideRoot(realFull, r))) continue;
-            const st = await fs.promises.stat(realFull);
-            isDir = st.isDirectory();
-            isFile = st.isFile();
-          } catch {
-            continue;
-          }
-        }
-
+        const isDir = d.isDirectory();
+        const isFile = d.isFile();
         if (!isDir && !isFile) continue;
+
+        const relFromRoot = toPosixRelative(matchedRoot, full);
+        if (!allowSensitive && isSensitiveWorkspacePath(full, relFromRoot)) {
+          continue;
+        }
 
         entries.push({
           path: toPosixRelative(targetDir, full),
           type: isDir ? 'dir' : 'file',
         });
 
-        if (isDir && depth < maxDepth && !visitedDirs.has(realFull)) {
-          visitedDirs.add(realFull);
-          await walk(realFull, depth + 1);
+        if (isDir && depth < maxDepth && !visitedDirs.has(full)) {
+          visitedDirs.add(full);
+          await walk(full, depth + 1);
         }
       }
     };
@@ -2298,7 +3314,7 @@ export class McpHubLeader {
 
     const ctx = await this.getWorkspaceContext(false);
     const workspaceId = typeof args.workspaceId === 'string' ? args.workspaceId : undefined;
-    const safePath = resolveSafePath(args.path, ctx.allowedRoots, workspaceId, ctx);
+    const safePath = (await this.resolveSecureWorkspacePath(args.path, ctx, workspaceId, 'read')).resolved;
 
     let fh: fs.promises.FileHandle;
     try {
@@ -2316,6 +3332,10 @@ export class McpHubLeader {
       const stat = await fh.stat();
       if (!stat.isFile()) {
         return errorResult(`Path is not a file: "${safePath}"`);
+      }
+      if (isHardlinkedFile(stat)) {
+        this.audit.incBlockedPath();
+        return errorResult(`Access denied: hardlinked files (nlink > 1) are forbidden ("${safePath}").`);
       }
       if (stat.size > MAX_READ_FILE_BYTES) {
         return errorResult(
@@ -2399,25 +3419,55 @@ export class McpHubLeader {
     const ctx = await this.getWorkspaceContext(false);
     const maxMatches = clampInt(args.maxMatches, 1, MAX_SEARCH_MATCHES, 50);
     const caseSensitive = Boolean(args.caseSensitive);
-    const needle = caseSensitive ? args.query : args.query.toLowerCase();
-    const needleBuf = caseSensitive ? Buffer.from(needle, 'utf8') : null;
-    const lowerAsciiNeedle = !caseSensitive && isPureAscii(needle) ? Buffer.from(needle, 'ascii') : null;
+    const allowSensitive = this.options.isSensitiveReadAllowed?.() === true;
     const workspaceId = typeof args.workspaceId === 'string' ? args.workspaceId : undefined;
 
     const targetPath =
       typeof args.path === 'string' && args.path.trim().length > 0
-        ? resolveSafePath(args.path, ctx.allowedRoots, workspaceId, ctx)
+        ? (await this.resolveSecureWorkspacePath(args.path, ctx, workspaceId, 'read')).resolved
         : resolveWorkspaceBaseDir(ctx.allowedRoots, workspaceId, ctx);
 
     let rootStat: fs.Stats;
     try {
-      rootStat = await fs.promises.stat(targetPath);
+      rootStat = await fs.promises.lstat(targetPath);
     } catch {
       return errorResult(`Search path not found: "${targetPath}"`);
     }
+    if (rootStat.isSymbolicLink() || (await isSymlinkOrJunction(targetPath))) {
+      this.audit.incBlockedPath();
+      return errorResult(`Access denied: symlinks and junctions are forbidden ("${targetPath}").`);
+    }
 
     const baseForRel = rootStat.isDirectory() ? targetPath : path.dirname(targetPath);
-    const canonicalRoots = ctx.allowedRoots;
+    const matchedRoot =
+      ctx.allowedRoots.find(r => isPathInsideRoot(targetPath, r)) ?? baseForRel;
+
+    const rgResult = await tryRipgrepSearch({
+      targetPath,
+      baseForRel,
+      query: args.query,
+      caseSensitive,
+      maxMatches,
+      skipDirNames: SKIP_DIR_NAMES,
+      allowSensitiveRead: allowSensitive,
+    });
+    if (rgResult !== null) {
+      return okResult({
+        root: targetPath,
+        query: args.query,
+        caseSensitive,
+        engine: 'ripgrep',
+        searchedFiles: rgResult.searchedFiles,
+        skippedLargeOrBinary: rgResult.skippedLargeOrBinary,
+        truncated: rgResult.truncated,
+        matchCount: rgResult.matches.length,
+        matches: rgResult.matches,
+      });
+    }
+
+    const needle = caseSensitive ? args.query : args.query.toLowerCase();
+    const needleBuf = caseSensitive ? Buffer.from(needle, 'utf8') : null;
+    const lowerAsciiNeedle = !caseSensitive && isPureAscii(needle) ? Buffer.from(needle, 'ascii') : null;
     const visitedDirs = new Set<string>();
     const matches: Array<{ path: string; line: number; column: number; preview: string }> = [];
     let searchedFiles = 0;
@@ -2426,6 +3476,11 @@ export class McpHubLeader {
 
     const searchFile = async (filePath: string, displayPath: string): Promise<void> => {
       if (truncated) return;
+
+      const relFromRoot = toPosixRelative(matchedRoot, filePath);
+      if (!allowSensitive && isSensitiveWorkspacePath(filePath, relFromRoot)) {
+        return;
+      }
 
       const ext = path.extname(filePath).toLowerCase();
       if (ext && SKIP_BINARY_EXTENSIONS.has(ext)) {
@@ -2443,7 +3498,7 @@ export class McpHubLeader {
       let buf: Buffer;
       try {
         const st = await fh.stat();
-        if (!st.isFile()) return;
+        if (!st.isFile() || isHardlinkedFile(st)) return;
         if (st.size > MAX_SEARCH_FILE_BYTES) {
           skippedLargeOrBinary++;
           return;
@@ -2539,28 +3594,22 @@ export class McpHubLeader {
         for (const d of dirents) {
           if (truncated) break;
           if (SKIP_DIR_NAMES.has(d.name)) continue;
+          if (d.isSymbolicLink()) continue;
 
           const full = path.join(dir, d.name);
-          let realFull = full;
-          let isDir = d.isDirectory();
-          let isFile = d.isFile();
+          if (await isSymlinkOrJunction(full)) continue;
 
-          if (d.isSymbolicLink()) {
-            try {
-              realFull = resolveRealPathSafe(full);
-              if (!canonicalRoots.some(r => isPathInsideRoot(realFull, r))) continue;
-              const st = await fs.promises.stat(realFull);
-              isDir = st.isDirectory();
-              isFile = st.isFile();
-            } catch {
-              continue;
-            }
+          const isDir = d.isDirectory();
+          const isFile = d.isFile();
+          const relFromRoot = toPosixRelative(matchedRoot, full);
+          if (!allowSensitive && isSensitiveWorkspacePath(full, relFromRoot)) {
+            continue;
           }
 
           if (isDir) {
-            dirQueue.push(realFull);
+            dirQueue.push(full);
           } else if (isFile) {
-            pendingFiles.push({ filePath: realFull, displayPath: toPosixRelative(baseForRel, full) });
+            pendingFiles.push({ filePath: full, displayPath: toPosixRelative(baseForRel, full) });
             if (pendingFiles.length >= 64) {
               const chunk = pendingFiles.splice(0, pendingFiles.length);
               await runFileBatch(chunk);
@@ -2583,6 +3632,7 @@ export class McpHubLeader {
       root: targetPath,
       query: args.query,
       caseSensitive,
+      engine: 'node',
       searchedFiles,
       skippedLargeOrBinary,
       truncated,
@@ -2610,12 +3660,17 @@ export class McpHubLeader {
     const workspaceId = typeof args.workspaceId === 'string' ? args.workspaceId : undefined;
     const ctx = await this.getWorkspaceContext(false);
 
-    const safePath = resolveSafePath(args.path, ctx.allowedRoots, workspaceId, ctx);
+    const { resolved: safePath, matchedRoot } = await this.resolveSecureWorkspacePath(
+      args.path,
+      ctx,
+      workspaceId,
+      'write',
+    );
     const canonicalRoots = ctx.allowedRoots;
 
     // Reject overwriting a directory
     try {
-      const existingStat = await fs.promises.stat(safePath);
+      const existingStat = await fs.promises.lstat(safePath);
       if (existingStat.isDirectory()) {
         return errorResult(`Cannot write file: "${safePath}" is an existing directory.`);
       }
@@ -2626,6 +3681,7 @@ export class McpHubLeader {
     const parentDir = path.dirname(safePath);
     const realParent = resolveRealPathSafe(parentDir);
     if (!canonicalRoots.some(r => isPathInsideRoot(realParent, r))) {
+      this.audit.incBlockedPath();
       return errorResult(`Access denied: parent directory for "${args.path}" resolves outside allowed roots.`);
     }
 
@@ -2645,13 +3701,26 @@ export class McpHubLeader {
       await fs.promises.mkdir(parentDir, { recursive: true });
     }
 
+    if (await isSymlinkOrJunction(parentDir)) {
+      this.audit.incBlockedPath();
+      return errorResult(`Access denied: parent directory "${parentDir}" is a symlink or junction.`);
+    }
+
     // Re-verify resolved path after mkdir in case any path component changed.
     const verifiedPath = resolveRealPathSafe(safePath);
     if (!canonicalRoots.some(r => isPathInsideRoot(verifiedPath, r))) {
+      this.audit.incBlockedPath();
       return errorResult(`Access denied: target "${args.path}" resolves outside allowed roots.`);
     }
+    const relVerified = toPosixRelative(matchedRoot, verifiedPath);
+    if (isSensitiveWorkspacePath(verifiedPath, relVerified)) {
+      this.audit.incBlockedPath();
+      return errorResult(`Access denied: modifying protected workspace path "${relVerified}" is always blocked.`);
+    }
 
-    await fs.promises.writeFile(verifiedPath, args.content, 'utf8');
+    const snapshot = await this.undo.captureBeforeMutation(verifiedPath);
+    await atomicWriteFile(verifiedPath, args.content);
+    this.emitState();
     const lineCount = args.content.length === 0 ? 0 : args.content.split(/\r?\n/).length;
 
     return okResult({
@@ -2659,7 +3728,665 @@ export class McpHubLeader {
       path: verifiedPath,
       bytesWritten: byteLength,
       lines: lineCount,
+      existedBefore: snapshot.existedBefore,
+      undoId: snapshot.undoId,
     });
+  }
+
+  private async handleRepoStat(args: Record<string, unknown>): Promise<ToolResult> {
+    if (typeof args.path !== 'string' || args.path.trim().length === 0) {
+      return errorResult('Parameter "path" is required and must be a non-empty string.');
+    }
+
+    const workspaceId = typeof args.workspaceId === 'string' ? args.workspaceId : undefined;
+    const ctx = await this.getWorkspaceContext(false);
+    const { resolved: safePath } = await this.resolveSecureWorkspacePath(
+      args.path,
+      ctx,
+      workspaceId,
+      'stat',
+    );
+
+    let st: fs.Stats;
+    try {
+      st = await fs.promises.lstat(safePath);
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        return okResult({
+          path: safePath,
+          exists: false,
+          type: null,
+          size: 0,
+          mtimeMs: null,
+          mtimeIso: null,
+          isBinary: false,
+          lineCount: null,
+        });
+      }
+      throw err;
+    }
+
+    if (st.isSymbolicLink()) {
+      this.audit.incBlockedPath();
+      return errorResult(`Access denied: symlinks and junctions are forbidden ("${safePath}").`);
+    }
+
+    const type: 'file' | 'dir' | 'other' = st.isFile() ? 'file' : st.isDirectory() ? 'dir' : 'other';
+    let isBinary = false;
+    let lineCount: number | null = null;
+
+    if (st.isFile() && !isHardlinkedFile(st)) {
+      if (st.size === 0) {
+        lineCount = 0;
+      } else if (st.size <= MAX_WRITE_FILE_BYTES) {
+        const buf = await fs.promises.readFile(safePath);
+        isBinary = isLikelyBinaryBuffer(buf);
+        if (!isBinary) {
+          const text = buf.toString('utf8');
+          lineCount = text.length === 0 ? 0 : text.split(/\r?\n/).length;
+        }
+      } else {
+        const fh = await fs.promises.open(safePath, 'r');
+        try {
+          const head = Buffer.allocUnsafe(Math.min(8192, st.size));
+          const { bytesRead } = await fh.read(head, 0, head.length, 0);
+          isBinary = isLikelyBinaryBuffer(head.subarray(0, bytesRead));
+        } finally {
+          await fh.close().catch(() => undefined);
+        }
+      }
+    }
+
+    return okResult({
+      path: safePath,
+      exists: true,
+      type,
+      size: st.size,
+      mtimeMs: st.mtimeMs,
+      mtimeIso: new Date(st.mtimeMs).toISOString(),
+      isBinary,
+      lineCount,
+    });
+  }
+
+  private async handleRepoReadImage(args: Record<string, unknown>): Promise<ToolResult> {
+    if (typeof args.path !== 'string' || args.path.trim().length === 0) {
+      return errorResult('Parameter "path" is required and must be a non-empty string.');
+    }
+
+    const workspaceId = typeof args.workspaceId === 'string' ? args.workspaceId : undefined;
+    const ctx = await this.getWorkspaceContext(false);
+    const { resolved: safePath } = await this.resolveSecureWorkspacePath(
+      args.path,
+      ctx,
+      workspaceId,
+      'read',
+    );
+
+    let fh: fs.promises.FileHandle;
+    try {
+      fh = await fs.promises.open(safePath, 'r');
+    } catch (err: unknown) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'EISDIR') {
+        return errorResult(`Path is not a file: "${safePath}"`);
+      }
+      return errorResult(`Image file not found: "${safePath}"`);
+    }
+
+    let buf: Buffer;
+    try {
+      const st = await fh.stat();
+      if (!st.isFile()) {
+        return errorResult(`Path is not a file: "${safePath}"`);
+      }
+      if (isHardlinkedFile(st)) {
+        this.audit.incBlockedPath();
+        return errorResult(`Access denied: hardlinked files (nlink > 1) are forbidden ("${safePath}").`);
+      }
+      if (st.size === 0 || st.size > MAX_IMAGE_BYTES) {
+        return errorResult(
+          `Image "${safePath}" is ${st.size} bytes (must be 1..${MAX_IMAGE_BYTES} bytes).`,
+        );
+      }
+      buf = await fh.readFile();
+    } finally {
+      await fh.close().catch(() => undefined);
+    }
+
+    const detected = detectImageByMagic(buf);
+    if (!detected) {
+      return errorResult(
+        `File "${safePath}" is not a valid PNG, JPEG, GIF, or WebP image (magic-byte check failed).`,
+      );
+    }
+
+    return {
+      content: [
+        {
+          type: 'image',
+          data: buf.toString('base64'),
+          mimeType: detected.mimeType,
+        },
+        {
+          type: 'text',
+          text: JSON.stringify({
+            path: safePath,
+            mimeType: detected.mimeType,
+            bytes: buf.length,
+            ...(detected.width !== null ? { width: detected.width } : {}),
+            ...(detected.height !== null ? { height: detected.height } : {}),
+          }),
+        },
+      ],
+    };
+  }
+
+  private async handleRepoPatchFile(args: Record<string, unknown>): Promise<ToolResult> {
+    if (typeof args.path !== 'string' || args.path.trim().length === 0) {
+      return errorResult('Parameter "path" is required and must be a non-empty string.');
+    }
+    if (!Array.isArray(args.edits) || args.edits.length === 0 || args.edits.length > MAX_PATCH_EDITS) {
+      return errorResult(
+        `Parameter "edits" must be a non-empty array of at most ${MAX_PATCH_EDITS} edits.`,
+      );
+    }
+
+    const parsedEdits: Array<{ target: string; replacement: string; replaceAll: boolean }> = [];
+    for (let i = 0; i < args.edits.length; i++) {
+      const item = args.edits[i] as Record<string, unknown> | null;
+      if (!item || typeof item !== 'object' || typeof item.target !== 'string' || item.target.length === 0) {
+        return errorResult(`Edit #${i + 1}: "target" must be a non-empty string.`);
+      }
+      if (typeof item.replacement !== 'string') {
+        return errorResult(`Edit #${i + 1}: "replacement" must be a string.`);
+      }
+      parsedEdits.push({
+        target: item.target,
+        replacement: item.replacement,
+        replaceAll: Boolean(item.replaceAll),
+      });
+    }
+
+    const workspaceId = typeof args.workspaceId === 'string' ? args.workspaceId : undefined;
+    const ctx = await this.getWorkspaceContext(false);
+    const { resolved: safePath } = await this.resolveSecureWorkspacePath(
+      args.path,
+      ctx,
+      workspaceId,
+      'write',
+    );
+
+    let fh: fs.promises.FileHandle;
+    try {
+      fh = await fs.promises.open(safePath, 'r');
+    } catch (err: unknown) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'EISDIR') {
+        return errorResult(`Path is a directory, not a file: "${safePath}"`);
+      }
+      return errorResult(`File not found: "${safePath}"`);
+    }
+
+    let buf: Buffer;
+    try {
+      const st = await fh.stat();
+      if (!st.isFile()) {
+        return errorResult(`Path is not a regular file: "${safePath}"`);
+      }
+      if (isHardlinkedFile(st)) {
+        this.audit.incBlockedPath();
+        return errorResult(`Access denied: hardlinked files (nlink > 1) are forbidden ("${safePath}").`);
+      }
+      if (st.size > MAX_WRITE_FILE_BYTES) {
+        return errorResult(
+          `File "${safePath}" is ${st.size} bytes, exceeding ${MAX_WRITE_FILE_BYTES} byte patch limit.`,
+        );
+      }
+      buf = await fh.readFile();
+    } finally {
+      await fh.close().catch(() => undefined);
+    }
+
+    if (isLikelyBinaryBuffer(buf)) {
+      return errorResult(`File "${safePath}" appears to be binary and cannot be patched as text.`);
+    }
+
+    let updated = buf.toString('utf8');
+    let totalReplacements = 0;
+    for (let i = 0; i < parsedEdits.length; i++) {
+      const ed = parsedEdits[i];
+      const count = countOccurrences(updated, ed.target);
+      if (count === 0) {
+        return errorResult(`Edit #${i + 1} failed: target text not found in "${safePath}".`);
+      }
+      if (count > 1 && !ed.replaceAll) {
+        return errorResult(
+          `Edit #${i + 1} is ambiguous: target matched ${count} times (provide more surrounding context or set replaceAll: true).`,
+        );
+      }
+      if (ed.replaceAll) {
+        updated = updated.split(ed.target).join(ed.replacement);
+        totalReplacements += count;
+      } else {
+        const idx = updated.indexOf(ed.target);
+        updated = updated.slice(0, idx) + ed.replacement + updated.slice(idx + ed.target.length);
+        totalReplacements += 1;
+      }
+    }
+
+    const bytesWritten = Buffer.byteLength(updated, 'utf8');
+    if (bytesWritten > MAX_WRITE_FILE_BYTES) {
+      return errorResult(
+        `Patched content is ${bytesWritten} bytes, exceeding ${MAX_WRITE_FILE_BYTES} byte limit.`,
+      );
+    }
+
+    const snapshot = await this.undo.captureBeforeMutation(safePath);
+    await atomicWriteFile(safePath, updated);
+    this.emitState();
+
+    return okResult({
+      ok: true,
+      path: safePath,
+      editsApplied: parsedEdits.length,
+      replacements: totalReplacements,
+      bytesWritten,
+      undoId: snapshot.undoId,
+    });
+  }
+
+  private async handleRepoMove(args: Record<string, unknown>): Promise<ToolResult> {
+    if (typeof args.src !== 'string' || args.src.trim().length === 0) {
+      return errorResult('Parameter "src" is required and must be a non-empty string.');
+    }
+    if (typeof args.dst !== 'string' || args.dst.trim().length === 0) {
+      return errorResult('Parameter "dst" is required and must be a non-empty string.');
+    }
+    const overwrite = Boolean(args.overwrite);
+    const workspaceId = typeof args.workspaceId === 'string' ? args.workspaceId : undefined;
+    const ctx = await this.getWorkspaceContext(false);
+
+    const { resolved: srcPath } = await this.resolveSecureWorkspacePath(
+      args.src,
+      ctx,
+      workspaceId,
+      'write',
+    );
+    const { resolved: dstPath, matchedRoot: dstRoot } = await this.resolveSecureWorkspacePath(
+      args.dst,
+      ctx,
+      workspaceId,
+      'write',
+    );
+
+    if (normalizePathForCompare(srcPath) === normalizePathForCompare(dstPath)) {
+      return errorResult('Source and destination paths refer to the same location.');
+    }
+    if (ctx.allowedRoots.some(r => normalizePathForCompare(r) === normalizePathForCompare(srcPath))) {
+      this.audit.incBlockedPath();
+      return errorResult('Access denied: cannot move an allowed workspace root itself.');
+    }
+
+    let srcStat: fs.Stats;
+    try {
+      srcStat = await fs.promises.lstat(srcPath);
+    } catch {
+      return errorResult(`Source path not found: "${srcPath}"`);
+    }
+    if (srcStat.isSymbolicLink() || (await isSymlinkOrJunction(srcPath))) {
+      this.audit.incBlockedPath();
+      return errorResult(`Access denied: symlinks and junctions are forbidden ("${srcPath}").`);
+    }
+    if (!srcStat.isFile() && !srcStat.isDirectory()) {
+      return errorResult(`Source is neither a regular file nor a directory: "${srcPath}"`);
+    }
+    if (isHardlinkedFile(srcStat)) {
+      this.audit.incBlockedPath();
+      return errorResult(`Access denied: hardlinked files (nlink > 1) cannot be moved ("${srcPath}").`);
+    }
+
+    const matchedSrcRoot = ctx.allowedRoots.find(r => isPathInsideRoot(srcPath, r)) ?? srcPath;
+
+    if (srcStat.isDirectory()) {
+      if (isPathInsideRoot(dstPath, srcPath)) {
+        return errorResult(`Cannot move directory "${srcPath}" into itself or a subdirectory.`);
+      }
+      // Inspect directory tree (bounded) for symlinks, hardlinks, and sensitive files.
+      let count = 0;
+      const queue = [srcPath];
+      while (queue.length > 0) {
+        const dir = queue.shift()!;
+        const dirents = await fs.promises.readdir(dir, { withFileTypes: true });
+        for (const d of dirents) {
+          count++;
+          if (count > MAX_MOVE_ENTRIES) {
+            return errorResult(
+              `Directory move aborted: entry count exceeds ${MAX_MOVE_ENTRIES} safety cap.`,
+            );
+          }
+          const full = path.join(dir, d.name);
+          if (d.isSymbolicLink() || (await isSymlinkOrJunction(full))) {
+            this.audit.incBlockedPath();
+            return errorResult(`Access denied: moved directory contains symlink/junction "${full}".`);
+          }
+          const relFromRoot = toPosixRelative(matchedSrcRoot, full);
+          if (isSensitiveWorkspacePath(full, relFromRoot)) {
+            this.audit.incBlockedPath();
+            return errorResult(
+              `Access denied: moved directory contains protected path "${relFromRoot}".`,
+            );
+          }
+          const st = await fs.promises.lstat(full);
+          if (st.isDirectory()) {
+            queue.push(full);
+          } else if (isHardlinkedFile(st)) {
+            this.audit.incBlockedPath();
+            return errorResult(`Access denied: moved directory contains hardlinked file "${full}".`);
+          }
+        }
+      }
+    }
+
+    let overwritten = false;
+    try {
+      const dstStat = await fs.promises.lstat(dstPath);
+      if (dstStat.isSymbolicLink() || (await isSymlinkOrJunction(dstPath))) {
+        this.audit.incBlockedPath();
+        return errorResult(`Access denied: destination is a symlink or junction ("${dstPath}").`);
+      }
+      if (dstStat.isDirectory()) {
+        return errorResult(`Cannot overwrite existing directory at destination "${dstPath}".`);
+      }
+      if (!overwrite) {
+        return errorResult(
+          `Destination "${dstPath}" already exists (pass overwrite: true to replace a file).`,
+        );
+      }
+      if (srcStat.isDirectory()) {
+        return errorResult(`Cannot overwrite file "${dstPath}" with a directory.`);
+      }
+      if (isHardlinkedFile(dstStat)) {
+        this.audit.incBlockedPath();
+        return errorResult(`Access denied: cannot overwrite hardlinked destination "${dstPath}".`);
+      }
+      overwritten = true;
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+    }
+
+    const dstParent = path.dirname(dstPath);
+    const realDstParent = resolveRealPathSafe(dstParent);
+    if (!ctx.allowedRoots.some(r => isPathInsideRoot(realDstParent, r))) {
+      this.audit.incBlockedPath();
+      return errorResult(`Access denied: destination parent resolves outside allowed roots.`);
+    }
+    await fs.promises.mkdir(dstParent, { recursive: true });
+    if (await isSymlinkOrJunction(dstParent)) {
+      this.audit.incBlockedPath();
+      return errorResult(`Access denied: destination parent is a symlink or junction.`);
+    }
+
+    const verifiedDst = resolveRealPathSafe(dstPath);
+    if (
+      !ctx.allowedRoots.some(r => isPathInsideRoot(verifiedDst, r)) ||
+      isSensitiveWorkspacePath(verifiedDst, toPosixRelative(dstRoot, verifiedDst))
+    ) {
+      this.audit.incBlockedPath();
+      return errorResult(`Access denied: destination resolves outside allowed policy.`);
+    }
+
+    try {
+      await fs.promises.rename(srcPath, verifiedDst);
+    } catch (err: unknown) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'EXDEV' && srcStat.isFile()) {
+        const content = await fs.promises.readFile(srcPath);
+        await atomicWriteFile(verifiedDst, content);
+        await fs.promises.unlink(srcPath);
+      } else {
+        throw err;
+      }
+    }
+
+    return okResult({
+      ok: true,
+      src: srcPath,
+      dst: verifiedDst,
+      type: srcStat.isDirectory() ? 'dir' : 'file',
+      overwritten,
+    });
+  }
+
+  private async handleRepoDelete(args: Record<string, unknown>): Promise<ToolResult> {
+    if (typeof args.path !== 'string' || args.path.trim().length === 0) {
+      return errorResult('Parameter "path" is required and must be a non-empty string.');
+    }
+
+    const allowEmptyDir = Boolean(args.allowEmptyDir);
+    const workspaceId = typeof args.workspaceId === 'string' ? args.workspaceId : undefined;
+    const ctx = await this.getWorkspaceContext(false);
+    const { resolved: safePath } = await this.resolveSecureWorkspacePath(
+      args.path,
+      ctx,
+      workspaceId,
+      'write',
+    );
+
+    if (ctx.allowedRoots.some(r => normalizePathForCompare(r) === normalizePathForCompare(safePath))) {
+      this.audit.incBlockedPath();
+      return errorResult('Access denied: cannot delete an allowed workspace root itself.');
+    }
+
+    let st: fs.Stats;
+    try {
+      st = await fs.promises.lstat(safePath);
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        return errorResult(`Path not found: "${safePath}"`);
+      }
+      throw err;
+    }
+
+    if (st.isSymbolicLink() || (await isSymlinkOrJunction(safePath))) {
+      this.audit.incBlockedPath();
+      return errorResult(`Access denied: symlinks and junctions are forbidden ("${safePath}").`);
+    }
+
+    if (st.isDirectory()) {
+      if (!allowEmptyDir) {
+        return errorResult(
+          `Path "${safePath}" is a directory; pass allowEmptyDir: true to delete an empty directory.`,
+        );
+      }
+      const children = await fs.promises.readdir(safePath);
+      if (children.length > 0) {
+        return errorResult(
+          `Refusing to delete non-empty directory "${safePath}" (${children.length} entries; recursive deletion is disabled).`,
+        );
+      }
+      await fs.promises.rmdir(safePath);
+      return okResult({
+        ok: true,
+        path: safePath,
+        deletedType: 'dir',
+        undoId: null,
+      });
+    }
+
+    if (!st.isFile()) {
+      return errorResult(`Cannot delete non-regular file: "${safePath}"`);
+    }
+    if (isHardlinkedFile(st)) {
+      this.audit.incBlockedPath();
+      return errorResult(`Access denied: hardlinked files (nlink > 1) are forbidden ("${safePath}").`);
+    }
+
+    const snapshot = await this.undo.captureBeforeMutation(safePath);
+    await fs.promises.unlink(safePath);
+    this.emitState();
+
+    return okResult({
+      ok: true,
+      path: safePath,
+      deletedType: 'file',
+      undoId: snapshot.undoId,
+    });
+  }
+
+  private async handleRepoUndoEdit(args: Record<string, unknown>): Promise<ToolResult> {
+    if (typeof args.undoId !== 'string' || !SAFE_UNDO_ID_RE.test(args.undoId.trim())) {
+      return errorResult('Parameter "undoId" is required and must be a valid undo identifier.');
+    }
+    const result = await this.undo.undo(args.undoId.trim());
+    this.emitState();
+    return okResult(result);
+  }
+
+  private async handleExecTool(args: Record<string, unknown>): Promise<ToolResult> {
+    if (typeof args.tool !== 'string' || args.tool.trim().length === 0) {
+      return errorResult('Parameter "tool" is required and must be an allowlisted tool name.');
+    }
+    const toolName = args.tool.trim();
+
+    let cmdArgs: string[] = [];
+    if (args.args !== undefined) {
+      if (!Array.isArray(args.args) || !args.args.every(a => typeof a === 'string')) {
+        return errorResult('Parameter "args" must be an array of strings when provided.');
+      }
+      if (args.args.length > 64) {
+        return errorResult('Parameter "args" exceeds maximum length of 64 items.');
+      }
+      cmdArgs = args.args;
+    }
+
+    const timeoutSec = clampInt(args.timeoutSec, 1, MAX_EXEC_TOOL_TIMEOUT_SEC, 30);
+    const workspaceId = typeof args.workspaceId === 'string' ? args.workspaceId : undefined;
+    const ctx = await this.getWorkspaceContext(false);
+    const safeCwd =
+      typeof args.cwd === 'string' && args.cwd.trim().length > 0
+        ? (await this.resolveSecureWorkspacePath(args.cwd, ctx, workspaceId, 'stat')).resolved
+        : resolveWorkspaceBaseDir(ctx.allowedRoots, workspaceId, ctx);
+
+    let cwdStat: fs.Stats;
+    try {
+      cwdStat = await fs.promises.stat(safeCwd);
+    } catch {
+      return errorResult(`Working directory not found: "${safeCwd}"`);
+    }
+    if (!cwdStat.isDirectory()) {
+      return errorResult(`Working directory is not a directory: "${safeCwd}"`);
+    }
+
+    const built = buildAllowlistedExecCommand(toolName, cmdArgs, safeCwd);
+    const execArgs =
+      toolName === 'git'
+        ? [...getSafeGitPrefixArgs(this.getEmptyGitHooksDir()), ...built.args]
+        : built.args;
+
+    const res = await execProcessBounded(built.command, execArgs, {
+      cwd: built.cwd,
+      env: buildSafeSubprocessEnv(),
+      timeoutMs: timeoutSec * 1000,
+      maxStreamBytes: EXEC_TOOL_STREAM_BYTES,
+    });
+
+    return okResult({
+      ok: !res.timedOut && res.exitCode === 0,
+      tool: toolName,
+      args: cmdArgs,
+      cwd: built.cwd,
+      exitCode: res.exitCode,
+      signal: res.signal,
+      timedOut: res.timedOut,
+      truncated: res.truncated,
+      durationMs: res.durationMs,
+      stdout: res.stdout,
+      stderr: res.stderr,
+    });
+  }
+
+  private async handleJobSubmit(args: Record<string, unknown>): Promise<ToolResult> {
+    if (typeof args.tool !== 'string' || args.tool.trim().length === 0) {
+      return errorResult('Parameter "tool" is required and must be an allowlisted tool name.');
+    }
+    const toolName = args.tool.trim();
+
+    let cmdArgs: string[] = [];
+    if (args.args !== undefined) {
+      if (!Array.isArray(args.args) || !args.args.every(a => typeof a === 'string')) {
+        return errorResult('Parameter "args" must be an array of strings when provided.');
+      }
+      if (args.args.length > 64) {
+        return errorResult('Parameter "args" exceeds maximum length of 64 items.');
+      }
+      cmdArgs = args.args;
+    }
+
+    const timeoutSec = clampInt(args.timeoutSec, 5, 600, 120);
+    const workspaceId = typeof args.workspaceId === 'string' ? args.workspaceId : undefined;
+    const ctx = await this.getWorkspaceContext(false);
+    const safeCwd =
+      typeof args.cwd === 'string' && args.cwd.trim().length > 0
+        ? (await this.resolveSecureWorkspacePath(args.cwd, ctx, workspaceId, 'stat')).resolved
+        : resolveWorkspaceBaseDir(ctx.allowedRoots, workspaceId, ctx);
+
+    let cwdStat: fs.Stats;
+    try {
+      cwdStat = await fs.promises.stat(safeCwd);
+    } catch {
+      return errorResult(`Working directory not found: "${safeCwd}"`);
+    }
+    if (!cwdStat.isDirectory()) {
+      return errorResult(`Working directory is not a directory: "${safeCwd}"`);
+    }
+
+    const job = this.jobQueue.submit({
+      tool: toolName,
+      args: cmdArgs,
+      cwd: safeCwd,
+      timeoutSec,
+    });
+    this.emitState();
+    return okResult({ ok: true, job });
+  }
+
+  private async handleJobWait(args: Record<string, unknown>): Promise<ToolResult> {
+    if (typeof args.jobId !== 'string' || !SAFE_JOB_ID_RE.test(args.jobId.trim())) {
+      return errorResult('Parameter "jobId" is required and must be a valid job identifier.');
+    }
+    const waitSec = clampInt(args.waitSec, 1, 25, 20);
+    const waited = await this.jobQueue.wait(args.jobId.trim(), waitSec);
+    this.emitState();
+    return okResult(waited);
+  }
+
+  private handleJobStatus(args: Record<string, unknown>): ToolResult {
+    if (typeof args.jobId !== 'string' || !SAFE_JOB_ID_RE.test(args.jobId.trim())) {
+      return errorResult('Parameter "jobId" is required and must be a valid job identifier.');
+    }
+    const info = this.jobQueue.get(args.jobId.trim());
+    if (!info) {
+      return errorResult(`Unknown jobId: ${args.jobId.trim()}`);
+    }
+    return okResult(info);
+  }
+
+  private handleJobList(args: Record<string, unknown>): ToolResult {
+    const limit = clampInt(args.limit, 1, 200, 20);
+    return okResult(this.jobQueue.list(limit));
+  }
+
+  private handleJobCancel(args: Record<string, unknown>): ToolResult {
+    if (typeof args.jobId !== 'string' || !SAFE_JOB_ID_RE.test(args.jobId.trim())) {
+      return errorResult('Parameter "jobId" is required and must be a valid job identifier.');
+    }
+    const job = this.jobQueue.cancel(args.jobId.trim());
+    if (!job) {
+      return errorResult(`Unknown jobId: ${args.jobId.trim()}`);
+    }
+    this.emitState();
+    return okResult({ ok: true, job });
   }
 
   private async handleRepoWorktreeManage(args: Record<string, unknown>): Promise<ToolResult> {
@@ -2672,7 +4399,7 @@ export class McpHubLeader {
     const ctx = await this.getWorkspaceContext(false);
     const repoDir =
       typeof args.repoPath === 'string' && args.repoPath.trim().length > 0
-        ? resolveSafePath(args.repoPath, ctx.allowedRoots, workspaceId, ctx)
+        ? (await this.resolveSecureWorkspacePath(args.repoPath, ctx, workspaceId, 'stat')).resolved
         : resolveWorkspaceBaseDir(ctx.allowedRoots, workspaceId, ctx);
 
     let repoStat: fs.Stats;
@@ -2685,10 +4412,14 @@ export class McpHubLeader {
       return errorResult(`Path is not a directory: "${repoDir}"`);
     }
 
+    const gitPrefix = getSafeGitPrefixArgs(this.getEmptyGitHooksDir());
+    const safeEnv = buildSafeSubprocessEnv();
+
     if (action === 'list') {
-      const res = await execFileSafe('git', ['worktree', 'list', '--porcelain'], {
+      const res = await execFileSafe('git', [...gitPrefix, 'worktree', 'list', '--porcelain'], {
         cwd: repoDir,
         timeoutMs: 15_000,
+        env: safeEnv,
       });
       if (res.exitCode !== 0) {
         return errorResult(`git worktree list failed: ${res.stderr || res.stdout || 'unknown error'}`);
@@ -2732,15 +4463,19 @@ export class McpHubLeader {
 
       const branchCheck = await execFileSafe(
         'git',
-        ['show-ref', '--verify', '--quiet', `refs/heads/${branchName}`],
-        { cwd: repoDir, timeoutMs: 10_000 },
+        [...gitPrefix, 'show-ref', '--verify', '--quiet', `refs/heads/${branchName}`],
+        { cwd: repoDir, timeoutMs: 10_000, env: safeEnv },
       );
       const gitArgs =
         branchCheck.exitCode === 0
-          ? ['worktree', 'add', worktreePath, branchName]
-          : ['worktree', 'add', '-b', branchName, worktreePath, ...(baseRef ? [baseRef] : [])];
+          ? [...gitPrefix, 'worktree', 'add', worktreePath, branchName]
+          : [...gitPrefix, 'worktree', 'add', '-b', branchName, worktreePath, ...(baseRef ? [baseRef] : [])];
 
-      const res = await execFileSafe('git', gitArgs, { cwd: repoDir, timeoutMs: 30_000 });
+      const res = await execFileSafe('git', gitArgs, {
+        cwd: repoDir,
+        timeoutMs: 30_000,
+        env: safeEnv,
+      });
       if (res.exitCode !== 0) {
         return errorResult(`git worktree add failed: ${res.stderr || res.stdout || 'unknown error'}`);
       }
@@ -2777,9 +4512,10 @@ export class McpHubLeader {
       return errorResult(`Access denied: worktree path resolves outside allowed .worktrees root.`);
     }
 
-    const res = await execFileSafe('git', ['worktree', 'remove', worktreePath], {
+    const res = await execFileSafe('git', [...gitPrefix, 'worktree', 'remove', worktreePath], {
       cwd: repoDir,
       timeoutMs: 30_000,
+      env: safeEnv,
     });
     if (res.exitCode !== 0) {
       return errorResult(`git worktree remove failed: ${res.stderr || res.stdout || 'unknown error'}`);
@@ -2825,7 +4561,7 @@ export class McpHubLeader {
     const ctx = await this.getWorkspaceContext(false);
     const safeCwd =
       typeof args.cwd === 'string' && args.cwd.trim().length > 0
-        ? resolveSafePath(args.cwd, ctx.allowedRoots, workspaceId, ctx)
+        ? (await this.resolveSecureWorkspacePath(args.cwd, ctx, workspaceId, 'stat')).resolved
         : resolveWorkspaceBaseDir(ctx.allowedRoots, workspaceId, ctx);
 
     let cwdStat: fs.Stats;
@@ -2842,6 +4578,7 @@ export class McpHubLeader {
       cwd: safeCwd,
       timeoutMs,
       maxOutputBytes: MAX_CMD_OUTPUT_BYTES,
+      env: buildSafeSubprocessEnv(),
     });
 
     if (res.spawnError) {
@@ -2884,7 +4621,7 @@ export class McpHubLeader {
     const ctx = await this.getWorkspaceContext(false);
     const safeCwd =
       typeof args.cwd === 'string' && args.cwd.trim().length > 0
-        ? resolveSafePath(args.cwd, ctx.allowedRoots, workspaceId, ctx)
+        ? (await this.resolveSecureWorkspacePath(args.cwd, ctx, workspaceId, 'stat')).resolved
         : resolveWorkspaceBaseDir(ctx.allowedRoots, workspaceId, ctx);
 
     let cwdStat: fs.Stats;
@@ -2901,17 +4638,21 @@ export class McpHubLeader {
       agent as 'claude' | 'codex' | 'agy',
       args.prompt,
     );
+    const safeEnv = buildSafeSubprocessEnv();
+    const gitPrefix = getSafeGitPrefixArgs(this.getEmptyGitHooksDir());
 
     const res = await execFileSafe(command, cliArgs, {
       cwd: safeCwd,
       timeoutMs,
       maxOutputBytes: MAX_CMD_OUTPUT_BYTES,
+      env: safeEnv,
     });
 
-    const diffRes = await execFileSafe('git', ['diff', '--stat'], {
+    const diffRes = await execFileSafe('git', [...gitPrefix, 'diff', '--stat'], {
       cwd: safeCwd,
       timeoutMs: 10_000,
       maxOutputBytes: 8 * 1024,
+      env: safeEnv,
     });
     const gitDiffStat = diffRes.exitCode === 0 ? diffRes.stdout.trim() : '';
 

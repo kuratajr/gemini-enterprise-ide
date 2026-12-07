@@ -1090,6 +1090,86 @@ body {
   gap: 12px;
 }
 
+/* v0.4.0 Hub Security & Async Jobs */
+.hub-v4-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.security-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.jobs-kpi-grid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.security-counter-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.counter-tile {
+  position: relative;
+  overflow: hidden;
+  padding: 12px 12px 11px;
+  border-radius: 10px;
+  background: var(--bg-well);
+  border: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.counter-tile::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  opacity: 0.75;
+}
+
+.counter-rose::before {
+  background: linear-gradient(90deg, var(--accent-rose), transparent);
+}
+
+.counter-amber::before {
+  background: linear-gradient(90deg, var(--accent-amber), transparent);
+}
+
+.counter-gold::before {
+  background: linear-gradient(90deg, var(--accent-gold), transparent);
+}
+
+.counter-emerald::before {
+  background: linear-gradient(90deg, var(--accent-emerald), transparent);
+}
+
+.counter-label {
+  font-size: 11px;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.counter-value {
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+}
+
+.security-note {
+  margin: 0;
+}
+
 .server-card {
   padding: 14px 16px;
   border-radius: 12px;
@@ -1344,10 +1424,12 @@ body {
   .kpi-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  .overview-charts-grid {
+  .overview-charts-grid,
+  .hub-v4-grid {
     grid-template-columns: 1fr;
   }
-  .hub-kpi-grid {
+  .hub-kpi-grid,
+  .security-counter-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }

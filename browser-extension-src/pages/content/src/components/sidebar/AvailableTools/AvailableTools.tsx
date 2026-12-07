@@ -12,6 +12,51 @@ import { META_TOOLS } from '@src/core/metaTools';
 
 const logger = createLogger('AvailableTools');
 
+/**
+ * Static read-only fallback, kept identical to the functionBlock.ts Safe-Auto gate so the badge
+ * shown here matches what Safe Auto will actually auto-run. Server annotations win when present.
+ */
+export const READ_ONLY_TOOL_FALLBACK: ReadonlySet<string> = new Set([
+  'vscode_list_workspaces',
+  'vscode_get_active_selection',
+  'vscode_get_diagnostics',
+  'vscode_get_open_tabs',
+  'repo_list_files',
+  'repo_read_file',
+  'repo_search_text',
+  'repo_stat',
+  'repo_read_image',
+  'job_wait',
+  'job_status',
+  'job_list',
+  'swarm_status',
+  'swarm_read_board',
+  'browser_list_tabs',
+  'browser_read_tab',
+  'browser_get_active_tab',
+  'browser_screenshot_tab',
+  'list_tools',
+  'search_tools',
+  'get_tool_details',
+]);
+
+interface ToolSafetyHints {
+  name: string;
+  readOnly?: unknown;
+  annotations?: { readOnlyHint?: unknown } | null;
+}
+
+/** True when the tool is declared (or known) to be read-only; everything else counts as WRITE. */
+export function isToolReadOnly(tool: ToolSafetyHints): boolean {
+  const hint = tool.annotations?.readOnlyHint;
+  if (typeof hint === 'boolean') return hint;
+  if (typeof tool.readOnly === 'boolean') return tool.readOnly;
+  if (META_TOOLS.has(tool.name)) return true;
+  if (READ_ONLY_TOOL_FALLBACK.has(tool.name)) return true;
+  const dotIdx = tool.name.lastIndexOf('.');
+  return dotIdx > 0 && READ_ONLY_TOOL_FALLBACK.has(tool.name.slice(dotIdx + 1));
+}
+
 interface ExtendedTool extends Tool {
   displayName?: string;
   originalName?: string;
@@ -48,6 +93,7 @@ const loadExpandedGroups = (): Set<string> => {
 const ToolItem: React.FC<ToolItemProps> = ({ tool, isEnabled, expanded, onToggleExpand, onToggleEnabled }) => {
   const { t } = useI18n();
   const displayName = tool.displayName || tool.name;
+  const readOnly = isToolReadOnly(tool as ToolSafetyHints);
 
   return (
     <div className="border-b border-slate-100 dark:border-slate-800 last:border-b-0">
@@ -71,10 +117,19 @@ const ToolItem: React.FC<ToolItemProps> = ({ tool, isEnabled, expanded, onToggle
         />
         <span
           className={cn(
-            'text-sm',
+            'text-sm min-w-0 flex-1 truncate',
             isEnabled ? 'text-slate-800 dark:text-slate-200' : 'text-slate-400 dark:text-slate-500',
           )}>
           {displayName}
+        </span>
+        <span
+          className={cn('tool-safety-badge', readOnly ? 'read' : 'write')}
+          title={
+            readOnly
+              ? 'Chỉ đọc — Safe Auto tự chạy'
+              : 'Ghi / chạy lệnh — Safe Auto hỏi duyệt trước khi chạy'
+          }>
+          {readOnly ? 'READ' : 'WRITE'}
         </span>
       </div>
 
@@ -272,6 +327,13 @@ const AvailableTools: React.FC<AvailableToolsProps> = ({ tools, onExecute, onRef
         .filter(tool => enabledTools.has(tool.originalName || tool.name)).length,
     [groupedTools, enabledTools],
   );
+  const readOnlyCount = useMemo(
+    () =>
+      Object.values(groupedTools)
+        .flat()
+        .filter(tool => isToolReadOnly({ ...(tool as ToolSafetyHints), name: tool.originalName || tool.name })).length,
+    [groupedTools],
+  );
 
   const isGroupEnabled = (tools: ExtendedTool[]) => {
     return tools.every(tool => isToolEnabled(tool.originalName || tool.name));
@@ -319,8 +381,16 @@ const AvailableTools: React.FC<AvailableToolsProps> = ({ tools, onExecute, onRef
         </div>
 
         <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-          <span>
+          <span className="inline-flex items-center gap-1.5">
             {t('tools.enabledSummary', { enabled: enabledCount, total: totalToolsCount })}
+            {totalToolsCount > 0 && (
+              <span
+                className="tool-safety-summary"
+                title="READ: Safe Auto tự chạy · WRITE: cần duyệt trong Safe Auto">
+                <span className="tool-safety-badge read">{readOnlyCount}</span>
+                <span className="tool-safety-badge write">{totalToolsCount - readOnlyCount}</span>
+              </span>
+            )}
           </span>
           <div className="flex items-center gap-3">
             <button

@@ -2,7 +2,7 @@ import { contextBridge } from './context-bridge';
 import { useConnectionStore } from '../stores/connection.store';
 import { useToolStore } from '../stores/tool.store';
 import { eventBus } from '../events/event-bus';
-import type { ServerConfig, ConnectionStatus } from '../types/stores';
+import type { ServerConfig, ConnectionStatus, ToolAnnotations } from '../types/stores';
 import { logMessage } from '../utils/helpers';
 import { pluginRegistry } from '../plugins';
 import { buildUnknownToolError, resolveMetaToolName, runMetaTool } from './metaTools';
@@ -11,6 +11,29 @@ import { buildUnknownToolError, resolveMetaToolName, runMetaTool } from './metaT
 // answering with the expected schema ("requires"/"must be one of" are the
 // browser tools' phrasing; the rest matches proxy/Zod errors).
 const SCHEMA_HINT_TRIGGER = /invalid|requir|schema|argument|parameter|missing|must be|expected/i;
+
+const TOOL_ANNOTATION_KEYS = ['readOnlyHint', 'destructiveHint', 'idempotentHint'] as const;
+
+/**
+ * Keeps the MCP safety hints (annotations + legacy `readOnly`) when rebuilding tools for the store;
+ * the Safe-Auto gate and the READ/WRITE badges read them from there. Only boolean hints are copied.
+ */
+export function pickToolSafetyHints(tool: unknown): { annotations?: ToolAnnotations; readOnly?: boolean } {
+  const out: { annotations?: ToolAnnotations; readOnly?: boolean } = {};
+  if (!tool || typeof tool !== 'object') return out;
+  const source = tool as { annotations?: unknown; readOnly?: unknown };
+  if (source.annotations && typeof source.annotations === 'object') {
+    const raw = source.annotations as Record<string, unknown>;
+    const annotations: ToolAnnotations = {};
+    for (const key of TOOL_ANNOTATION_KEYS) {
+      const value = raw[key];
+      if (typeof value === 'boolean') annotations[key] = value;
+    }
+    if (Object.keys(annotations).length > 0) out.annotations = annotations;
+  }
+  if (typeof source.readOnly === 'boolean') out.readOnly = source.readOnly;
+  return out;
+}
 
 /**
  * McpClient – Enhanced wrapper around ContextBridge for communicating with the
@@ -298,7 +321,8 @@ class McpClient {
       description: tool.description || '',
       input_schema: tool.input_schema || tool.schema || {},
       // Legacy support
-      schema: typeof tool.schema === 'string' ? tool.schema : JSON.stringify(tool.input_schema || {})
+      schema: typeof tool.schema === 'string' ? tool.schema : JSON.stringify(tool.input_schema || {}),
+      ...pickToolSafetyHints(tool),
     }));
 
     useToolStore.getState().setAvailableTools(normalizedTools);
@@ -549,7 +573,8 @@ class McpClient {
         description: tool.description || '',
         input_schema: tool.input_schema || tool.schema || {},
         // Legacy support
-        schema: typeof tool.schema === 'string' ? tool.schema : JSON.stringify(tool.input_schema || {})
+        schema: typeof tool.schema === 'string' ? tool.schema : JSON.stringify(tool.input_schema || {}),
+        ...pickToolSafetyHints(tool),
       }));
 
       // Update store for consumers

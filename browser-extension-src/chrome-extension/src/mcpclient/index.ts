@@ -7,6 +7,14 @@ import { EventEmitter } from './core/EventEmitter.js';
 import { SSEPlugin } from './plugins/sse/SSEPlugin.js';
 import { WebSocketPlugin } from './plugins/websocket/WebSocketPlugin.js';
 import { WebSocketTransport } from './plugins/websocket/WebSocketTransport.js';
+import {
+  StreamableHttpPlugin,
+  normalizeLoopbackUrl,
+  buildLoopbackAuthHeaders,
+  setStreamableHttpAuthCallbacks,
+  getLastStreamableToolAnnotations,
+  type StreamableHttpAuthCallbacks,
+} from './plugins/streamable-http/StreamableHttpPlugin.js';
 
 // Configuration
 import type { AllEvents } from './types/events.js';
@@ -20,7 +28,17 @@ const logger = createLogger('mcp_client');
 export { McpClient, PluginRegistry, EventEmitter };
 
 // Export plugins
-export { SSEPlugin, WebSocketPlugin, WebSocketTransport };
+export {
+  SSEPlugin,
+  WebSocketPlugin,
+  WebSocketTransport,
+  StreamableHttpPlugin,
+  normalizeLoopbackUrl,
+  buildLoopbackAuthHeaders,
+  setStreamableHttpAuthCallbacks,
+  getLastStreamableToolAnnotations,
+};
+export type { StreamableHttpAuthCallbacks };
 
 // Export configuration
 export { DEFAULT_CLIENT_CONFIG };
@@ -44,6 +62,7 @@ export type {
 export type { 
   Primitive, 
   NormalizedTool, 
+  ToolAnnotations,
   PrimitivesResponse, 
   ToolCallRequest, 
   ToolCallResult 
@@ -125,8 +144,10 @@ function detectTransportType(uri: string): import('./types/plugin.js').Transport
     if (url.protocol === 'ws:' || url.protocol === 'wss:') {
       return 'websocket';
     }
-    // For HTTP/HTTPS, default to SSE (traditional behavior)
-    // Users can manually select streamable-http if desired
+    const pathname = url.pathname.replace(/\/+$/, '');
+    if (pathname === '/mcp' || pathname.endsWith('/mcp')) {
+      return 'streamable-http';
+    }
     return 'sse';
   } catch {
     return 'sse';
@@ -199,11 +220,26 @@ export async function getPrimitivesWithBackwardsCompatibility(
   
   const response = await client.getPrimitives(forceRefresh);
   
-  // Convert back to old format
+  // Convert back to old format, preserving cached MCP tool annotations/readOnly metadata
   const primitives: any[] = [];
-  
+  const cachedAnnotations = getLastStreamableToolAnnotations();
+
   response.tools.forEach(tool => {
-    primitives.push({ type: 'tool', value: tool });
+    const annotations = tool.annotations ?? cachedAnnotations.get(tool.name);
+    const readOnly =
+      typeof tool.readOnly === 'boolean'
+        ? tool.readOnly
+        : typeof annotations?.readOnlyHint === 'boolean'
+          ? annotations.readOnlyHint
+          : undefined;
+    primitives.push({
+      type: 'tool',
+      value: {
+        ...tool,
+        ...(annotations ? { annotations } : {}),
+        ...(readOnly !== undefined ? { readOnly } : {}),
+      },
+    });
   });
   
   response.resources.forEach(resource => {
@@ -298,12 +334,20 @@ export async function getPrimitivesWithWebSocket(
   return primitives;
 }
 
-// Utility function for normalizing tools
+// Utility function for normalizing tools (preserving MCP annotations & readOnly metadata)
 export function normalizeToolsFromPrimitives(primitives: any[]): any[] {
+  const cachedAnnotations = getLastStreamableToolAnnotations();
   return primitives
     .filter(p => p.type === 'tool')
     .map(p => {
       const tool = p.value;
+      const annotations = tool.annotations ?? cachedAnnotations.get(tool.name);
+      const readOnly =
+        typeof tool.readOnly === 'boolean'
+          ? tool.readOnly
+          : typeof annotations?.readOnlyHint === 'boolean'
+            ? annotations.readOnlyHint
+            : undefined;
       return {
         name: tool.name,
         description: tool.description || '',
@@ -311,7 +355,9 @@ export function normalizeToolsFromPrimitives(primitives: any[]): any[] {
         schema: tool.inputSchema ? JSON.stringify(tool.inputSchema) : 
                 tool.input_schema ? JSON.stringify(tool.input_schema) : '{}',
         ...(tool.uri && { uri: tool.uri }),
-        ...(tool.arguments && { arguments: tool.arguments })
+        ...(tool.arguments && { arguments: tool.arguments }),
+        ...(annotations && { annotations }),
+        ...(readOnly !== undefined && { readOnly }),
       };
     });
 }

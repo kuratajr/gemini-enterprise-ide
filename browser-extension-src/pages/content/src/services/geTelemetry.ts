@@ -1,7 +1,7 @@
 import {
+  collectShadowRoots,
   isGeminiBusinessHost,
   isInsideGeminiBusinessUserMessage,
-  querySelectorAllDeep,
   querySelectorDeep,
 } from '../utils/shadowDomTraversal';
 import { registerSpaRouteListener } from '../render_prescript/src/provenance/spaNavigation';
@@ -150,8 +150,100 @@ function extractSessionIdFromLocation(): { sessionId: string; isConcrete: boolea
   return { sessionId: 'landing', isConcrete: false };
 }
 
-function readAccountTriggerLabel(): string {
-  const trigger = querySelectorDeep<HTMLElement>(ACCOUNT_TRIGGER_SELECTOR);
+interface TickRoots {
+  pageRoots: ParentNode[];
+  conversation: HTMLElement | null;
+  convRoots: ParentNode[] | null;
+}
+
+const DOCUMENT_FRAGMENT_NODE = 11;
+
+function queryFirstInRoots<T extends Element = HTMLElement>(
+  roots: readonly ParentNode[],
+  selector: string,
+): T | null {
+  for (let i = 0; i < roots.length; i++) {
+    try {
+      const hit = roots[i].querySelector<T>(selector);
+      if (hit) return hit;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function queryAllInRoots<T extends Element = HTMLElement>(
+  roots: readonly ParentNode[],
+  selector: string,
+): T[] {
+  const out: T[] = [];
+  const seen = new Set<Element>();
+  for (let i = 0; i < roots.length; i++) {
+    try {
+      const matches = roots[i].querySelectorAll<T>(selector);
+      for (let j = 0; j < matches.length; j++) {
+        const m = matches[j];
+        if (!seen.has(m)) {
+          seen.add(m);
+          out.push(m);
+        }
+      }
+    } catch {
+      return out;
+    }
+  }
+  return out;
+}
+
+function isNodeInsideContainer(node: Node, container: Element): boolean {
+  let cur: Node | null = node;
+  let guard = 0;
+  while (cur && guard < 64) {
+    guard++;
+    if (cur === container) return true;
+    if (cur.nodeType === DOCUMENT_FRAGMENT_NODE && 'host' in cur) {
+      cur = (cur as ShadowRoot).host;
+    } else {
+      cur = cur.parentNode;
+    }
+  }
+  return false;
+}
+
+function filterRootsInside(roots: readonly ParentNode[], container: Element): ParentNode[] {
+  const out: ParentNode[] = [];
+  if (!container.shadowRoot) {
+    out.push(container);
+  }
+  const docRoot = typeof document !== 'undefined' ? (document as unknown as ParentNode) : null;
+  for (let i = 0; i < roots.length; i++) {
+    const r = roots[i];
+    if (r === docRoot) continue;
+    if (isNodeInsideContainer(r as unknown as Node, container)) {
+      out.push(r);
+    }
+  }
+  return out.length > 0 ? out : collectShadowRoots(container.shadowRoot ?? container);
+}
+
+function captureTickRoots(): TickRoots {
+  const pageRoots = collectShadowRoots();
+  const conversation = queryFirstInRoots<HTMLElement>(pageRoots, 'ucs-conversation');
+  return { pageRoots, conversation, convRoots: null };
+}
+
+function getConversationRoots(tick: TickRoots): ParentNode[] {
+  if (tick.convRoots) return tick.convRoots;
+  if (!tick.conversation) return [];
+  tick.convRoots = filterRootsInside(tick.pageRoots, tick.conversation);
+  return tick.convRoots;
+}
+
+function readAccountTriggerLabel(roots?: readonly ParentNode[]): string {
+  const trigger = roots
+    ? queryFirstInRoots<HTMLElement>(roots, ACCOUNT_TRIGGER_SELECTOR)
+    : querySelectorDeep<HTMLElement>(ACCOUNT_TRIGGER_SELECTOR);
   if (!trigger) return '';
 
   const ariaLabel = (trigger.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
@@ -163,7 +255,7 @@ function readAccountTriggerLabel(): string {
   return rawText.replace(ACCOUNT_BADGE_SUFFIX_RE, '').trim();
 }
 
-export function detectActiveAccount(): { accountId: string; accountLabel: string } {
+export function detectActiveAccount(roots?: readonly ParentNode[]): { accountId: string; accountLabel: string } {
   if (!isBrowser()) {
     return { accountId: 'default', accountLabel: 'Current Account' };
   }
@@ -175,7 +267,7 @@ export function detectActiveAccount(): { accountId: string; accountLabel: string
     csesidx = '';
   }
 
-  const cleanLabel = readAccountTriggerLabel();
+  const cleanLabel = readAccountTriggerLabel(roots);
   const accountId = csesidx
     ? `csesidx:${csesidx}`
     : cleanLabel
@@ -203,8 +295,11 @@ function sendActiveAccount(accountId: string, accountLabel: string): void {
   }
 }
 
-function syncActiveAccount(_forceInitialNotify = false): { accountId: string; accountLabel: string } {
-  const detected = detectActiveAccount();
+function syncActiveAccount(
+  _forceInitialNotify = false,
+  roots?: readonly ParentNode[],
+): { accountId: string; accountLabel: string } {
+  const detected = detectActiveAccount(roots);
   const changed = detected.accountId !== state.accountId || detected.accountLabel !== state.accountLabel;
   const needsNotify =
     detected.accountId !== lastNotifiedAccountId || detected.accountLabel !== lastNotifiedAccountLabel;
@@ -227,13 +322,17 @@ function syncActiveAccount(_forceInitialNotify = false): { accountId: string; ac
   return detected;
 }
 
-function detectActiveModel(): string {
+function detectActiveModel(roots?: readonly ParentNode[]): string {
   if (!isBrowser()) return 'Auto';
-  const labelEl = querySelectorDeep<HTMLElement>(MODEL_LABEL_SELECTOR);
+  const labelEl = roots
+    ? queryFirstInRoots<HTMLElement>(roots, MODEL_LABEL_SELECTOR)
+    : querySelectorDeep<HTMLElement>(MODEL_LABEL_SELECTOR);
   const labelText = labelEl?.textContent?.replace(/\s+/g, ' ').trim();
   if (labelText) return labelText;
 
-  const btnEl = querySelectorDeep<HTMLElement>(MODEL_BUTTON_SELECTOR);
+  const btnEl = roots
+    ? queryFirstInRoots<HTMLElement>(roots, MODEL_BUTTON_SELECTOR)
+    : querySelectorDeep<HTMLElement>(MODEL_BUTTON_SELECTOR);
   if (btnEl) {
     const innerLabel = btnEl.shadowRoot?.querySelector<HTMLElement>('.model-selector-label, .label');
     const innerText = innerLabel?.textContent?.replace(/\s+/g, ' ').trim();
@@ -257,43 +356,40 @@ function readFastMarkdownText(el: Element): string {
   return el.textContent ?? '';
 }
 
-function measureConversationContext(): { estContextTokens: number; turnCount: number } {
-  if (!isBrowser()) return { estContextTokens: 0, turnCount: 0 };
-  const conversation = querySelectorDeep<HTMLElement>('ucs-conversation');
-  if (!conversation) {
-    return { estContextTokens: 0, turnCount: 0 };
-  }
-  const root: ParentNode = conversation.shadowRoot ?? conversation;
-  const markdownBlocks = querySelectorAllDeep('ucs-fast-markdown', root);
+function measureConversationContext(tick: TickRoots): { estContextTokens: number; turnCount: number } {
+  if (!isBrowser() || !tick.conversation) return { estContextTokens: 0, turnCount: 0 };
+  const convRoots = getConversationRoots(tick);
+  const markdownBlocks = queryAllInRoots(convRoots, 'ucs-fast-markdown');
   let totalChars = 0;
   for (const block of markdownBlocks) {
     totalChars += readFastMarkdownText(block).length;
   }
-  const turnCount = querySelectorAllDeep('.question-block', root).length;
+  const turnCount = queryAllInRoots(convRoots, '.question-block').length;
   return {
     estContextTokens: estimateTokens(totalChars),
     turnCount,
   };
 }
 
-function measureDraftInputTokens(): number {
+function measureDraftInputTokens(roots?: readonly ParentNode[]): number {
   if (!isBrowser()) return 0;
-  const editor = querySelectorDeep<HTMLElement>(COMPOSER_SELECTOR);
+  const editor = roots
+    ? queryFirstInRoots<HTMLElement>(roots, COMPOSER_SELECTOR)
+    : querySelectorDeep<HTMLElement>(COMPOSER_SELECTOR);
   if (!editor) return 0;
   const raw = typeof editor.innerText === 'string' ? editor.innerText : (editor.textContent ?? '');
   const trimmed = raw.replace(/\u200B/g, '').trim();
   return estimateTokens(trimmed.length);
 }
 
-function getLatestAssistantSummarySnapshot(): { count: number; lastChars: number } {
+function getLatestAssistantSummarySnapshot(tick: TickRoots): { count: number; lastChars: number } {
   if (!isBrowser()) return { count: 0, lastChars: 0 };
-  const conversation = querySelectorDeep<HTMLElement>('ucs-conversation');
-  const searchScope: ParentNode = conversation ? (conversation.shadowRoot ?? conversation) : document;
-  const summaries = querySelectorAllDeep<HTMLElement>('ucs-summary', searchScope);
+  const searchRoots = tick.conversation ? getConversationRoots(tick) : tick.pageRoots;
+  const summaries = queryAllInRoots<HTMLElement>(searchRoots, 'ucs-summary');
   if (summaries.length > 0) {
     const last = summaries[summaries.length - 1];
-    const root: ParentNode = last.shadowRoot ?? last;
-    const mdBlocks = querySelectorAllDeep('ucs-fast-markdown', root);
+    const summaryRoots = filterRootsInside(searchRoots, last);
+    const mdBlocks = queryAllInRoots(summaryRoots, 'ucs-fast-markdown');
     let chars = 0;
     if (mdBlocks.length > 0) {
       for (const md of mdBlocks) {
@@ -306,9 +402,9 @@ function getLatestAssistantSummarySnapshot(): { count: number; lastChars: number
   }
 
   // Fallback: assistant-side ucs-fast-markdown blocks inside ucs-conversation
-  if (!conversation) return { count: 0, lastChars: 0 };
-  const root: ParentNode = conversation.shadowRoot ?? conversation;
-  const assistantBlocks = querySelectorAllDeep('ucs-fast-markdown', root).filter(
+  if (!tick.conversation) return { count: 0, lastChars: 0 };
+  const convRoots = getConversationRoots(tick);
+  const assistantBlocks = queryAllInRoots(convRoots, 'ucs-fast-markdown').filter(
     el => !isInsideGeminiBusinessUserMessage(el),
   );
   if (assistantBlocks.length === 0) return { count: 0, lastChars: 0 };
@@ -319,14 +415,18 @@ function getLatestAssistantSummarySnapshot(): { count: number; lastChars: number
   };
 }
 
-function isStopButtonPresent(): boolean {
+function isStopButtonPresent(roots?: readonly ParentNode[]): boolean {
   if (!isBrowser()) return false;
-  return Boolean(querySelectorDeep(STOP_BUTTON_SELECTOR));
+  return Boolean(
+    roots ? queryFirstInRoots(roots, STOP_BUTTON_SELECTOR) : querySelectorDeep(STOP_BUTTON_SELECTOR),
+  );
 }
 
-function scanRateLimitBanner(): string | null {
+function scanRateLimitBanner(roots?: readonly ParentNode[]): string | null {
   if (!isBrowser()) return null;
-  const candidates = querySelectorAllDeep<HTMLElement>(RATE_LIMIT_SELECTOR);
+  const candidates = roots
+    ? queryAllInRoots<HTMLElement>(roots, RATE_LIMIT_SELECTOR)
+    : queryAllInRoots<HTMLElement>(collectShadowRoots(), RATE_LIMIT_SELECTOR);
   for (const el of candidates) {
     if (!el.isConnected) continue;
     const text = (el.textContent ?? '').replace(/\s+/g, ' ').trim();
@@ -399,14 +499,17 @@ function checkSessionSwitch(): void {
 function refreshIdleSnapshot(): void {
   if (!isBrowser() || !isGeminiBusinessHost()) return;
   checkSessionSwitch();
-  syncActiveAccount(false);
 
-  const model = detectActiveModel();
+  // Single-pass root collection shared across all idle telemetry scans for this tick.
+  const tick = captureTickRoots();
+  syncActiveAccount(false, tick.pageRoots);
+
+  const model = detectActiveModel(tick.pageRoots);
   const maxContextTokens = resolveMaxContextTokens(model);
-  const { estContextTokens, turnCount } = measureConversationContext();
+  const { estContextTokens, turnCount } = measureConversationContext(tick);
   const contextPercent = computeContextPercent(estContextTokens, maxContextTokens);
-  const stopVisible = isStopButtonPresent();
-  const rateLimitBanner = scanRateLimitBanner();
+  const stopVisible = isStopButtonPresent(tick.pageRoots);
+  const rateLimitBanner = scanRateLimitBanner(tick.pageRoots);
 
   updateState({
     model,
@@ -439,12 +542,13 @@ function stopActivePoll(): void {
   }
 }
 
-function finalizeActiveTurn(completedAt: number): void {
+function finalizeActiveTurn(completedAt: number, existingTick?: TickRoots): void {
   const turn = activeTurn;
   if (!turn) return;
   activeTurn = null;
   stopActivePoll();
 
+  const tick = existingTick ?? captureTickRoots();
   const durationMs = Math.max(1, completedAt - turn.submittedAt);
   const estOutTokens = estimateTokens(turn.peakNewChars);
   const ttftMs = turn.firstTokenAt !== null ? Math.max(1, turn.firstTokenAt - turn.submittedAt) : null;
@@ -455,12 +559,12 @@ function finalizeActiveTurn(completedAt: number): void {
     tokPerSec = Math.round((estOutTokens / (genMs / 1000)) * 10) / 10;
   }
 
-  const latestModel = detectActiveModel() || turn.model;
+  const latestModel = detectActiveModel(tick.pageRoots) || turn.model;
   const maxContextTokens = resolveMaxContextTokens(latestModel);
-  const { estContextTokens, turnCount } = measureConversationContext();
+  const { estContextTokens, turnCount } = measureConversationContext(tick);
   const contextPercent = computeContextPercent(estContextTokens, maxContextTokens);
   const { sessionId } = extractSessionIdFromLocation();
-  const detectedAccount = syncActiveAccount(false);
+  const detectedAccount = syncActiveAccount(false, tick.pageRoots);
   const accountId = detectedAccount.accountId !== 'default' ? detectedAccount.accountId : turn.accountId;
   const accountLabel =
     detectedAccount.accountId !== 'default' && detectedAccount.accountLabel !== 'Current Account'
@@ -507,8 +611,10 @@ function pollActiveTurn(): void {
     return;
   }
 
+  // Single-pass root snapshot shared across every scan in this 250ms streaming tick.
+  const tick = captureTickRoots();
   const now = Date.now();
-  const stopVisible = isStopButtonPresent();
+  const stopVisible = isStopButtonPresent(tick.pageRoots);
   if (stopVisible) {
     activeTurn.sawStopButton = true;
     activeTurn.stopClearedAt = null;
@@ -516,7 +622,7 @@ function pollActiveTurn(): void {
     activeTurn.stopClearedAt = now;
   }
 
-  const summary = getLatestAssistantSummarySnapshot();
+  const summary = getLatestAssistantSummarySnapshot(tick);
   const newChars =
     summary.count > activeTurn.baselineSummaryCount
       ? summary.lastChars
@@ -536,7 +642,7 @@ function pollActiveTurn(): void {
   let banner: string | null = null;
   if (shouldRunHeavyScan) {
     activeTurn.lastHeavyScanAt = now;
-    banner = scanRateLimitBanner();
+    banner = scanRateLimitBanner(tick.pageRoots);
     if (banner) {
       activeTurn.rateLimited = true;
       activeTurn.errorSnippet = banner;
@@ -554,9 +660,9 @@ function pollActiveTurn(): void {
   }
 
   if (shouldRunHeavyScan) {
-    const model = detectActiveModel() || activeTurn.model;
+    const model = detectActiveModel(tick.pageRoots) || activeTurn.model;
     const maxContextTokens = resolveMaxContextTokens(model);
-    const { estContextTokens, turnCount } = measureConversationContext();
+    const { estContextTokens, turnCount } = measureConversationContext(tick);
     const contextPercent = computeContextPercent(estContextTokens, maxContextTokens);
 
     updateState({
@@ -593,7 +699,7 @@ function pollActiveTurn(): void {
   const timedOut = now - activeTurn.submittedAt >= MAX_TURN_TIMEOUT_MS;
 
   if (stopSettled || grewWithoutStop || rateLimitSettled || timedOut) {
-    finalizeActiveTurn(now);
+    finalizeActiveTurn(now, tick);
   }
 }
 
@@ -662,12 +768,13 @@ export function noteGeTurnSubmitted(): void {
     finalizeActiveTurn(Date.now());
   }
 
+  const tick = captureTickRoots();
   const now = Date.now();
-  const { accountId, accountLabel } = syncActiveAccount(false);
-  const model = detectActiveModel();
+  const { accountId, accountLabel } = syncActiveAccount(false, tick.pageRoots);
+  const model = detectActiveModel(tick.pageRoots);
   const { sessionId } = extractSessionIdFromLocation();
-  const estInTokens = measureDraftInputTokens();
-  const summary = getLatestAssistantSummarySnapshot();
+  const estInTokens = measureDraftInputTokens(tick.pageRoots);
+  const summary = getLatestAssistantSummarySnapshot(tick);
 
   const drainedTools = pendingToolEvents.splice(0);
   const toolNames: string[] = [];
@@ -692,7 +799,7 @@ export function noteGeTurnSubmitted(): void {
     firstTokenAt: null,
     lastGrowthAt: now,
     peakNewChars: 0,
-    sawStopButton: isStopButtonPresent(),
+    sawStopButton: isStopButtonPresent(tick.pageRoots),
     stopClearedAt: null,
     toolCalls: drainedTools.length,
     toolErrors,
