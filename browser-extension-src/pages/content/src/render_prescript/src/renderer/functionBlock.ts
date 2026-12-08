@@ -1,6 +1,6 @@
 import { CONFIG } from '../core/config';
 import { containsFunctionCalls, extractLanguageTag } from '../parser/index';
-import { safelySetContent } from '../utils/index';
+import { safelySetContent, scheduleWork } from '../utils/index';
 import {
   addRawXmlToggle,
   addExecuteButton,
@@ -54,7 +54,13 @@ import {
   observeGeminiBusinessBlock,
 } from '../provenance/geminiBusinessTurnGate';
 import { ensureRendererStylesInRoot } from './styles';
-import { ToolExecBarrierScheduler } from './execScheduler';
+import { ToolExecBarrierScheduler, deriveToolResourceKey } from './execScheduler';
+import {
+  bgSetTimeout,
+  ensureTabBackgroundKeepalive,
+  releaseTabBackgroundKeepalive,
+  withBackgroundTaskLock,
+} from '../../../utils/bgTimer';
 import {
   isGeminiBusinessHost,
   isInsideGeminiBusinessUserMessage,
@@ -162,12 +168,19 @@ const STREAMING_DEBOUNCE_MS = 16; // ~60fps for smooth updates
 const MAX_AUTO_EXECUTE_ATTEMPTS = 3;
 const CACHE_TTL = 1000; // 1 second cache TTL
 
-// Parallel read / serialized write barrier auto-execution scheduler.
-// Consecutive read-only calls run concurrently (up to 10 in parallel), while
-// mutating/exec calls act as strict barriers that wait for prior calls to
-// settle and run exclusively. __mcpExecPending lets the automation service
-// hold its coalesced submit until the entire scheduler drains.
+// Parallel read / keyed resource barrier auto-execution scheduler.
+// Consecutive read-only calls run concurrently (up to 10 in parallel); mutating calls
+// targeting distinct keyed resources (e.g. `browser:101` vs `browser:102`, `terminal:a`
+// vs `terminal:b`) execute in parallel while sharing a key serializes strictly; unkeyed
+// mutating/exec calls act as strict global barriers. __mcpExecPending lets the automation
+// service hold its coalesced submit until the entire scheduler drains.
 const execScheduler = new ToolExecBarrierScheduler();
+let autoExecKeepaliveAcquired = false;
+const ensureAutoExecKeepalive = (): void => {
+  if (autoExecKeepaliveAcquired) return;
+  autoExecKeepaliveAcquired = true;
+  ensureTabBackgroundKeepalive();
+};
 const scheduledAutoExecBlocks = new Set<string>();
 const scheduledAutoExecTimers = new Map<
   string,
@@ -237,12 +250,17 @@ const waitForSettled = (blockEl: HTMLElement): Promise<void> =>
 
     let finished = false;
     let observer: MutationObserver | null = null;
+    let cancelPoll: (() => void) | null = null;
+    let cancelHardTimeout: (() => void) | null = null;
     const start = Date.now();
 
     const finish = (): void => {
       if (finished) return;
       finished = true;
-      clearInterval(poll);
+      cancelPoll?.();
+      cancelPoll = null;
+      cancelHardTimeout?.();
+      cancelHardTimeout = null;
       observer?.disconnect();
       resolve();
     };
@@ -254,14 +272,28 @@ const waitForSettled = (blockEl: HTMLElement): Promise<void> =>
       observer.observe(blockEl, { attributes: true, attributeFilter: ['class'] });
     }
 
-    const poll = window.setInterval(() => {
-      if (
-        isSettled() ||
-        Date.now() - start > 35000 // mcp-client tool timeout is 30s; resolve anyway past that
-      ) {
-        finish();
-      }
-    }, 250);
+    const schedulePoll = (): void => {
+      if (finished) return;
+      cancelPoll = bgSetTimeout(() => {
+        cancelPoll = null;
+        if (finished) return;
+        if (
+          isSettled() ||
+          Date.now() - start > 35000 // mcp-client tool timeout is 30s; resolve anyway past that
+        ) {
+          finish();
+          return;
+        }
+        schedulePoll();
+      }, 250);
+    };
+    schedulePoll();
+
+    // Background-safe hard fallback timer so hidden tabs never wedge the scheduler queue.
+    cancelHardTimeout = bgSetTimeout(() => {
+      cancelHardTimeout = null;
+      finish();
+    }, 35000);
   });
 
 // Performance optimizations: Pre-compiled regex patterns
@@ -304,8 +336,8 @@ interface ScrollHandler {
 const contentParsingCache = new WeakMap<HTMLElement, ContentCache>();
 const elementQueryCache = new WeakMap<HTMLElement, CachedElements>();
 const pendingDOMUpdates = new Map<string, (() => void)[]>();
-const streamingDebouncers = new Map<string, number>();
-const activeTimeouts = new Map<string, number>();
+const streamingDebouncers = new Map<string, () => void>();
+const activeTimeouts = new Map<string, () => void>();
 
 // RAF scheduling
 let rafScheduled = false;
@@ -590,7 +622,8 @@ export const getToolRiskTier = (
     functionName === 'repo_worktree_manage' ||
     functionName === 'terminal_open' ||
     functionName === 'terminal_run' ||
-    functionName === 'terminal_send_input'
+    functionName === 'terminal_send_input' ||
+    functionName === 'browser_parallel_run'
   ) {
     return { tier: 'exec', label: 'WRITE / EXEC' };
   }
@@ -1407,7 +1440,7 @@ const PerformanceUtils = {
 
     if (!rafScheduled) {
       rafScheduled = true;
-      requestAnimationFrame(() => {
+      scheduleWork(() => {
         pendingDOMUpdates.forEach(operations => {
           operations.forEach(op => op());
         });
@@ -1420,35 +1453,34 @@ const PerformanceUtils = {
   batchStreamingUpdate: (paramId: string, operation: () => void): void => {
     const existing = streamingDebouncers.get(paramId);
     if (existing) {
-      clearTimeout(existing);
+      existing();
+      streamingDebouncers.delete(paramId);
     }
 
-    streamingDebouncers.set(
-      paramId,
-      window.setTimeout(() => {
-        requestAnimationFrame(() => {
-          operation();
-          streamingDebouncers.delete(paramId);
-        });
-      }, STREAMING_DEBOUNCE_MS),
-    );
+    const cancel = bgSetTimeout(() => {
+      streamingDebouncers.delete(paramId);
+      scheduleWork(() => {
+        operation();
+      });
+    }, STREAMING_DEBOUNCE_MS);
+    streamingDebouncers.set(paramId, cancel);
   },
 
   cleanupTimeout: (key: string): void => {
-    const timeoutId = activeTimeouts.get(key);
-    if (timeoutId) {
-      clearTimeout(timeoutId);
+    const cancel = activeTimeouts.get(key);
+    if (cancel) {
+      cancel();
       activeTimeouts.delete(key);
     }
   },
 
   setManagedTimeout: (key: string, callback: () => void, delay: number): void => {
     PerformanceUtils.cleanupTimeout(key);
-    const timeoutId = window.setTimeout(() => {
-      callback();
+    const cancel = bgSetTimeout(() => {
       activeTimeouts.delete(key);
+      callback();
     }, delay);
-    activeTimeouts.set(key, timeoutId);
+    activeTimeouts.set(key, cancel);
   },
 };
 
@@ -2213,6 +2245,8 @@ const AutoExecutionUtils = {
 
       logger.debug(`Using delay of ${effectiveDelayMs}ms (profile=${effectiveProfile}) for block ${blockId}`);
 
+      ensureAutoExecKeepalive();
+
       const timeoutKey = `auto-exec-${blockId}-${attempts}`;
       markAutoExecScheduled(blockId);
       scheduledAutoExecTimers.set(blockId, {
@@ -2301,50 +2335,62 @@ const AutoExecutionUtils = {
           const executeButton = currentBlock.querySelector<HTMLButtonElement>('.execute-button');
           if (executeButton) {
             const readOnly = isToolReadOnly(functionDetails.functionName);
+            const extractedParams =
+              functionDetails && typeof functionDetails.params === 'object' && functionDetails.params !== null
+                ? (functionDetails.params as Record<string, unknown>)
+                : undefined;
+            const resourceKey = deriveToolResourceKey(
+              functionDetails.functionName,
+              extractedParams,
+              typeof functionDetails.callId === 'string' ? functionDetails.callId : undefined,
+            );
+            ensureAutoExecKeepalive();
             logger.debug(
-              `Auto-execute: Enqueuing function ${functionDetails.functionName} (readOnly=${readOnly})`,
+              `Auto-execute: Enqueuing function ${functionDetails.functionName} (readOnly=${readOnly}, resourceKey=${resourceKey ?? 'global'})`,
             );
             const blockToSettle = currentBlock;
             (window as any).__mcpExecPending = ((window as any).__mcpExecPending || 0) + 1;
             void execScheduler
               .enqueue({
                 readOnly,
-                task: async () => {
-                  try {
-                    let activeBlock: HTMLDivElement | null = blockToSettle;
-                    if (isGeminiHost() && !activeBlock.isConnected) {
-                      activeBlock = AutoExecutionUtils.findReplacementBlock(functionDetails);
-                    }
-                    // Re-check immediately before the queued click: a delayed batch, a settings
-                    // change, Disable All, navigation or a remount may have invalidated it.
-                    if (!activeBlock || !canAutoExecuteNow(activeBlock, functionDetails)) {
-                      logger.debug(`Auto-execute: eligibility changed in queue for block ${blockId}; skipping click`);
-                      releaseGeminiAutomaticInvocation(functionDetails.geminiInvocationId);
-                      return;
-                    }
-                    telemetry('auto_execute');
-                    const queuedButton = activeBlock.querySelector<HTMLButtonElement>('.execute-button');
-                    if (!queuedButton) {
-                      logger.debug(`Auto-execute: execute button disappeared in queue for block ${blockId}; skipping`);
-                      releaseGeminiAutomaticInvocation(functionDetails.geminiInvocationId);
-                      return;
-                    }
-                    if (functionDetails.invocationId) {
-                      queuedButton.setAttribute('data-mcp-invocation-id', functionDetails.invocationId);
-                    }
-                    if (functionDetails.geminiInvocationId) {
-                      queuedButton.setAttribute('data-mcp-gemini-invocation-id', functionDetails.geminiInvocationId);
-                    }
+                resourceKey,
+                task: async () =>
+                  withBackgroundTaskLock('mcp-tool-exec', async () => {
                     try {
-                      queuedButton.click();
-                    } finally {
-                      queuedButton.removeAttribute('data-mcp-gemini-invocation-id');
+                      let activeBlock: HTMLDivElement | null = blockToSettle;
+                      if (isGeminiHost() && !activeBlock.isConnected) {
+                        activeBlock = AutoExecutionUtils.findReplacementBlock(functionDetails);
+                      }
+                      // Re-check immediately before the queued click: a delayed batch, a settings
+                      // change, Disable All, navigation or a remount may have invalidated it.
+                      if (!activeBlock || !canAutoExecuteNow(activeBlock, functionDetails)) {
+                        logger.debug(`Auto-execute: eligibility changed in queue for block ${blockId}; skipping click`);
+                        releaseGeminiAutomaticInvocation(functionDetails.geminiInvocationId);
+                        return;
+                      }
+                      telemetry('auto_execute');
+                      const queuedButton = activeBlock.querySelector<HTMLButtonElement>('.execute-button');
+                      if (!queuedButton) {
+                        logger.debug(`Auto-execute: execute button disappeared in queue for block ${blockId}; skipping`);
+                        releaseGeminiAutomaticInvocation(functionDetails.geminiInvocationId);
+                        return;
+                      }
+                      if (functionDetails.invocationId) {
+                        queuedButton.setAttribute('data-mcp-invocation-id', functionDetails.invocationId);
+                      }
+                      if (functionDetails.geminiInvocationId) {
+                        queuedButton.setAttribute('data-mcp-gemini-invocation-id', functionDetails.geminiInvocationId);
+                      }
+                      try {
+                        queuedButton.click();
+                      } finally {
+                        queuedButton.removeAttribute('data-mcp-gemini-invocation-id');
+                      }
+                      await waitForSettled(activeBlock);
+                    } catch (e) {
+                      logger.error('Auto-execute scheduler error:', e);
                     }
-                    await waitForSettled(activeBlock);
-                  } catch (e) {
-                    logger.error('Auto-execute scheduler error:', e);
-                  }
-                },
+                  }),
               })
               .catch(e => {
                 logger.error('Auto-execute scheduler rejection:', e);
@@ -3568,11 +3614,17 @@ export const performanceCleanup = {
     renderedFunctionBlocks.clear();
     pendingDOMUpdates.clear();
     pendingGeminiDeferredCards.clear();
-    activeTimeouts.forEach(timeoutId => clearTimeout(timeoutId));
+    streamingDebouncers.forEach(cancel => cancel());
+    streamingDebouncers.clear();
+    activeTimeouts.forEach(cancel => cancel());
     activeTimeouts.clear();
     scheduledAutoExecTimers.clear();
     scheduledAutoExecBlocks.clear();
     syncAutoExecScheduledCount();
+    if (autoExecKeepaliveAcquired) {
+      autoExecKeepaliveAcquired = false;
+      releaseTabBackgroundKeepalive();
+    }
   },
 
   clearBlockCache: (blockId: string): void => {
@@ -3583,9 +3635,9 @@ export const performanceCleanup = {
 
     const timeoutKeysToClean = Array.from(activeTimeouts.keys()).filter(key => key.includes(blockId));
     timeoutKeysToClean.forEach(key => {
-      const timeoutId = activeTimeouts.get(key);
-      if (timeoutId) {
-        clearTimeout(timeoutId);
+      const cancel = activeTimeouts.get(key);
+      if (cancel) {
+        cancel();
         activeTimeouts.delete(key);
       }
     });

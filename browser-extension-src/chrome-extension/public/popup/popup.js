@@ -73,6 +73,8 @@
   const STORAGE_KEY_AUTOMATION_PROFILE = 'mcp_automation_profile';
   const STORAGE_KEY_CHAT_LAYOUT_MODE = 'mcp_chat_layout_mode';
   const STORAGE_KEY_AI_CURSOR_MODE = 'mcp_ai_cursor_mode';
+  const STORAGE_KEY_BROWSER_BACKGROUND_MODE = 'mcp_browser_background_mode';
+  const STORAGE_KEY_SWARM_WINDOW_MODE = 'mcp_swarm_window_mode';
   const STORAGE_KEY_SWARM_STATE = 'mcp_ge_swarm_v1';
 
   const SPEED_ORDER = ['hyper', 'turbo', 'balanced', 'careful'];
@@ -97,6 +99,10 @@
     popupLayoutText: document.getElementById('popup-layout-text'),
     popupCursorPill: document.getElementById('popup-cursor-pill'),
     popupCursorText: document.getElementById('popup-cursor-text'),
+    popupBgBrowserPill: document.getElementById('popup-bg-browser-pill'),
+    popupBgBrowserText: document.getElementById('popup-bg-browser-text'),
+    popupWindowModePill: document.getElementById('popup-window-mode-pill'),
+    popupWindowModeText: document.getElementById('popup-window-mode-text'),
     popupSwarmPill: document.getElementById('popup-swarm-pill'),
     popupSwarmCount: document.getElementById('popup-swarm-count'),
     ctaIconOpen: document.getElementById('cta-icon-open'),
@@ -140,6 +146,8 @@
     automationProfile: 'hyper',
     chatLayoutMode: 'pro-wide',
     aiCursorMode: 'fast',
+    browserBackgroundMode: true,
+    swarmWindowMode: 'background-pool',
     swarmBrowserActive: 0,
     swarmCliActive: 0,
   };
@@ -169,6 +177,11 @@
   function normalizeAiCursorMode(value) {
     const raw = typeof value === 'string' ? value.trim().toLowerCase() : '';
     return CURSOR_ORDER.includes(raw) ? raw : 'fast';
+  }
+
+  function normalizeSwarmWindowMode(value) {
+    const raw = typeof value === 'string' ? value.trim().toLowerCase() : '';
+    return raw === 'collapsed-group' ? 'collapsed-group' : 'background-pool';
   }
 
   function formatPlatformShort(platform) {
@@ -252,6 +265,8 @@
       automationProfile: 'hyper',
       chatLayoutMode: 'pro-wide',
       aiCursorMode: 'fast',
+      browserBackgroundMode: true,
+      swarmWindowMode: 'background-pool',
     };
     try {
       if (!api?.storage?.local?.get) {
@@ -264,6 +279,8 @@
         STORAGE_KEY_AUTOMATION_PROFILE,
         STORAGE_KEY_CHAT_LAYOUT_MODE,
         STORAGE_KEY_AI_CURSOR_MODE,
+        STORAGE_KEY_BROWSER_BACKGROUND_MODE,
+        STORAGE_KEY_SWARM_WINDOW_MODE,
       ]);
       const usageSummary = summarizeUsageStore(data?.[STORAGE_KEY_USAGE]);
       return {
@@ -275,6 +292,8 @@
         automationProfile: normalizeAutomationProfile(data?.[STORAGE_KEY_AUTOMATION_PROFILE]),
         chatLayoutMode: normalizeChatLayoutMode(data?.[STORAGE_KEY_CHAT_LAYOUT_MODE]),
         aiCursorMode: normalizeAiCursorMode(data?.[STORAGE_KEY_AI_CURSOR_MODE]),
+        browserBackgroundMode: data?.[STORAGE_KEY_BROWSER_BACKGROUND_MODE] !== false,
+        swarmWindowMode: normalizeSwarmWindowMode(data?.[STORAGE_KEY_SWARM_WINDOW_MODE]),
       };
     } catch {
       return defaults;
@@ -541,7 +560,7 @@
       });
     }
 
-    // v0.8.0 Quick Pills: Speed (Hyper/Turbo/Balanced/Careful), Pro Chat Layout, AI Cursor, Swarm count
+    // v0.9.0 Quick Pills: Speed, Pro Chat Layout, AI Cursor, Zero-Focus BG Browser, Agent Window Mode, Swarm count
     if (els.popupSpeedPill && els.popupSpeedText) {
       const labelMap = { hyper: 'Hyper', turbo: 'Turbo', balanced: 'Balanced', careful: 'Careful' };
       const label = labelMap[state.automationProfile] || 'Hyper';
@@ -579,6 +598,24 @@
       els.popupCursorPill.title = t('popup.cursorTitle', { label });
     }
 
+    if (els.popupBgBrowserPill && els.popupBgBrowserText) {
+      const bgOn = state.browserBackgroundMode !== false;
+      els.popupBgBrowserText.textContent = bgOn ? t('popup.bgBrowserOn') : t('popup.bgBrowserOff');
+      els.popupBgBrowserPill.classList.toggle('is-done', bgOn);
+      els.popupBgBrowserPill.title = bgOn ? t('popup.bgBrowserTitleOn') : t('popup.bgBrowserTitleOff');
+    }
+
+    if (els.popupWindowModePill && els.popupWindowModeText) {
+      const isPool = state.swarmWindowMode !== 'collapsed-group';
+      els.popupWindowModeText.textContent = isPool
+        ? t('popup.windowModePoolShort')
+        : t('popup.windowModeGroupShort');
+      els.popupWindowModePill.classList.toggle('is-done', isPool);
+      els.popupWindowModePill.title = t('popup.windowModeTitle', {
+        label: isPool ? t('controls.windowModePool') : t('controls.windowModeGroup'),
+      });
+    }
+
     if (els.popupSwarmPill && els.popupSwarmCount) {
       const browserCount = state.swarmBrowserActive || 0;
       const cliCount = state.swarmCliActive || 0;
@@ -605,6 +642,8 @@
     state.automationProfile = prefs.automationProfile;
     state.chatLayoutMode = prefs.chatLayoutMode;
     state.aiCursorMode = prefs.aiCursorMode;
+    state.browserBackgroundMode = prefs.browserBackgroundMode;
+    state.swarmWindowMode = prefs.swarmWindowMode;
 
     activeTabId = await queryActiveTabId();
     const response = await sendToActiveTab({ type: 'mcp:popup-get-state' });
@@ -618,6 +657,8 @@
     state.automationProfile = prefs.automationProfile;
     state.chatLayoutMode = prefs.chatLayoutMode;
     state.aiCursorMode = prefs.aiCursorMode;
+    state.browserBackgroundMode = prefs.browserBackgroundMode;
+    state.swarmWindowMode = prefs.swarmWindowMode;
     render();
   }
 
@@ -650,6 +691,20 @@
     state.aiCursorMode = next;
     render();
     await saveLocalPreference(STORAGE_KEY_AI_CURSOR_MODE, next);
+  }
+
+  async function handleToggleBrowserBackgroundMode() {
+    const next = !(state.browserBackgroundMode !== false);
+    state.browserBackgroundMode = next;
+    render();
+    await saveLocalPreference(STORAGE_KEY_BROWSER_BACKGROUND_MODE, next);
+  }
+
+  async function handleCycleSwarmWindowMode() {
+    const next = state.swarmWindowMode === 'collapsed-group' ? 'background-pool' : 'collapsed-group';
+    state.swarmWindowMode = next;
+    render();
+    await saveLocalPreference(STORAGE_KEY_SWARM_WINDOW_MODE, next);
   }
 
   async function handleOpenGeminiSite(site) {
@@ -837,10 +892,10 @@
     try {
       const manifest = extApi?.runtime?.getManifest?.();
       const rawVer = manifest?.version ? String(manifest.version).trim().replace(/^v/i, '') : '';
-      const version = rawVer ? `v${rawVer}` : manifest?.version_name || 'v0.8.0';
+      const version = rawVer ? `v${rawVer}` : manifest?.version_name || 'v0.9.0';
       els.versionLabel.textContent = version;
     } catch {
-      els.versionLabel.textContent = 'v0.8.0';
+      els.versionLabel.textContent = 'v0.9.0';
     }
   }
 
@@ -853,6 +908,8 @@
   els.popupSpeedPill?.addEventListener('click', () => void handleCycleSpeedPreset());
   els.popupLayoutPill?.addEventListener('click', () => void handleCycleChatLayout());
   els.popupCursorPill?.addEventListener('click', () => void handleCycleAiCursor());
+  els.popupBgBrowserPill?.addEventListener('click', () => void handleToggleBrowserBackgroundMode());
+  els.popupWindowModePill?.addEventListener('click', () => void handleCycleSwarmWindowMode());
   els.popupSwarmPill?.addEventListener('click', () => void handleOpenDashboard('swarm'));
   els.modeOnClickBtn?.addEventListener('click', () => handleSetDisplayMode('on-click'));
   els.modeAlwaysBtn?.addEventListener('click', () => handleSetDisplayMode('always'));
@@ -889,6 +946,14 @@
       }
       if (changes[STORAGE_KEY_AI_CURSOR_MODE]) {
         state.aiCursorMode = normalizeAiCursorMode(changes[STORAGE_KEY_AI_CURSOR_MODE].newValue);
+        changed = true;
+      }
+      if (changes[STORAGE_KEY_BROWSER_BACKGROUND_MODE]) {
+        state.browserBackgroundMode = changes[STORAGE_KEY_BROWSER_BACKGROUND_MODE].newValue !== false;
+        changed = true;
+      }
+      if (changes[STORAGE_KEY_SWARM_WINDOW_MODE]) {
+        state.swarmWindowMode = normalizeSwarmWindowMode(changes[STORAGE_KEY_SWARM_WINDOW_MODE].newValue);
         changed = true;
       }
       if (changes[STORAGE_KEY_USAGE]) {

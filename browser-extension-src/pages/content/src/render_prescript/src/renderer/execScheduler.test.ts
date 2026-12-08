@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import {
   ToolExecBarrierScheduler,
   consumeSpeculative,
+  deriveToolResourceKey,
   getActiveCount,
   getPendingCount,
   speculateRead,
@@ -557,4 +558,317 @@ test('write barrier invalidates pre-write speculative entries and module-level h
   assert.equal(await consumed, 42);
   assert.equal(standaloneRuns, 1);
   assert.equal(consumeSpeculative(uniqueKey), null);
+});
+
+test('keyed writes on distinct resources (browser:101 vs browser:102, term:a vs term:b) run truly in parallel', async () => {
+  const scheduler = new ToolExecBarrierScheduler();
+  const g101 = createDeferred<string>();
+  const g102 = createDeferred<string>();
+  const gTermA = createDeferred<string>();
+  const gTermB = createDeferred<string>();
+  const started: string[] = [];
+  let maxObservedActive = 0;
+
+  const enqueueKeyed = (label: string, resourceKey: string, gate: Deferred<string>) =>
+    scheduler.enqueue({
+      readOnly: false,
+      resourceKey,
+      task: async () => {
+        started.push(label);
+        maxObservedActive = Math.max(maxObservedActive, scheduler.getActiveCount());
+        return gate.promise;
+      },
+    });
+
+  const p101 = enqueueKeyed('b101', 'browser:101', g101);
+  const p102 = enqueueKeyed('b102', 'browser:102', g102);
+  const pTermA = enqueueKeyed('termA', 'term:a', gTermA);
+  const pTermB = enqueueKeyed('termB', 'term:b', gTermB);
+
+  // All 4 distinct-resource writes must execute concurrently before any resolves.
+  assert.deepEqual(started, ['b101', 'b102', 'termA', 'termB']);
+  assert.equal(maxObservedActive, 4);
+  assert.equal(scheduler.getActiveCount(), 4);
+  assert.equal(scheduler.getPendingCount(), 0);
+
+  g102.resolve('ok-102');
+  gTermB.resolve('ok-termB');
+  g101.resolve('ok-101');
+  gTermA.resolve('ok-termA');
+
+  assert.deepEqual(await Promise.all([p101, p102, pTermA, pTermB]), [
+    'ok-101',
+    'ok-102',
+    'ok-termA',
+    'ok-termB',
+  ]);
+  assert.equal(scheduler.getActiveCount(), 0);
+  assert.equal(scheduler.getPendingCount(), 0);
+});
+
+test('two writes sharing browser:101 serialize strictly while browser:102 runs concurrently', async () => {
+  const scheduler = new ToolExecBarrierScheduler();
+  const events: string[] = [];
+  const g101a = createDeferred<string>();
+  const g101b = createDeferred<string>();
+  const g102a = createDeferred<string>();
+  const g102b = createDeferred<string>();
+
+  const runWrite = (label: string, resourceKey: string, gate: Deferred<string>) =>
+    scheduler.enqueue({
+      readOnly: false,
+      resourceKey,
+      task: async () => {
+        events.push(`start:${label}`);
+        const value = await gate.promise;
+        events.push(`end:${label}`);
+        return value;
+      },
+    });
+
+  const p101a = runWrite('101a', 'browser:101', g101a);
+  const p101b = runWrite('101b', 'browser:101', g101b);
+  const p102a = runWrite('102a', 'browser:102', g102a);
+  const p102b = runWrite('102b', 'browser:102', g102b);
+
+  // 101a and 102a start in parallel; 101b and 102b must wait on their own resource keys.
+  assert.deepEqual(events, ['start:101a', 'start:102a']);
+  assert.equal(scheduler.getActiveCount(), 2);
+  assert.equal(scheduler.getPendingCount(), 2);
+
+  // Finishing 102a starts 102b immediately even while 101a is still running.
+  g102a.resolve('r102a');
+  await flushMicrotasks();
+  assert.deepEqual(events, ['start:101a', 'start:102a', 'end:102a', 'start:102b']);
+  assert.equal(scheduler.getActiveCount(), 2);
+  assert.equal(scheduler.getPendingCount(), 1);
+
+  // Finishing 101a starts 101b.
+  g101a.resolve('r101a');
+  await flushMicrotasks();
+  assert.ok(events.indexOf('end:101a') < events.indexOf('start:101b'));
+  assert.equal(scheduler.getActiveCount(), 2);
+  assert.equal(scheduler.getPendingCount(), 0);
+
+  g101b.resolve('r101b');
+  g102b.resolve('r102b');
+  assert.deepEqual(await Promise.all([p101a, p101b, p102a, p102b]), ['r101a', 'r101b', 'r102a', 'r102b']);
+  assert.equal(scheduler.getActiveCount(), 0);
+  assert.equal(scheduler.getPendingCount(), 0);
+});
+
+test('keyed reads serialize around matching resourceKey writes while unrelated reads/writes run concurrently', async () => {
+  const scheduler = new ToolExecBarrierScheduler();
+  const events: string[] = [];
+  const gR1 = createDeferred<void>();
+  const gW1 = createDeferred<void>();
+  const gR2 = createDeferred<void>();
+  const gR102 = createDeferred<void>();
+  const gRUnkeyed = createDeferred<void>();
+
+  const run = (label: string, readOnly: boolean, resourceKey: string | undefined, gate: Deferred<void>) =>
+    scheduler.enqueue({
+      readOnly,
+      resourceKey,
+      task: async () => {
+        events.push(`start:${label}`);
+        await gate.promise;
+        events.push(`end:${label}`);
+      },
+    });
+
+  const pR1 = run('R1:101', true, 'browser:101', gR1);
+  const pW1 = run('W1:101', false, 'browser:101', gW1);
+  const pR2 = run('R2:101', true, 'browser:101', gR2);
+  const pR102 = run('R:102', true, 'browser:102', gR102);
+  const pRUnkeyed = run('R:global', true, undefined, gRUnkeyed);
+
+  // R1:101, R:102, and unkeyed R:global start concurrently; W1:101 and R2:101 wait for R1:101.
+  assert.deepEqual(events, ['start:R1:101', 'start:R:102', 'start:R:global']);
+  assert.equal(scheduler.getActiveCount(), 3);
+  assert.equal(scheduler.getPendingCount(), 2);
+
+  // Finishing R1:101 releases W1:101 immediately (even while R:102 and R:global are still active),
+  // while R2:101 still waits behind W1:101.
+  gR1.resolve();
+  await flushMicrotasks();
+  assert.ok(events.includes('start:W1:101'));
+  assert.ok(!events.includes('start:R2:101'));
+  assert.equal(scheduler.getActiveCount(), 3);
+  assert.equal(scheduler.getPendingCount(), 1);
+
+  // Finishing W1:101 releases R2:101.
+  gW1.resolve();
+  await flushMicrotasks();
+  assert.ok(events.indexOf('end:W1:101') < events.indexOf('start:R2:101'));
+  assert.equal(scheduler.getActiveCount(), 3);
+  assert.equal(scheduler.getPendingCount(), 0);
+
+  gR2.resolve();
+  gR102.resolve();
+  gRUnkeyed.resolve();
+  await Promise.all([pR1, pW1, pR2, pR102, pRUnkeyed]);
+  assert.equal(scheduler.getActiveCount(), 0);
+  assert.equal(scheduler.getPendingCount(), 0);
+});
+
+test('unkeyed global write barrier waits for keyed writes and blocks subsequent keyed writes until done', async () => {
+  const scheduler = new ToolExecBarrierScheduler();
+  const events: string[] = [];
+  const g101 = createDeferred<void>();
+  const g102 = createDeferred<void>();
+  const gGlobal = createDeferred<void>();
+  const g103 = createDeferred<void>();
+  const g104 = createDeferred<void>();
+
+  let activeDuringGlobal = 0;
+
+  const p101 = scheduler.enqueue({
+    readOnly: false,
+    resourceKey: 'browser:101',
+    task: async () => {
+      events.push('start:101');
+      await g101.promise;
+      events.push('end:101');
+    },
+  });
+  const p102 = scheduler.enqueue({
+    readOnly: false,
+    resourceKey: 'browser:102',
+    task: async () => {
+      events.push('start:102');
+      await g102.promise;
+      events.push('end:102');
+    },
+  });
+  const pGlobal = scheduler.enqueue({
+    readOnly: false,
+    task: async () => {
+      events.push('start:global');
+      activeDuringGlobal = scheduler.getActiveCount();
+      await gGlobal.promise;
+      events.push('end:global');
+    },
+  });
+  const p103 = scheduler.enqueue({
+    readOnly: false,
+    resourceKey: 'browser:103',
+    task: async () => {
+      events.push('start:103');
+      await g103.promise;
+      events.push('end:103');
+    },
+  });
+  const p104 = scheduler.enqueue({
+    readOnly: false,
+    resourceKey: 'browser:104',
+    task: async () => {
+      events.push('start:104');
+      await g104.promise;
+      events.push('end:104');
+    },
+  });
+
+  // 101 and 102 run concurrently; global barrier + 103 + 104 must wait.
+  assert.deepEqual(events, ['start:101', 'start:102']);
+  assert.equal(scheduler.getActiveCount(), 2);
+  assert.equal(scheduler.getPendingCount(), 3);
+
+  g101.resolve();
+  await flushMicrotasks();
+  assert.ok(!events.includes('start:global'));
+  assert.ok(!events.includes('start:103'));
+
+  g102.resolve();
+  await flushMicrotasks();
+  assert.ok(events.includes('start:global'));
+  assert.equal(activeDuringGlobal, 1);
+  assert.ok(!events.includes('start:103'));
+  assert.ok(!events.includes('start:104'));
+
+  // Releasing global barrier launches 103 and 104 concurrently.
+  gGlobal.resolve();
+  await flushMicrotasks();
+  assert.ok(events.includes('start:103'));
+  assert.ok(events.includes('start:104'));
+  assert.equal(scheduler.getActiveCount(), 2);
+  assert.equal(scheduler.getPendingCount(), 0);
+
+  g103.resolve();
+  g104.resolve();
+  await Promise.all([p101, p102, pGlobal, p103, p104]);
+  assert.equal(scheduler.getActiveCount(), 0);
+  assert.equal(scheduler.getPendingCount(), 0);
+});
+
+test('keyed write error resilience: async rejection and sync throw release resourceKey cleanly', async () => {
+  const scheduler = new ToolExecBarrierScheduler();
+
+  const pSyncThrow = scheduler.enqueue({
+    readOnly: false,
+    resourceKey: 'browser:101',
+    task: () => {
+      throw new Error('sync-keyed-boom');
+    },
+  });
+  const pAsyncFail = scheduler.enqueue({
+    readOnly: false,
+    resourceKey: 'browser:101',
+    task: async () => {
+      throw new Error('async-keyed-boom');
+    },
+  });
+  const pRecover = scheduler.enqueue({
+    readOnly: false,
+    resourceKey: 'browser:101',
+    task: async () => 'recovered-101',
+  });
+
+  await assert.rejects(pSyncThrow, /sync-keyed-boom/);
+  await assert.rejects(pAsyncFail, /async-keyed-boom/);
+  assert.equal(await pRecover, 'recovered-101');
+  assert.equal(scheduler.getActiveCount(), 0);
+  assert.equal(scheduler.getPendingCount(), 0);
+});
+
+test('deriveToolResourceKey maps browser, terminal, swarm, and workspace tools accurately', () => {
+  // Browser tab-scoped mutating tools
+  assert.equal(deriveToolResourceKey('browser_interact_tab', { tabId: 101 }), 'browser:101');
+  assert.equal(deriveToolResourceKey('browser_navigate', { tabId: 102, url: 'https://example.com' }), 'browser:102');
+  assert.equal(deriveToolResourceKey('browser_focus_tab', { tabId: '303' }), 'browser:303');
+  assert.equal(deriveToolResourceKey('browser_close_tab', { tabId: 0 }), 'browser:0');
+  assert.equal(deriveToolResourceKey('browser_navigate', { tabId: 'not-a-number' }), undefined);
+  assert.equal(deriveToolResourceKey('browser_navigate', {}), undefined);
+
+  // Browser tab-scoped read tools share the tab key so reads wait on writes to the same tab
+  assert.equal(deriveToolResourceKey('browser_read_tab', { tabId: 101 }), 'browser:101');
+  assert.equal(deriveToolResourceKey('browser_snapshot_tab', { tabId: 101 }), 'browser:101');
+
+  // Parallel browser pool tools get distinct keys so multi-tab opens / parallel runs run concurrently
+  assert.equal(deriveToolResourceKey('browser_open_tab', { url: 'https://a.com' }, 'call-1'), 'browser:pool:call-1');
+  assert.equal(deriveToolResourceKey('browser_parallel_run', { tasks: [] }, 'call-2'), 'browser:pool:call-2');
+  const openAutoA = deriveToolResourceKey('browser_open_tab', { url: 'https://a.com' });
+  const openAutoB = deriveToolResourceKey('browser_open_tab', { url: 'https://b.com' });
+  assert.ok(openAutoA && openAutoA.startsWith('browser:pool:'));
+  assert.ok(openAutoB && openAutoB.startsWith('browser:pool:'));
+  assert.notEqual(openAutoA, openAutoB);
+
+  // Terminal-scoped tools
+  assert.equal(deriveToolResourceKey('terminal_run', { terminalId: 'term-1', command: 'ls' }), 'terminal:term-1');
+  assert.equal(deriveToolResourceKey('terminal_send_input', { terminalId: 'term-2', text: 'y\n' }), 'terminal:term-2');
+  assert.equal(deriveToolResourceKey('terminal_close', { terminalId: 'term-3' }), 'terminal:term-3');
+  assert.equal(deriveToolResourceKey('terminal_read_output', { terminalId: 'term-1' }), 'terminal:term-1');
+  assert.equal(deriveToolResourceKey('terminal_run', { command: 'ls' }), undefined);
+
+  // Swarm tools
+  assert.equal(deriveToolResourceKey('swarm_spawn_workers', {}), 'swarm:swarm_spawn_workers');
+  assert.equal(deriveToolResourceKey('swarm_post', { text: 'hi' }), 'swarm:swarm_post');
+  assert.equal(deriveToolResourceKey('swarm_cli_spawn', {}), 'swarm:swarm_cli_spawn');
+
+  // Workspace file edits and unknown tools remain global barriers (undefined)
+  assert.equal(deriveToolResourceKey('repo_write_file', { path: 'a.ts' }), undefined);
+  assert.equal(deriveToolResourceKey('repo_patch_file', { path: 'a.ts' }), undefined);
+  assert.equal(deriveToolResourceKey('repo_delete', { path: 'a.ts' }), undefined);
+  assert.equal(deriveToolResourceKey('repo_run_command', { command: 'npm test' }), undefined);
+  assert.equal(deriveToolResourceKey('', {}), undefined);
 });

@@ -41,6 +41,7 @@ import {
   getSwarmDashboardState,
   stopAllSwarmWorkers,
   focusSwarmWorkerByName,
+  openSwarmWorkerChatByName,
   closeSwarmWorkerByName,
 } from './swarm-tools';
 
@@ -69,6 +70,8 @@ import { createLogger } from '@extension/shared/lib/logger';
 const logger = createLogger('BACKGROUND');
 const api: any = (globalThis as any).browser ?? (globalThis as any).chrome;
 const SWARM_KEEPALIVE_PORT_NAME = 'mcp-swarm-worker-keepalive';
+const TAB_BG_KEEPALIVE_PORT_NAME = 'mcp-tab-bg-keepalive';
+const MAX_BG_DELAY_MS = 60_000;
 type RuntimeMessageSender = Parameters<typeof handleContentReady>[0];
 
 const DEFAULT_SSE_URL = 'http://localhost:3006/sse';
@@ -1222,11 +1225,99 @@ logger.debug("Edit 'chrome-extension/src/background/index.ts' and save to reload
 initCaptureFlow();
 initSwarmTools({ createWorktree: createHubAutoWorktree });
 
-// Keep-alive port channel for active Swarm worker tabs so Chromium/Firefox do not suspend or
-// deeply throttle background worker tabs while they are executing or streaming responses.
+// Keep-alive port channels:
+// 1. `mcp-swarm-worker-keepalive`: legacy Swarm worker keep-alive pings.
+// 2. `mcp-tab-bg-keepalive`: v0.9.0 Unthrottled Background Tab Timer & Keep-Alive Service
+//    so hidden Gemini tabs execute MCP delays without Chromium/Firefox 1000ms timer throttling.
 const swarmKeepalivePorts = new Set<any>();
+const tabBgKeepalivePorts = new Set<any>();
+
+export function attachTabBgKeepalivePort(port: any): { getPendingTimerCount: () => number } {
+  const pendingTimers = new Map<number | string, ReturnType<typeof setTimeout>>();
+  let disconnected = false;
+  tabBgKeepalivePorts.add(port);
+
+  const cleanup = () => {
+    if (disconnected) return;
+    disconnected = true;
+    for (const timer of pendingTimers.values()) {
+      clearTimeout(timer);
+    }
+    pendingTimers.clear();
+    tabBgKeepalivePorts.delete(port);
+  };
+
+  try {
+    port.onMessage?.addListener?.((msg: any) => {
+      if (disconnected || !msg || typeof msg !== 'object') return;
+      if (msg.type === 'mcp:bg-ping') {
+        try {
+          port.postMessage({ type: 'mcp:bg-pong', ts: Date.now() });
+        } catch {
+          cleanup();
+        }
+        return;
+      }
+
+      if (msg.type === 'mcp:bg-delay') {
+        const id = msg.id;
+        const validId =
+          (typeof id === 'number' && Number.isFinite(id)) || (typeof id === 'string' && id.length > 0);
+        if (!validId) return;
+
+        const existing = pendingTimers.get(id);
+        if (existing !== undefined) {
+          clearTimeout(existing);
+          pendingTimers.delete(id);
+        }
+
+        const rawMs = Number(msg.ms);
+        const clampedMs = Number.isFinite(rawMs)
+          ? Math.max(0, Math.min(MAX_BG_DELAY_MS, Math.floor(rawMs)))
+          : 0;
+
+        const timer = setTimeout(() => {
+          pendingTimers.delete(id);
+          if (disconnected) return;
+          try {
+            port.postMessage({ type: 'mcp:bg-delay-fire', id });
+          } catch {
+            cleanup();
+          }
+        }, clampedMs);
+        pendingTimers.set(id, timer);
+        return;
+      }
+
+      if (msg.type === 'mcp:bg-delay-cancel') {
+        const id = msg.id;
+        const existing = pendingTimers.get(id);
+        if (existing !== undefined) {
+          clearTimeout(existing);
+          pendingTimers.delete(id);
+        }
+      }
+    });
+
+    port.onDisconnect?.addListener?.(() => {
+      cleanup();
+    });
+  } catch {
+    cleanup();
+  }
+
+  return {
+    getPendingTimerCount: () => pendingTimers.size,
+  };
+}
+
 api?.runtime?.onConnect?.addListener?.((port: any) => {
-  if (!port || port.name !== SWARM_KEEPALIVE_PORT_NAME) return;
+  if (!port) return;
+  if (port.name === TAB_BG_KEEPALIVE_PORT_NAME) {
+    attachTabBgKeepalivePort(port);
+    return;
+  }
+  if (port.name !== SWARM_KEEPALIVE_PORT_NAME) return;
   swarmKeepalivePorts.add(port);
   try {
     port.onMessage?.addListener?.((msg: any) => {
@@ -1501,6 +1592,8 @@ api?.runtime?.onMessage?.addListener?.((message: any, sender: RuntimeMessageSend
         text: body.text,
         isDone: body.isDone,
         error: body.error,
+        ...(typeof body.selectedModel === 'string' ? { selectedModel: body.selectedModel } : {}),
+        ...(typeof body.chatUrl === 'string' ? { chatUrl: body.chatUrl } : {}),
       },
       sender,
     )
@@ -1531,6 +1624,14 @@ api?.runtime?.onMessage?.addListener?.((message: any, sender: RuntimeMessageSend
     return true;
   }
 
+  if (message.type === 'mcp:swarm-open-chat') {
+    const workerName = message.name ?? message.payload?.name ?? '';
+    openSwarmWorkerChatByName(String(workerName))
+      .then(result => sendResponse(result))
+      .catch(e => sendResponse({ ok: false, error: e instanceof Error ? e.message : String(e) }));
+    return true;
+  }
+
   if (message.type === 'mcp:swarm-close-worker') {
     const workerName = message.name ?? message.payload?.name;
     const closeAll = Boolean(message.all ?? message.payload?.all);
@@ -1543,10 +1644,32 @@ api?.runtime?.onMessage?.addListener?.((message: any, sender: RuntimeMessageSend
   if (message.type === 'mcp:swarm-spawn-tabs') {
     (async () => {
       const body = message.payload && typeof message.payload === 'object' ? message.payload : message;
+      const defaultBatchModel =
+        typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined;
+      const normalizedWorkers = Array.isArray(body.workers)
+        ? body.workers.map((w: any) => {
+            if (!w || typeof w !== 'object') return w;
+            const workerModel =
+              typeof w.model === 'string' && w.model.trim() ? w.model.trim() : defaultBatchModel;
+            return {
+              name: w.name,
+              role: w.role,
+              brief: w.brief,
+              ...(workerModel ? { model: workerModel } : {}),
+              ...(typeof w.site === 'string' && w.site.trim() ? { site: w.site.trim() } : {}),
+              ...(typeof w.worktreePath === 'string' && w.worktreePath.trim()
+                ? { worktreePath: w.worktreePath.trim() }
+                : {}),
+            };
+          })
+        : body.workers;
       const toolRes = await executeSwarmTool(
         'swarm_spawn_workers',
         {
-          workers: body.workers,
+          workers: normalizedWorkers,
+          ...(typeof body.windowMode === 'string' && body.windowMode.trim()
+            ? { windowMode: body.windowMode.trim() }
+            : {}),
           ...(body.dedicatedWindow !== undefined ? { dedicatedWindow: Boolean(body.dedicatedWindow) } : {}),
           ...(body.autoWorktree !== undefined ? { autoWorktree: Boolean(body.autoWorktree) } : {}),
           ...(typeof body.repoPath === 'string' && body.repoPath.trim() ? { repoPath: body.repoPath.trim() } : {}),

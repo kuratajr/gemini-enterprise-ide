@@ -47,6 +47,7 @@ import {
 } from '../render_prescript/src/provenance/aistudioTurnGate';
 import { createLogger } from '@extension/shared/lib/logger';
 import { recordMcpLatencyMetric } from './geTelemetry';
+import { bgDelay, bgSetTimeout, withBackgroundTaskLock } from '../utils/bgTimer';
 
 // Store references for accessing state outside React components
 
@@ -230,7 +231,7 @@ export class AutomationService {
   private chipCaptureListener: ((event: Event) => void) | null = null;
   // Coalesced auto-submit: one message can produce N tool results (multi-call).
   // We submit ONCE after the whole batch settles instead of once per result.
-  private pendingSubmitTimer: number | null = null;
+  private pendingSubmitTimer: (() => void) | null = null;
   private submitDeferStart = 0;
   private submitBatchGeneration = 0;
   private pendingInserts = new Set<ToolExecutionCompleteDetail>();
@@ -1159,7 +1160,7 @@ export class AutomationService {
 
     if (delay > 0) {
       logger.debug(`Auto Execute: Waiting ${delay} seconds before execution`);
-      await new Promise(resolve => setTimeout(resolve, delay * 1000));
+      await bgDelay(delay * 1000);
     }
 
     logger.debug('[AutomationService] Auto Execute: Tool execution completed', {
@@ -1190,12 +1191,13 @@ export class AutomationService {
     this.activeEffects.set(detail, 'insert');
     const insertStartedAt = nowMs();
     try {
+      return await withBackgroundTaskLock('mcp-auto-submit', async () => {
     const preferences = await storeRefs.getUserPreferences?.();
     const delay = preferences?.autoInsertDelay || 0;
 
     if (delay > 0) {
       logger.debug(`Auto Insert: Waiting ${delay} seconds before insertion`);
-      await new Promise(resolve => setTimeout(resolve, delay * 1000));
+      await bgDelay(delay * 1000);
     }
 
     // Revalidate after the delay: the turn may have gone, the tool disabled, or the chat changed.
@@ -1273,16 +1275,18 @@ export class AutomationService {
             // Optionally insert confirmation text if provided
             if (detail.confirmationText && insertText) {
               logger.debug('[AutomationService] Inserting file confirmation text');
-              // Small delay to ensure file attachment is processed
-              setTimeout(async () => {
-                try {
-                  const currentPreferences = await this.getAutomationState();
-                  if (!currentPreferences?.autoInsert) return;
-                  if (!(await this.isEffectContextValid(detail, 'insert'))) return;
-                  await insertText(detail.confirmationText!, { source: 'tool-result' });
-                } catch (error) {
-                  logger.error('[AutomationService] Error inserting confirmation text:', error);
-                }
+              // Small delay to ensure file attachment is processed (background-safe)
+              bgSetTimeout(() => {
+                void withBackgroundTaskLock('mcp-auto-submit', async () => {
+                  try {
+                    const currentPreferences = await this.getAutomationState();
+                    if (!currentPreferences?.autoInsert) return;
+                    if (!(await this.isEffectContextValid(detail, 'insert'))) return;
+                    await insertText(detail.confirmationText!, { source: 'tool-result' });
+                  } catch (error) {
+                    logger.error('[AutomationService] Error inserting confirmation text:', error);
+                  }
+                });
               }, 100);
             }
             
@@ -1376,6 +1380,7 @@ export class AutomationService {
       logger.error('[AutomationService] Error during auto insert:', error);
       return false;
     }
+      });
     } finally {
       this.activeEffects.delete(detail);
     }
@@ -1402,7 +1407,7 @@ export class AutomationService {
       this.submitBatchGeneration++;
     }
     if (this.pendingSubmitTimer !== null) {
-      window.clearTimeout(this.pendingSubmitTimer);
+      this.pendingSubmitTimer();
       this.pendingSubmitTimer = null;
     }
     this.submitDeferStart = 0;
@@ -1617,14 +1622,15 @@ export class AutomationService {
   ): void {
     if (generation !== this.submitBatchGeneration) return;
     if (this.pendingSubmitTimer !== null) {
-      window.clearTimeout(this.pendingSubmitTimer);
+      this.pendingSubmitTimer();
+      this.pendingSubmitTimer = null;
     }
     const windowState = typeof window !== 'undefined' ? (window as any).__mcpAutomationState : undefined;
     const delayMs = computeRescheduleCheckDelayMs(
       autoSubmitDelay ?? windowState?.autoSubmitDelay,
       automationProfile ?? windowState?.automationProfile,
     );
-    this.pendingSubmitTimer = window.setTimeout(() => {
+    this.pendingSubmitTimer = bgSetTimeout(() => {
       void this.runCoalescedSubmitCheck(detail, generation);
     }, delayMs);
   }
@@ -1633,46 +1639,48 @@ export class AutomationService {
     if (generation !== this.submitBatchGeneration) return;
     this.pendingSubmitTimer = null;
 
-    const currentPreferences = await this.getAutomationState();
-    if (generation !== this.submitBatchGeneration) return;
-    if (!currentPreferences?.autoSubmit) {
-      logger.debug('[AutomationService] Auto submit cancelled: setting was turned off');
-      this.resetCoalescedSubmitState(true);
-      return;
-    }
-    if (!(await this.isEffectContextValid(detail, 'submit'))) {
-      if (generation === this.submitBatchGeneration) {
-        logger.debug('[AutomationService] Auto submit cancelled: context is no longer current');
+    await withBackgroundTaskLock('mcp-auto-submit', async () => {
+      const currentPreferences = await this.getAutomationState();
+      if (generation !== this.submitBatchGeneration) return;
+      if (!currentPreferences?.autoSubmit) {
+        logger.debug('[AutomationService] Auto submit cancelled: setting was turned off');
         this.resetCoalescedSubmitState(true);
+        return;
       }
-      return;
-    }
-    if (generation !== this.submitBatchGeneration) return;
+      if (!(await this.isEffectContextValid(detail, 'submit'))) {
+        if (generation === this.submitBatchGeneration) {
+          logger.debug('[AutomationService] Auto submit cancelled: context is no longer current');
+          this.resetCoalescedSubmitState(true);
+        }
+        return;
+      }
+      if (generation !== this.submitBatchGeneration) return;
 
-    const adapterState = storeRefs.getCurrentAdapterState
-      ? await storeRefs.getCurrentAdapterState()
-      : null;
-    if (generation !== this.submitBatchGeneration) return;
-    if (this.checkAndHandleComposerChange(adapterState?.plugin, generation)) return;
+      const adapterState = storeRefs.getCurrentAdapterState
+        ? await storeRefs.getCurrentAdapterState()
+        : null;
+      if (generation !== this.submitBatchGeneration) return;
+      if (this.checkAndHandleComposerChange(adapterState?.plugin, generation)) return;
 
-    const busyState = this.getSubmitBatchBusyReasons(adapterState?.plugin);
-    // ponytail: hard cap so a stuck spinner / un-run manual card can't hold the reply hostage.
-    // Active tool execution/scheduling/insertion is real in-flight work and must never be
-    // bypassed by the 60s cap (which only breaks out of stuck passive UI indicators).
-    const deferredTooLong = this.isSubmitDeferredTooLong();
+      const busyState = this.getSubmitBatchBusyReasons(adapterState?.plugin);
+      // ponytail: hard cap so a stuck spinner / un-run manual card can't hold the reply hostage.
+      // Active tool execution/scheduling/insertion is real in-flight work and must never be
+      // bypassed by the 60s cap (which only breaks out of stuck passive UI indicators).
+      const deferredTooLong = this.isSubmitDeferredTooLong();
 
-    if (busyState.activeToolWork || (busyState.busy && !deferredTooLong)) {
-      this.rescheduleCoalescedCheck(
-        detail,
-        generation,
-        currentPreferences.autoSubmitDelay,
-        currentPreferences.automationProfile,
-      );
-      return;
-    }
+      if (busyState.activeToolWork || (busyState.busy && !deferredTooLong)) {
+        this.rescheduleCoalescedCheck(
+          detail,
+          generation,
+          currentPreferences.autoSubmitDelay,
+          currentPreferences.automationProfile,
+        );
+        return;
+      }
 
-    const batchDetails = Array.from(this.submitBatchDetails);
-    void this.handleAutoSubmit(detail, batchDetails, generation, deferredTooLong);
+      const batchDetails = Array.from(this.submitBatchDetails);
+      void this.handleAutoSubmit(detail, batchDetails, generation, deferredTooLong);
+    });
   }
 
   private scheduleCoalescedSubmit(
@@ -1682,7 +1690,7 @@ export class AutomationService {
   ): void {
     const generation = ++this.submitBatchGeneration;
     if (this.pendingSubmitTimer !== null) {
-      window.clearTimeout(this.pendingSubmitTimer);
+      this.pendingSubmitTimer();
       this.pendingSubmitTimer = null;
     }
     if (this.submitDeferStart === 0) {
@@ -1706,7 +1714,7 @@ export class AutomationService {
       autoSubmitDelay,
       automationProfile ?? windowState?.automationProfile,
     );
-    this.pendingSubmitTimer = window.setTimeout(() => {
+    this.pendingSubmitTimer = bgSetTimeout(() => {
       void this.runCoalescedSubmitCheck(detail, generation);
     }, baseDelay);
   }
@@ -1845,6 +1853,7 @@ export class AutomationService {
     this.activeEffects.set(detail, 'submit');
     const submitStartedAt = nowMs();
     try {
+      return await withBackgroundTaskLock('mcp-auto-submit', async () => {
     if (!(await this.isEffectContextValid(detail, 'submit'))) {
       if (generation === this.submitBatchGeneration) {
         logger.debug('[AutomationService] Auto submit cancelled: context is no longer current');
@@ -1893,7 +1902,7 @@ export class AutomationService {
       logger.debug('[AutomationService] Using adapter for auto submit:', activePlugin.name);
 
       // Add a small delay to ensure any prior insertion/attachment has settled in the UI
-      await new Promise(resolve => setTimeout(resolve, settleDelayMs));
+      await bgDelay(settleDelayMs);
       if (generation !== this.submitBatchGeneration) {
         logger.debug('[AutomationService] Auto submit preempted during settle delay');
         return false;
@@ -2060,6 +2069,7 @@ export class AutomationService {
       if (generation === this.submitBatchGeneration) this.resetCoalescedSubmitState(true);
       return false;
     }
+      });
     } finally {
       this.activeEffects.delete(detail);
     }

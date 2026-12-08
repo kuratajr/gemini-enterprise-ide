@@ -4,7 +4,9 @@
  * Uses `globalThis.browser ?? globalThis.chrome` exclusively (zero bare `chrome.`)
  * so Firefox MV3 stays 100% clean. Gracefully degrades with `{ ok: false, supported: false }`
  * on Firefox or whenever the Chromium `debugger` API/permission is unavailable.
- * Actual `debugger.attach()` calls remain opt-in behind `mcp_browser_cdp_enabled`.
+ * Actual `debugger.attach()` calls for trusted mouse input remain opt-in behind
+ * `mcp_browser_cdp_enabled`, while `captureCdpScreenshot` supports zero-focus
+ * background tab screenshots on Chromium via `Page.captureScreenshot`.
  */
 
 export type CdpMouseAction = 'move' | 'click' | 'double_click' | 'right_click' | 'drag';
@@ -26,6 +28,12 @@ export interface CdpMouseActionResult {
   error?: string;
   x?: number;
   y?: number;
+}
+
+export interface CdpScreenshotResult {
+  ok: boolean;
+  dataUrl?: string;
+  error?: string;
 }
 
 interface DebuggerTarget {
@@ -576,6 +584,67 @@ export async function dispatchCdpMouseAction(
       clearTabState(tabId);
     }
     return { ok: false, supported: true, error: message };
+  } finally {
+    if (state && attachedTabs.has(tabId)) {
+      state.lastUsedAt = Date.now();
+      scheduleIdleDetach(state);
+    }
+  }
+}
+
+/**
+ * Captures a JPEG screenshot of a tab directly via Chromium CDP
+ * `Page.captureScreenshot` WITHOUT activating the tab or focusing any window.
+ *
+ * Reuses any existing attached debugger session for `tabId` and refreshes the
+ * 15s idle auto-detach timer. Returns `{ ok: false }` gracefully on Firefox or
+ * if the debugger API/attach fails.
+ */
+export async function captureCdpScreenshot(tabId: number, quality = 65): Promise<CdpScreenshotResult> {
+  if (!Number.isFinite(tabId) || tabId < 0) {
+    return { ok: false, error: 'A valid numeric tabId is required.' };
+  }
+
+  if (!isCdpSupported()) {
+    return { ok: false, error: 'CDP debugger API is not supported in this browser.' };
+  }
+
+  const permitted = await hasCdpPermission();
+  if (!permitted) {
+    return { ok: false, error: 'Debugger permission is not available.' };
+  }
+
+  const api = getApi();
+  const dbg = getDebuggerApi(api);
+  if (!api || !dbg) {
+    return { ok: false, error: 'CDP debugger API is unavailable.' };
+  }
+
+  const clampedQuality = Number.isFinite(quality) ? Math.min(100, Math.max(1, Math.round(quality))) : 65;
+
+  let state: AttachedTabState | null = null;
+  try {
+    state = await ensureAttached(tabId, api, dbg);
+    const res = (await invokeDebugger<{ data?: string }>(
+      dbg.sendCommand as (...args: unknown[]) => unknown,
+      dbg,
+      [{ tabId }, 'Page.captureScreenshot', { format: 'jpeg', quality: clampedQuality }],
+      api,
+    )) as { data?: string } | undefined;
+
+    const rawData = typeof res?.data === 'string' ? res.data.trim() : '';
+    if (!rawData) {
+      return { ok: false, error: 'CDP Page.captureScreenshot returned empty image data.' };
+    }
+
+    const dataUrl = rawData.startsWith('data:') ? rawData : `data:image/jpeg;base64,${rawData}`;
+    return { ok: true, dataUrl };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (/detach|not attached|no tab|target closed|cannot access/i.test(message)) {
+      clearTabState(tabId);
+    }
+    return { ok: false, error: message };
   } finally {
     if (state && attachedTabs.has(tabId)) {
       state.lastUsedAt = Date.now();

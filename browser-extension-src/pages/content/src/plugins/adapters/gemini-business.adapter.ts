@@ -31,6 +31,13 @@ import {
   type LiveSessionTelemetry,
 } from '../../services/geTelemetry';
 import { ChatLayoutController } from '../../services/chatLayoutOptimizer';
+import {
+  ensureTabBackgroundKeepalive,
+  releaseTabBackgroundKeepalive,
+  bgDelay,
+  isTabHidden,
+  withBackgroundTaskLock,
+} from '../../utils/bgTimer';
 
 /**
  * Lit reactive element interface for `<ucs-search-bar>` on business.gemini.google.
@@ -141,6 +148,7 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
 
   // Swarm Worker Tab Runner state (in-memory per worker tab)
   private swarmWorker: SwarmWorkerAssignment | null = null;
+  private selectedSwarmModel: string | null = null;
   private swarmWorkerBadge: HTMLElement | null = null;
   private swarmTaskQueue: Promise<void> = Promise.resolve();
   private swarmCancelled: boolean = false;
@@ -167,6 +175,8 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
   private domObserversSetup: boolean = false;
   private uiIntegrationSetup: boolean = false;
   private submitInFlight: boolean = false;
+  private bgKeepaliveAcquired: boolean = false;
+  private bgTurnLockDepth: number = 0;
 
   // First-turn MCP auto-inject state & capture listeners
   private autoInjectFirstTurn: boolean = true;
@@ -177,7 +187,7 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
   private firstTurnKeydownHandler: ((event: KeyboardEvent) => void) | null = null;
   private firstTurnClickHandler: ((event: MouseEvent) => void) | null = null;
   private storageChangeHandler:
-    | ((changes: Record<string, chrome.storage.StorageChange>, areaName: string) => void)
+    | ((changes: Record<string, { newValue?: unknown; oldValue?: unknown }>, areaName: string) => void)
     | null = null;
 
   // Instance tracking for debugging
@@ -230,6 +240,10 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
     this.setupPeriodicPopoverCheck();
     this.setupFirstTurnAutoInject();
     initializeGeminiBusinessTurnGate();
+    if (!this.bgKeepaliveAcquired) {
+      ensureTabBackgroundKeepalive();
+      this.bgKeepaliveAcquired = true;
+    }
     startGeTelemetry();
     this.setupTelemetrySubscription();
     this.setupSwarmWorkerRunner();
@@ -253,6 +267,10 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
 
     this.clearAllTimers();
     this.cleanupSwarmWorkerRunner();
+    if (this.bgKeepaliveAcquired) {
+      releaseTabBackgroundKeepalive();
+      this.bgKeepaliveAcquired = false;
+    }
     this.cleanupDiagnosticsWindowListeners();
     this.cleanupTelemetrySubscription();
     stopGeTelemetry();
@@ -279,6 +297,10 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
 
     this.clearAllTimers();
     this.cleanupSwarmWorkerRunner();
+    if (this.bgKeepaliveAcquired) {
+      releaseTabBackgroundKeepalive();
+      this.bgKeepaliveAcquired = false;
+    }
     this.cleanupDiagnosticsWindowListeners();
     this.cleanupTelemetrySubscription();
     stopGeTelemetry();
@@ -292,6 +314,16 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
 
     this.domObserversSetup = false;
     this.uiIntegrationSetup = false;
+  }
+
+  private runWithBgTurnLock<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.bgTurnLockDepth > 0) {
+      return fn();
+    }
+    this.bgTurnLockDepth += 1;
+    return withBackgroundTaskLock('mcp-ge-biz-turn', fn).finally(() => {
+      this.bgTurnLockDepth = Math.max(0, this.bgTurnLockDepth - 1);
+    });
   }
 
   /**
@@ -334,14 +366,16 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
       return false;
     }
 
-    try {
-      return await this.insertTextIntoProseMirror(targetElement, text);
-    } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : String(error);
-      this.context.logger.error(`Error inserting text into GeminiBusiness chat input: ${errorMessage}`);
-      this.emitExecutionFailed('insertText', errorMessage);
-      return false;
-    }
+    return await this.runWithBgTurnLock(async () => {
+      try {
+        return await this.insertTextIntoProseMirror(targetElement, text);
+      } catch (error) {
+        const errorMessage = error instanceof Error ? error.message : String(error);
+        this.context.logger.error(`Error inserting text into GeminiBusiness chat input: ${errorMessage}`);
+        this.emitExecutionFailed('insertText', errorMessage);
+        return false;
+      }
+    });
   }
 
   /**
@@ -384,150 +418,152 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
     }
 
     this.submitInFlight = true;
-    try {
-      const flushed = await inputChips.flushBeforeSubmit(this);
-      if (!flushed) {
-        this.emitExecutionFailed('submitForm', 'Failed to flush pending input chips');
-        return false;
-      }
-
-      if (options?.canProceed && !options.canProceed()) {
-        this.emitExecutionFailed('submitForm', 'Submit cancelled by canProceed guard');
-        return false;
-      }
-
-      this.context.logger.debug('Attempting to submit GeminiBusiness chat input');
-
-      let searchBar = this.findSearchBar();
-      const deadline = Date.now() + SUBMIT_WAIT_TIMEOUT_MS;
-
-      // Wait up to 4000ms while streaming (.send-button.stop present) or while .send-button.submit mounts after text insert
-      while (Date.now() < deadline) {
-        if (options?.canProceed && !options.canProceed()) {
-          this.emitExecutionFailed('submitForm', 'Submit cancelled while waiting for composer readiness');
+    return await this.runWithBgTurnLock(async () => {
+      try {
+        const flushed = await inputChips.flushBeforeSubmit(this);
+        if (!flushed) {
+          this.emitExecutionFailed('submitForm', 'Failed to flush pending input chips');
           return false;
         }
 
+        if (options?.canProceed && !options.canProceed()) {
+          this.emitExecutionFailed('submitForm', 'Submit cancelled by canProceed guard');
+          return false;
+        }
+
+        this.context.logger.debug('Attempting to submit GeminiBusiness chat input');
+
+        let searchBar = this.findSearchBar();
+        const deadline = Date.now() + SUBMIT_WAIT_TIMEOUT_MS;
+
+        // Wait up to 4000ms while streaming (.send-button.stop present) or while .send-button.submit mounts after text insert
+        while (Date.now() < deadline) {
+          if (options?.canProceed && !options.canProceed()) {
+            this.emitExecutionFailed('submitForm', 'Submit cancelled while waiting for composer readiness');
+            return false;
+          }
+
+          if (!searchBar || !searchBar.isConnected) {
+            searchBar = this.findSearchBar();
+          }
+
+          const stopPresent = this.hasStopButton(searchBar);
+          const sendBtn = this.findSendButton(searchBar);
+
+          if (!stopPresent && sendBtn && !this.isSendButtonDisabled(sendBtn, this.getInnerMdButton(sendBtn))) {
+            break;
+          }
+
+          // If not streaming and both searchBar.isEmpty and editor text are empty, do not stall for 4s
+          if (!stopPresent && searchBar?.isEmpty === true) {
+            const editor = this.findChatInput(searchBar);
+            const editorHasText = Boolean(editor && this.getElementContent(editor).trim().length > 0);
+            if (!editorHasText) {
+              break;
+            }
+          }
+
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) break;
+          await this.delay(Math.min(SUBMIT_POLL_INTERVAL_MS, remaining));
+        }
+
+        // Re-resolve after wait to ensure fresh connected references
         if (!searchBar || !searchBar.isConnected) {
           searchBar = this.findSearchBar();
         }
 
         const stopPresent = this.hasStopButton(searchBar);
-        const sendBtn = this.findSendButton(searchBar);
-
-        if (!stopPresent && sendBtn && !this.isSendButtonDisabled(sendBtn, this.getInnerMdButton(sendBtn))) {
-          break;
+        if (searchBar?.isEmpty) {
+          this.context.logger.warn('GeminiBusiness submit rejected: composer isEmpty is true');
+          this.emitExecutionFailed('submitForm', 'Composer is empty');
+          return false;
+        }
+        if (searchBar?.isDisabled) {
+          this.context.logger.warn('GeminiBusiness submit rejected: composer isDisabled is true');
+          this.emitExecutionFailed('submitForm', 'Composer is disabled');
+          return false;
+        }
+        if (stopPresent) {
+          this.context.logger.warn('GeminiBusiness submit rejected: stop button is still present');
+          this.emitExecutionFailed('submitForm', 'Turn is still streaming (stop button present)');
+          return false;
         }
 
-        // If not streaming and both searchBar.isEmpty and editor text are empty, do not stall for 4s
-        if (!stopPresent && searchBar?.isEmpty === true) {
-          const editor = this.findChatInput(searchBar);
-          const editorHasText = Boolean(editor && this.getElementContent(editor).trim().length > 0);
-          if (!editorHasText) {
-            break;
+        const sendButton = this.findSendButton(searchBar);
+        if (sendButton) {
+          if (sendButton.classList.contains('microphone') || sendButton.classList.contains('stop')) {
+            this.context.logger.warn('GeminiBusiness submit rejected: matched control is microphone/stop button');
+            this.emitExecutionFailed('submitForm', 'Matched control is not a submit button');
+            return false;
           }
-        }
 
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) break;
-        await this.delay(Math.min(SUBMIT_POLL_INTERVAL_MS, remaining));
-      }
+          const ariaLabel = this.getControlAriaLabel(sendButton);
+          if (NON_SEND_ARIA_RE.test(ariaLabel)) {
+            this.context.logger.warn(
+              `GeminiBusiness submit rejected: button aria-label "${ariaLabel}" matches non-send guard`,
+            );
+            this.emitExecutionFailed('submitForm', `Send button blocked by non-send aria-label: ${ariaLabel}`);
+            return false;
+          }
 
-      // Re-resolve after wait to ensure fresh connected references
-      if (!searchBar || !searchBar.isConnected) {
-        searchBar = this.findSearchBar();
-      }
+          const innerButton = this.getInnerMdButton(sendButton);
+          if (this.isSendButtonDisabled(sendButton, innerButton)) {
+            this.context.logger.warn('GeminiBusiness submit rejected: send button is disabled');
+            this.emitExecutionFailed('submitForm', 'Send button is disabled');
+            return false;
+          }
 
-      const stopPresent = this.hasStopButton(searchBar);
-      if (searchBar?.isEmpty) {
-        this.context.logger.warn('GeminiBusiness submit rejected: composer isEmpty is true');
-        this.emitExecutionFailed('submitForm', 'Composer is empty');
-        return false;
-      }
-      if (searchBar?.isDisabled) {
-        this.context.logger.warn('GeminiBusiness submit rejected: composer isDisabled is true');
-        this.emitExecutionFailed('submitForm', 'Composer is disabled');
-        return false;
-      }
-      if (stopPresent) {
-        this.context.logger.warn('GeminiBusiness submit rejected: stop button is still present');
-        this.emitExecutionFailed('submitForm', 'Turn is still streaming (stop button present)');
-        return false;
-      }
+          if (options?.canProceed && !options.canProceed()) {
+            this.emitExecutionFailed('submitForm', 'Submit cancelled before send button click');
+            return false;
+          }
 
-      const sendButton = this.findSendButton(searchBar);
-      if (sendButton) {
-        if (sendButton.classList.contains('microphone') || sendButton.classList.contains('stop')) {
-          this.context.logger.warn('GeminiBusiness submit rejected: matched control is microphone/stop button');
-          this.emitExecutionFailed('submitForm', 'Matched control is not a submit button');
-          return false;
-        }
+          if (options?.canProceed && !canGeminiBusinessAutoSubmit()) {
+            this.context.logger.warn('GeminiBusiness auto-submit blocked: streaming or active user draft detected');
+            this.emitExecutionFailed('submitForm', 'Auto-submit blocked by turn gate');
+            return false;
+          }
 
-        const ariaLabel = this.getControlAriaLabel(sendButton);
-        if (NON_SEND_ARIA_RE.test(ariaLabel)) {
-          this.context.logger.warn(
-            `GeminiBusiness submit rejected: button aria-label "${ariaLabel}" matches non-send guard`,
+          notifyGeminiBusinessSubmission();
+          noteGeTurnSubmitted();
+
+          const clickTarget: HTMLElement = innerButton ?? sendButton;
+          clickTarget.click();
+
+          this.emitExecutionCompleted(
+            'submitForm',
+            { formElement: options?.formElement?.tagName || 'ucs-search-bar' },
+            {
+              success: true,
+              method: innerButton ? 'send-button.submit.shadow.click' : 'send-button.submit.click',
+              ariaLabel,
+            },
           );
-          this.emitExecutionFailed('submitForm', `Send button blocked by non-send aria-label: ${ariaLabel}`);
-          return false;
-        }
-
-        const innerButton = this.getInnerMdButton(sendButton);
-        if (this.isSendButtonDisabled(sendButton, innerButton)) {
-          this.context.logger.warn('GeminiBusiness submit rejected: send button is disabled');
-          this.emitExecutionFailed('submitForm', 'Send button is disabled');
-          return false;
-        }
-
-        if (options?.canProceed && !options.canProceed()) {
-          this.emitExecutionFailed('submitForm', 'Submit cancelled before send button click');
-          return false;
+          this.context.logger.debug('GeminiBusiness prompt submitted via submit button click');
+          return true;
         }
 
         if (options?.canProceed && !canGeminiBusinessAutoSubmit()) {
-          this.context.logger.warn('GeminiBusiness auto-submit blocked: streaming or active user draft detected');
+          this.context.logger.warn('GeminiBusiness auto-submit fallback blocked: streaming or active user draft detected');
           this.emitExecutionFailed('submitForm', 'Auto-submit blocked by turn gate');
           return false;
         }
 
+        // Fallback to Enter key on div.ProseMirror ONLY when no send button was found
+        this.context.logger.warn('GeminiBusiness send button not found, falling back to Enter key on ProseMirror');
         notifyGeminiBusinessSubmission();
         noteGeTurnSubmitted();
-
-        const clickTarget: HTMLElement = innerButton ?? sendButton;
-        clickTarget.click();
-
-        this.emitExecutionCompleted(
-          'submitForm',
-          { formElement: options?.formElement?.tagName || 'ucs-search-bar' },
-          {
-            success: true,
-            method: innerButton ? 'send-button.submit.shadow.click' : 'send-button.submit.click',
-            ariaLabel,
-          },
-        );
-        this.context.logger.debug('GeminiBusiness prompt submitted via submit button click');
-        return true;
-      }
-
-      if (options?.canProceed && !canGeminiBusinessAutoSubmit()) {
-        this.context.logger.warn('GeminiBusiness auto-submit fallback blocked: streaming or active user draft detected');
-        this.emitExecutionFailed('submitForm', 'Auto-submit blocked by turn gate');
+        return await this.submitWithEnterKey(searchBar);
+      } catch (error) {
+        const errorMessage = error instanceof Error ? error.message : String(error);
+        this.context.logger.error(`Error submitting GeminiBusiness chat input: ${errorMessage}`);
+        this.emitExecutionFailed('submitForm', errorMessage);
         return false;
+      } finally {
+        this.submitInFlight = false;
       }
-
-      // Fallback to Enter key on div.ProseMirror ONLY when no send button was found
-      this.context.logger.warn('GeminiBusiness send button not found, falling back to Enter key on ProseMirror');
-      notifyGeminiBusinessSubmission();
-      noteGeTurnSubmitted();
-      return await this.submitWithEnterKey(searchBar);
-    } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : String(error);
-      this.context.logger.error(`Error submitting GeminiBusiness chat input: ${errorMessage}`);
-      this.emitExecutionFailed('submitForm', errorMessage);
-      return false;
-    } finally {
-      this.submitInFlight = false;
-    }
+    });
   }
 
   /**
@@ -683,9 +719,81 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
 
   // --- Core ProseMirror insertion & submit helpers ---
 
+  private focusEditorSafe(element: HTMLElement): void {
+    try {
+      element.focus({ preventScroll: true });
+    } catch {
+      try {
+        element.focus();
+      } catch {
+        // ignore focus failures in hidden/background tabs
+      }
+    }
+  }
+
+  private writeParagraphsIntoProseMirror(
+    element: HTMLElement,
+    text: string,
+    mode: 'append' | 'replace',
+  ): void {
+    const lines = text.split(/\r?\n/);
+    if (mode === 'replace') {
+      while (element.firstChild) {
+        element.removeChild(element.firstChild);
+      }
+    } else {
+      const separator = document.createElement('p');
+      separator.appendChild(document.createElement('br'));
+      element.appendChild(separator);
+    }
+
+    for (const line of lines) {
+      const p = document.createElement('p');
+      if (line.length > 0) {
+        p.textContent = line;
+      } else {
+        p.appendChild(document.createElement('br'));
+      }
+      element.appendChild(p);
+    }
+  }
+
+  private isComposerReadyAfterInsert(searchBar?: UcsSearchBarElement | null): boolean {
+    const bar = searchBar?.isConnected ? searchBar : this.findSearchBar();
+    if (!bar) return true;
+    if (bar.isEmpty === false) return true;
+    const sendBtn = this.findSendButton(bar);
+    if (
+      sendBtn &&
+      !sendBtn.classList.contains('microphone') &&
+      !sendBtn.classList.contains('stop') &&
+      !this.isSendButtonDisabled(sendBtn, this.getInnerMdButton(sendBtn))
+    ) {
+      return true;
+    }
+    return bar.isEmpty !== true;
+  }
+
+  private dispatchBackgroundInsertSignals(element: HTMLElement, data: string): void {
+    try {
+      element.dispatchEvent(
+        new InputEvent('input', {
+          inputType: 'insertText',
+          data,
+          bubbles: true,
+          composed: true,
+        }),
+      );
+    } catch {
+      element.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    }
+    element.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+  }
+
   private async insertTextIntoProseMirror(element: HTMLElement, text: string): Promise<boolean> {
     const before = this.getElementContent(element);
-    const toInsert = before.trim().length > 0 ? '\n\n' + text : text;
+    const hasExisting = before.trim().length > 0;
+    const toInsert = hasExisting ? '\n\n' + text : text;
     const grew = () => this.getElementContent(element).length > before.length;
     const succeed = (method: string): boolean => {
       const totalLength = this.getElementContent(element).length;
@@ -706,9 +814,11 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
       return true;
     };
 
+    const hidden = isTabHidden();
+
     // 1. ProseMirror-native paste: ClipboardEvent('paste') carrying a DataTransfer text/plain payload.
-    //    ProseMirror usually applies the paste transaction synchronously; re-check once after 60ms
-    //    for Lit editors that reconcile on the next frame.
+    //    Works in both visible and background tabs on modern ProseMirror; re-check once after 60ms
+    //    for Lit editors that reconcile asynchronously.
     this.moveCaretToEnd(element);
     try {
       const dataTransfer = new DataTransfer();
@@ -728,39 +838,85 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
     await this.delay(PASTE_VERIFY_DELAY_MS);
     if (grew()) return succeed('prosemirror-paste');
 
-    // 2. Fallback: document.execCommand('insertText') at the restored caret.
-    this.context.logger.debug('ProseMirror paste did not grow content, falling back to execCommand');
-    this.moveCaretToEnd(element);
-    let execAccepted = false;
-    try {
-      execAccepted = document.execCommand('insertText', false, toInsert);
-    } catch {
-      execAccepted = false;
+    // 2. Visible-tab fallback: document.execCommand('insertText') at the restored caret.
+    //    Skipped when tab is hidden since Chromium/Firefox block execCommand without OS focus.
+    if (!hidden) {
+      this.context.logger.debug('ProseMirror paste did not grow content, falling back to execCommand');
+      this.moveCaretToEnd(element);
+      let execAccepted = false;
+      try {
+        execAccepted = document.execCommand('insertText', false, toInsert);
+      } catch {
+        execAccepted = false;
+      }
+      if (execAccepted && grew()) return succeed('execCommand-insertText');
+      await this.delay(EXEC_COMMAND_VERIFY_DELAY_MS);
+      if (grew()) return succeed('execCommand-insertText');
     }
-    if (execAccepted && grew()) return succeed('execCommand-insertText');
-    await this.delay(EXEC_COMMAND_VERIFY_DELAY_MS);
-    if (grew()) return succeed('execCommand-insertText');
 
-    // 3. Last resort: composed InputEvent('input') so ProseMirror's DOM observer re-reads the editor.
-    //    This does not mutate the editor DOM itself; it only nudges a reconcile.
-    element.dispatchEvent(
-      new InputEvent('input', {
-        bubbles: true,
-        composed: true,
-        inputType: 'insertText',
-        data: toInsert,
-      }),
+    // 3. Background-safe InputEvent('beforeinput') fallback (does not require OS focus).
+    this.moveCaretToEnd(element);
+    try {
+      element.dispatchEvent(
+        new InputEvent('beforeinput', {
+          inputType: 'insertText',
+          data: toInsert,
+          bubbles: true,
+          composed: true,
+          cancelable: true,
+        }),
+      );
+    } catch (error) {
+      this.context.logger.debug('ProseMirror beforeinput dispatch threw, falling back:', error);
+    }
+    if (grew()) return succeed('prosemirror-beforeinput');
+    await this.delay(EXEC_COMMAND_VERIFY_DELAY_MS);
+    if (grew()) return succeed('prosemirror-beforeinput');
+
+    // 4. Background-safe ProseMirror <p> paragraph DOM insertion + composed input/change events,
+    //    verifying searchBar.isEmpty / submit button enabled.
+    this.context.logger.debug(
+      `Using background-safe ProseMirror <p> DOM insertion (hidden=${String(hidden)})`,
     );
-    await this.delay(EXEC_COMMAND_VERIFY_DELAY_MS);
-    if (grew()) return succeed('input-event');
+    this.writeParagraphsIntoProseMirror(element, text, hasExisting ? 'append' : 'replace');
+    this.moveCaretToEnd(element);
+    this.dispatchBackgroundInsertSignals(element, toInsert);
 
-    this.context.logger.error('GeminiBusiness composer content did not grow after paste, execCommand or input event');
+    const verifyDeadline = Date.now() + 400;
+    let nudged = false;
+    while (Date.now() < verifyDeadline) {
+      await this.delay(EXEC_COMMAND_VERIFY_DELAY_MS);
+      const searchBar = this.findSearchBar();
+      if (grew() && this.isComposerReadyAfterInsert(searchBar)) {
+        return succeed('prosemirror-bg-dom');
+      }
+      if (!nudged && Date.now() >= verifyDeadline - 250 && grew()) {
+        nudged = true;
+        this.dispatchBackgroundInsertSignals(element, toInsert);
+      }
+    }
+
+    if (grew() && this.isComposerReadyAfterInsert(this.findSearchBar())) {
+      return succeed('prosemirror-bg-dom');
+    }
+
+    if (grew()) {
+      this.context.logger.warn(
+        'GeminiBusiness ProseMirror DOM updated in background, but searchBar.isEmpty remained true and submit button did not enable',
+      );
+      this.emitExecutionFailed('insertText', 'Composer DOM updated but searchBar remained empty');
+      return false;
+    }
+
+    this.context.logger.error(
+      'GeminiBusiness composer content did not grow after paste, execCommand, beforeinput or <p> DOM write',
+    );
     this.emitExecutionFailed('insertText', 'Composer content unchanged after insertion');
     return false;
   }
 
   private moveCaretToEnd(element: HTMLElement): void {
-    element.focus();
+    this.focusEditorSafe(element);
     const range = document.createRange();
     range.selectNodeContents(element);
     range.collapse(false);
@@ -788,7 +944,7 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
   }
 
   private selectAllContent(element: HTMLElement): void {
-    element.focus();
+    this.focusEditorSafe(element);
     const range = document.createRange();
     range.selectNodeContents(element);
 
@@ -818,12 +974,12 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
   private setupFirstTurnAutoInject(): void {
     if (this.firstTurnListenersSetup) return;
 
-    // Hydrate toggle preference from chrome.storage.local (default true)
+    // Hydrate toggle preference from extension storage.local (default true)
+    const browserApi: any = (globalThis as any).browser ?? (globalThis as any).chrome;
     try {
-      if (typeof chrome !== 'undefined' && chrome.storage?.local) {
-        chrome.storage.local
-          .get(AUTO_INJECT_FIRST_TURN_KEY)
-          .then(result => {
+      if (browserApi?.storage?.local?.get) {
+        Promise.resolve(browserApi.storage.local.get(AUTO_INJECT_FIRST_TURN_KEY))
+          .then((result: Record<string, unknown> | undefined) => {
             this.autoInjectFirstTurn = result?.[AUTO_INJECT_FIRST_TURN_KEY] !== false;
           })
           .catch(() => {
@@ -834,14 +990,14 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
       this.autoInjectFirstTurn = true;
     }
 
-    if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
+    if (browserApi?.storage?.onChanged?.addListener) {
       this.storageChangeHandler = (changes, areaName) => {
         if (areaName === 'local' && changes[AUTO_INJECT_FIRST_TURN_KEY]) {
           this.autoInjectFirstTurn = changes[AUTO_INJECT_FIRST_TURN_KEY].newValue !== false;
         }
       };
       try {
-        chrome.storage.onChanged.addListener(this.storageChangeHandler);
+        browserApi.storage.onChanged.addListener(this.storageChangeHandler);
       } catch {
         this.storageChangeHandler = null;
       }
@@ -906,9 +1062,10 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
       document.removeEventListener('click', this.firstTurnClickHandler, true);
       this.firstTurnClickHandler = null;
     }
-    if (this.storageChangeHandler && typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
+    const browserApi: any = (globalThis as any).browser ?? (globalThis as any).chrome;
+    if (this.storageChangeHandler && browserApi?.storage?.onChanged?.removeListener) {
       try {
-        chrome.storage.onChanged.removeListener(this.storageChangeHandler);
+        browserApi.storage.onChanged.removeListener(this.storageChangeHandler);
       } catch {
         // ignore invalidated extension context
       }
@@ -1083,21 +1240,50 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
       return true;
     }
 
-    // 2. Fallback: native execCommand('insertText') replaces the active selection cleanly
-    this.context.logger.debug(
-      'First-turn auto-inject paste did not replace ProseMirror content cleanly, falling back to execCommand',
-    );
-    this.selectAllContent(editor);
-    document.execCommand('insertText', false, combinedText);
-    editor.dispatchEvent(
-      new InputEvent('input', {
-        bubbles: true,
-        composed: true,
-        inputType: 'insertText',
-        data: combinedText,
-      }),
-    );
+    // 2. Fallback: native execCommand('insertText') replaces the active selection cleanly (visible tab)
+    if (!isTabHidden()) {
+      this.context.logger.debug(
+        'First-turn auto-inject paste did not replace ProseMirror content cleanly, falling back to execCommand',
+      );
+      this.selectAllContent(editor);
+      try {
+        document.execCommand('insertText', false, combinedText);
+      } catch {
+        // ignore
+      }
+      this.dispatchBackgroundInsertSignals(editor, combinedText);
 
+      await this.delay(AUTO_INJECT_RECONCILE_DELAY_MS);
+      after = this.getComposerText(editor);
+      if (this.hasExistingMcpInstructions(after)) {
+        return true;
+      }
+    }
+
+    // 3. Background-safe fallback: beforeinput -> clean <p> paragraph DOM write + composed events
+    this.selectAllContent(editor);
+    try {
+      editor.dispatchEvent(
+        new InputEvent('beforeinput', {
+          inputType: 'insertText',
+          data: combinedText,
+          bubbles: true,
+          composed: true,
+          cancelable: true,
+        }),
+      );
+    } catch {
+      // ignore
+    }
+    await this.delay(AUTO_INJECT_RECONCILE_DELAY_MS);
+    after = this.getComposerText(editor);
+    if (this.hasExistingMcpInstructions(after)) {
+      return true;
+    }
+
+    this.writeParagraphsIntoProseMirror(editor, combinedText, 'replace');
+    this.moveCaretToEnd(editor);
+    this.dispatchBackgroundInsertSignals(editor, combinedText);
     await this.delay(AUTO_INJECT_RECONCILE_DELAY_MS);
     after = this.getComposerText(editor);
     return this.hasExistingMcpInstructions(after);
@@ -1607,7 +1793,10 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
       reactContainer.id = POPOVER_CONTAINER_ID;
       reactContainer.style.display = 'inline-flex';
       reactContainer.style.alignItems = 'center';
-      reactContainer.style.margin = '0 4px';
+      reactContainer.style.margin = '0 2px';
+      reactContainer.style.flexShrink = '1';
+      reactContainer.style.minWidth = '0';
+      reactContainer.style.maxWidth = '100%';
 
       if (insertBefore && insertBefore.parentNode === container) {
         container.insertBefore(reactContainer, insertBefore);
@@ -2035,8 +2224,8 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
       const svgNS = 'http://www.w3.org/2000/svg';
       const svg = document.createElementNS(svgNS, 'svg');
       svg.setAttribute('class', 'mcp-ge-ring');
-      svg.setAttribute('width', '16');
-      svg.setAttribute('height', '16');
+      svg.setAttribute('width', '14');
+      svg.setAttribute('height', '14');
       svg.setAttribute('viewBox', '0 0 20 20');
       svg.setAttribute('aria-hidden', 'true');
 
@@ -2072,8 +2261,9 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
         event.preventDefault();
         event.stopPropagation();
         try {
-          if (typeof chrome !== 'undefined' && chrome.runtime?.id && chrome.runtime?.sendMessage) {
-            const p = chrome.runtime.sendMessage({ type: 'mcp:open-dashboard' });
+          const browserApi: any = (globalThis as any).browser ?? (globalThis as any).chrome;
+          if (browserApi?.runtime?.id && browserApi?.runtime?.sendMessage) {
+            const p = browserApi.runtime.sendMessage({ type: 'mcp:open-dashboard' });
             if (p && typeof (p as Promise<unknown>).catch === 'function') {
               (p as Promise<unknown>).catch(() => undefined);
             }
@@ -2291,6 +2481,7 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
             };
 
             this.swarmWorker = assignment;
+            this.selectedSwarmModel = null;
             this.openSwarmKeepalivePort();
             this.mountSwarmWorkerBadge(assignment.workerName, 'working');
             this.enableInMemoryWorkerAutomation();
@@ -2310,6 +2501,7 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
   private cleanupSwarmWorkerRunner(): void {
     this.swarmCancelled = true;
     this.swarmWorker = null;
+    this.selectedSwarmModel = null;
     this.closeSwarmKeepalivePort();
 
     const api: any = (globalThis as any).browser ?? (globalThis as any).chrome;
@@ -2446,32 +2638,333 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
     }
   }
 
-  private async trySelectSwarmModel(modelName: string): Promise<void> {
-    const target = modelName.trim().toLowerCase();
-    if (!target) return;
+  private extractCleanElementText(el: HTMLElement): string {
+    const parts: string[] = [];
+    const blockTags = new Set(['div', 'p', 'li', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'section', 'header']);
+    const walk = (node: Node): void => {
+      if (node.nodeType === Node.TEXT_NODE) {
+        const val = node.textContent?.trim();
+        if (val) parts.push(val);
+        return;
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE) return;
+      const elem = node as HTMLElement;
+      const tag = elem.tagName.toLowerCase();
+      if (tag === 'br') {
+        parts.push('\n');
+        return;
+      }
+      if (
+        tag === 'md-icon' ||
+        tag === 'svg' ||
+        tag === 'style' ||
+        tag === 'script' ||
+        elem.classList.contains('material-icons') ||
+        elem.classList.contains('material-symbols-outlined') ||
+        elem.classList.contains('material-symbols-rounded') ||
+        elem.getAttribute('aria-hidden') === 'true'
+      ) {
+        return;
+      }
+      const isBlock = blockTags.has(tag) || elem.hasAttribute('slot');
+      if (isBlock && parts.length > 0 && parts[parts.length - 1] !== '\n') {
+        parts.push('\n');
+      }
+      for (const child of Array.from(elem.childNodes)) {
+        walk(child);
+      }
+      if (isBlock && parts.length > 0 && parts[parts.length - 1] !== '\n') {
+        parts.push('\n');
+      }
+    };
+    walk(el);
+    const cleaned = parts
+      .join(' ')
+      .replace(/[ \t]*\n[ \t]*/g, '\n')
+      .replace(/\n{2,}/g, '\n')
+      .trim();
+    return cleaned || (el.textContent ?? '').trim();
+  }
 
-    const anchor = querySelectorDeep<MdIconButtonElement>('md-text-button#model-selector-menu-anchor');
-    if (!anchor) return;
+  private readModelAnchorLabel(el: HTMLElement | null): string | null {
+    if (!el) return null;
+    const raw = this.extractCleanElementText(el);
+    const firstLine = (raw.split(/\r?\n/)[0] ?? raw).trim();
+    const label = firstLine
+      .replace(
+        /\b(arrow_drop_down|keyboard_arrow_down|expand_more|expand_less|chevron_down|unfold_more|check|done)\b/gi,
+        '',
+      )
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (label) return label;
+    const aria = this.getControlAriaLabel(el as MdIconButtonElement).trim();
+    return aria || null;
+  }
 
-    const currentLabel = (anchor.textContent ?? '').toLowerCase();
-    if (currentLabel.includes(target)) return;
+  private isOwnMcpControl(el: Element): boolean {
+    if (el.id === POPOVER_CONTAINER_ID || el.id === TELEMETRY_PILL_ID) return true;
+    if (el.classList.contains('mcp-gemini-business-button-base') || el.classList.contains('mcp-ge-telemetry-pill')) {
+      return true;
+    }
+    return Boolean(el.closest(`#${POPOVER_CONTAINER_ID}, #${TELEMETRY_PILL_ID}`));
+  }
+
+  private isModelAnchorCandidate(el: HTMLElement): boolean {
+    if (!el.isConnected || this.isOwnMcpControl(el)) return false;
+    if (el.classList.contains('send-button')) return false;
+    const tag = el.tagName.toLowerCase();
+    const role = (el.getAttribute('role') ?? '').toLowerCase();
+    if (
+      tag === 'md-menu' ||
+      tag === 'md-menu-item' ||
+      role === 'menu' ||
+      role === 'menuitem' ||
+      role === 'menuitemradio' ||
+      role === 'option' ||
+      role === 'listbox'
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  private findModelSelectorAnchor(): MdIconButtonElement | null {
+    const searchBar = this.findSearchBar();
+    const roots: ParentNode[] = searchBar?.shadowRoot ? [searchBar.shadowRoot, document] : [document];
+
+    const exactSelectors = [
+      'md-text-button#model-selector-menu-anchor',
+      'button#model-selector-menu-anchor',
+    ];
+    for (const root of roots) {
+      for (const sel of exactSelectors) {
+        const hit = querySelectorDeep<MdIconButtonElement>(sel, root);
+        if (hit && this.isModelAnchorCandidate(hit)) return hit;
+      }
+    }
+
+    const fuzzySelectors = [
+      'md-text-button[id*="model-selector"], button[id*="model-selector"], [id*="model-selector"]',
+      'md-text-button[aria-label*="model" i], button[aria-label*="model" i], [aria-label*="model" i]',
+    ];
+    for (const root of roots) {
+      for (const sel of fuzzySelectors) {
+        const matches = querySelectorAllDeep<MdIconButtonElement>(sel, root);
+        for (const el of matches) {
+          if (!this.isModelAnchorCandidate(el)) continue;
+          const tag = el.tagName.toLowerCase();
+          const role = (el.getAttribute('role') ?? '').toLowerCase();
+          const id = (el.id ?? '').toLowerCase();
+          const isButtonLike =
+            tag.includes('button') ||
+            role === 'button' ||
+            id.includes('anchor') ||
+            el.hasAttribute('aria-haspopup');
+          if (isButtonLike) return el;
+        }
+      }
+    }
+
+    // Fallback: inspect buttons inside ucs-search-bar shadowRoot matching model labels
+    if (searchBar?.shadowRoot) {
+      const MODEL_BUTTON_TEXT_RE = /^(auto|pro|flash|thinking|gemini|2\.\d|3\.\d)/i;
+      const buttons = querySelectorAllDeep<MdIconButtonElement>(
+        'md-text-button, md-outlined-button, md-filled-tonal-button, md-tonal-button, button, [role="button"]',
+        searchBar.shadowRoot,
+      );
+      for (const btn of buttons) {
+        if (!this.isModelAnchorCandidate(btn)) continue;
+        const label = this.readModelAnchorLabel(btn);
+        if (label && MODEL_BUTTON_TEXT_RE.test(label)) {
+          return btn;
+        }
+      }
+    }
+
+    return null;
+  }
+
+  private readCurrentSelectedModel(): string | null {
+    const anchor = this.findModelSelectorAnchor();
+    return this.readModelAnchorLabel(anchor);
+  }
+
+  private normalizeModelTokens(raw: string): string[] {
+    return raw
+      .toLowerCase()
+      .replace(/[_/\\|()[\],:;-]+/g, ' ')
+      .replace(/[^a-z0-9.\s]+/g, ' ')
+      .split(/\s+/)
+      .map(token => token.trim())
+      .filter(Boolean);
+  }
+
+  private scoreModelMatch(requestedRaw: string, candidateRaw: string): number {
+    const reqTokens = this.normalizeModelTokens(requestedRaw);
+    const candTokens = this.normalizeModelTokens(candidateRaw);
+    if (reqTokens.length === 0 || candTokens.length === 0) return 0;
+
+    const reqNorm = reqTokens.join(' ');
+    const candNorm = candTokens.join(' ');
+    if (candNorm === reqNorm) return 1000;
+
+    const generic = new Set(['gemini', 'google', 'model']);
+    const specificTokens = reqTokens.filter(t => !generic.has(t));
+    const coreTokens = specificTokens.length > 0 ? specificTokens : reqTokens;
+
+    const firstLine = (candidateRaw.split(/\r?\n/)[0] ?? candidateRaw).trim();
+    const headlineTokens = this.normalizeModelTokens(firstLine);
+    const headlineNorm = headlineTokens.join(' ');
+
+    let score = 0;
+    if (headlineNorm === reqNorm) score += 900;
+    else if (headlineNorm.includes(reqNorm)) score += 650;
+    else if (candNorm.includes(reqNorm)) score += 450;
+
+    let matchedCore = 0;
+    let matchedInHeadline = 0;
+    for (const token of coreTokens) {
+      const inHeadlineExact = headlineTokens.includes(token);
+      const inCandExact = candTokens.includes(token);
+      const inHeadlineSub =
+        !inHeadlineExact &&
+        token.length >= 2 &&
+        headlineTokens.some(ct => ct.length >= 2 && (ct.startsWith(token) || token.startsWith(ct)));
+      const inCandSub =
+        !inCandExact &&
+        token.length >= 2 &&
+        candTokens.some(ct => ct.length >= 2 && (ct.startsWith(token) || token.startsWith(ct)));
+
+      if (inHeadlineExact) {
+        matchedCore += 1;
+        matchedInHeadline += 1;
+        score += 160;
+      } else if (inCandExact) {
+        matchedCore += 1;
+        score += 110;
+      } else if (inHeadlineSub) {
+        matchedCore += 1;
+        matchedInHeadline += 1;
+        score += 90;
+      } else if (inCandSub) {
+        matchedCore += 1;
+        score += 55;
+      }
+    }
+
+    if (matchedCore === 0) return 0;
+
+    if (matchedCore === coreTokens.length) {
+      score += 300;
+      if (matchedInHeadline === coreTokens.length) {
+        score += 180;
+      }
+    } else if (coreTokens.length >= 2) {
+      // Partial match when caller requested multiple distinguishing tokens (e.g. "2.5 pro")
+      score = Math.floor(score * 0.5);
+    }
+
+    // Penalize tier mismatch in headline (e.g. asked for "pro", headline is "flash")
+    const wantsPro = coreTokens.includes('pro');
+    const wantsFlash = coreTokens.includes('flash');
+    const wantsThinking = coreTokens.includes('thinking');
+    const wantsAuto = coreTokens.includes('auto');
+    if (wantsPro && !wantsFlash && headlineTokens.includes('flash')) score -= 350;
+    if (wantsFlash && !wantsPro && headlineTokens.includes('pro')) score -= 350;
+    if (wantsThinking && !headlineTokens.includes('thinking') && !candTokens.includes('thinking')) score -= 200;
+    if (wantsAuto && headlineTokens[0] === 'auto') score += 200;
+
+    return Math.max(0, score);
+  }
+
+  private isModelLabelAlreadySelected(requestedRaw: string, currentLabel: string | null): boolean {
+    if (!currentLabel) return false;
+    const reqTokens = this.normalizeModelTokens(requestedRaw);
+    const curTokens = this.normalizeModelTokens(currentLabel);
+    if (reqTokens.length === 0 || curTokens.length === 0) return false;
+
+    const generic = new Set(['gemini', 'google', 'model']);
+    const coreTokens = reqTokens.filter(t => !generic.has(t));
+    const checkTokens = coreTokens.length > 0 ? coreTokens : reqTokens;
+    const allPresent = checkTokens.every(tok => curTokens.includes(tok));
+    if (!allPresent) return false;
+
+    // Avoid falsely treating "Auto" or conflicting tier as already selected
+    if (checkTokens.includes('pro') && !checkTokens.includes('flash') && curTokens.includes('flash')) return false;
+    if (checkTokens.includes('flash') && !checkTokens.includes('pro') && curTokens.includes('pro')) return false;
+    return true;
+  }
+
+  private async trySelectSwarmModel(modelName: string): Promise<string | null> {
+    const requested = modelName.trim();
+    const anchor = this.findModelSelectorAnchor();
+    if (!anchor) return null;
+
+    const currentLabel = this.readModelAnchorLabel(anchor);
+    if (!requested) {
+      this.selectedSwarmModel = currentLabel;
+      return currentLabel;
+    }
+
+    if (this.isModelLabelAlreadySelected(requested, currentLabel)) {
+      this.selectedSwarmModel = currentLabel;
+      return currentLabel;
+    }
 
     try {
       const inner = this.getInnerMdButton(anchor);
       (inner ?? anchor).click();
-      await this.delay(280);
+      await bgDelay(250);
 
-      const items = querySelectorAllDeep<HTMLElement>('md-menu-item, [role="menuitem"], [role="option"]');
-      const match = items.find(el => (el.textContent ?? '').toLowerCase().includes(target));
-      if (match) {
-        match.click();
-        await this.delay(220);
-      } else {
-        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-        await this.delay(100);
+      const menuItemSelector = 'md-menu-item, [role="menuitem"], [role="option"], button[role="menuitemradio"]';
+      const searchBar = this.findSearchBar();
+      const seen = new Set<HTMLElement>();
+      const items: HTMLElement[] = [];
+      const candidates = [
+        ...(searchBar?.shadowRoot ? querySelectorAllDeep<HTMLElement>(menuItemSelector, searchBar.shadowRoot) : []),
+        ...querySelectorAllDeep<HTMLElement>(menuItemSelector, document),
+      ];
+      for (const el of candidates) {
+        if (!el.isConnected || seen.has(el) || this.isOwnMcpControl(el)) continue;
+        seen.add(el);
+        items.push(el);
       }
+
+      let bestItem: HTMLElement | null = null;
+      let bestScore = 0;
+      for (const item of items) {
+        const itemText = this.extractCleanElementText(item);
+        const ariaText = this.getControlAriaLabel(item as MdIconButtonElement);
+        const combinedText = [itemText, ariaText].filter(Boolean).join('\n');
+        const score = this.scoreModelMatch(requested, combinedText);
+        if (score > bestScore) {
+          bestScore = score;
+          bestItem = item;
+        }
+      }
+
+      if (bestItem && bestScore > 0) {
+        const innerClickable =
+          bestItem.shadowRoot?.querySelector<HTMLElement>(
+            'button, [role="menuitem"], [role="option"], [role="menuitemradio"], li#item',
+          ) ?? bestItem.querySelector<HTMLElement>('button');
+        (innerClickable ?? bestItem).click();
+        await bgDelay(200);
+
+        const updatedAnchor = this.findModelSelectorAnchor() ?? anchor;
+        const updatedLabel =
+          this.readModelAnchorLabel(updatedAnchor) ?? this.readModelAnchorLabel(bestItem) ?? currentLabel;
+        this.selectedSwarmModel = updatedLabel;
+        return updatedLabel;
+      }
+
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, composed: true }));
+      await bgDelay(100);
+      return null;
     } catch {
       // keep default model if menu interaction fails
+      return null;
     }
   }
 
@@ -2515,14 +3008,21 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
 
   private sendSwarmWorkerReport(workerName: string, text: string, isDone: boolean, error?: string): void {
     try {
-      const api: any = (globalThis as any).browser ?? (globalThis as any).chrome;
-      if (api?.runtime?.id && api?.runtime?.sendMessage) {
-        const p = api.runtime.sendMessage({
+      const browserApi: any = (globalThis as any).browser ?? (globalThis as any).chrome;
+      if (browserApi?.runtime?.id && browserApi?.runtime?.sendMessage) {
+        const selectedModel = this.selectedSwarmModel ?? this.readCurrentSelectedModel();
+        if (selectedModel && !this.selectedSwarmModel) {
+          this.selectedSwarmModel = selectedModel;
+        }
+        const chatUrl = typeof window !== 'undefined' ? window.location.href : undefined;
+        const p = browserApi.runtime.sendMessage({
           type: 'mcp:swarm-worker-report',
           workerName,
           text,
           isDone,
           ...(error ? { error } : {}),
+          ...(selectedModel ? { selectedModel } : {}),
+          ...(chatUrl ? { chatUrl } : {}),
         });
         if (p && typeof (p as Promise<unknown>).catch === 'function') {
           (p as Promise<unknown>).catch(() => undefined);
@@ -2534,73 +3034,104 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
   }
 
   private async submitSwarmPromptText(editor: HTMLElement, promptText: string): Promise<boolean> {
-    this.isAutoInjectingFirstTurn = true;
-    try {
-      this.selectAllContent(editor);
-      document.dispatchEvent(new Event('selectionchange'));
-      await this.delay(AUTO_INJECT_SELECTION_SYNC_MS);
+    return await this.runWithBgTurnLock(async () => {
+      this.isAutoInjectingFirstTurn = true;
+      try {
+        const minExpectedLen = Math.min(20, promptText.length);
+        const hidden = isTabHidden();
 
-      const dt = new DataTransfer();
-      dt.setData('text/plain', promptText);
-      editor.dispatchEvent(
-        new ClipboardEvent('paste', {
-          bubbles: true,
-          cancelable: true,
-          composed: true,
-          clipboardData: dt,
-        }),
-      );
-      await this.delay(AUTO_INJECT_RECONCILE_DELAY_MS);
-
-      if (this.getComposerText(editor).length < Math.min(20, promptText.length)) {
         this.selectAllContent(editor);
-        document.execCommand('insertText', false, promptText);
-        editor.dispatchEvent(
-          new InputEvent('input', {
-            bubbles: true,
-            composed: true,
-            inputType: 'insertText',
-            data: promptText,
-          }),
-        );
-        await this.delay(AUTO_INJECT_RECONCILE_DELAY_MS);
-      }
+        document.dispatchEvent(new Event('selectionchange'));
+        await this.delay(AUTO_INJECT_SELECTION_SYNC_MS);
 
-      const deadline = Date.now() + 2000;
-      let searchBar = this.findSearchBar();
-      let sendBtn = this.findSendButton(searchBar);
-      while (
-        Date.now() < deadline &&
-        (!sendBtn ||
-          sendBtn.classList.contains('microphone') ||
-          sendBtn.classList.contains('stop') ||
-          this.isSendButtonDisabled(sendBtn, this.getInnerMdButton(sendBtn)))
-      ) {
-        await this.delay(50);
-        searchBar = this.findSearchBar();
-        sendBtn = this.findSendButton(searchBar);
-      }
-
-      notifyGeminiBusinessSubmission();
-      noteGeTurnSubmitted();
-
-      if (
-        sendBtn &&
-        !sendBtn.classList.contains('microphone') &&
-        !sendBtn.classList.contains('stop') &&
-        !NON_SEND_ARIA_RE.test(this.getControlAriaLabel(sendBtn))
-      ) {
-        const innerBtn = this.getInnerMdButton(sendBtn);
-        if (!this.isSendButtonDisabled(sendBtn, innerBtn)) {
-          (innerBtn ?? sendBtn).click();
-          return true;
+        try {
+          const dt = new DataTransfer();
+          dt.setData('text/plain', promptText);
+          editor.dispatchEvent(
+            new ClipboardEvent('paste', {
+              bubbles: true,
+              cancelable: true,
+              composed: true,
+              clipboardData: dt,
+            }),
+          );
+        } catch {
+          // fall through to next insertion strategy
         }
-      }
+        await this.delay(AUTO_INJECT_RECONCILE_DELAY_MS);
 
-      return await this.submitWithEnterKey(searchBar);
-    } finally {
-      this.isAutoInjectingFirstTurn = false;
-    }
+        if (!hidden && this.getComposerText(editor).length < minExpectedLen) {
+          this.selectAllContent(editor);
+          try {
+            document.execCommand('insertText', false, promptText);
+          } catch {
+            // ignore
+          }
+          this.dispatchBackgroundInsertSignals(editor, promptText);
+          await this.delay(AUTO_INJECT_RECONCILE_DELAY_MS);
+        }
+
+        if (this.getComposerText(editor).length < minExpectedLen) {
+          this.selectAllContent(editor);
+          try {
+            editor.dispatchEvent(
+              new InputEvent('beforeinput', {
+                inputType: 'insertText',
+                data: promptText,
+                bubbles: true,
+                composed: true,
+                cancelable: true,
+              }),
+            );
+          } catch {
+            // ignore
+          }
+          await this.delay(AUTO_INJECT_RECONCILE_DELAY_MS);
+        }
+
+        if (this.getComposerText(editor).length < minExpectedLen) {
+          this.writeParagraphsIntoProseMirror(editor, promptText, 'replace');
+          this.moveCaretToEnd(editor);
+          this.dispatchBackgroundInsertSignals(editor, promptText);
+          await this.delay(AUTO_INJECT_RECONCILE_DELAY_MS);
+        }
+
+        const deadline = Date.now() + 2000;
+        let searchBar = this.findSearchBar();
+        let sendBtn = this.findSendButton(searchBar);
+        while (
+          Date.now() < deadline &&
+          (!sendBtn ||
+            sendBtn.classList.contains('microphone') ||
+            sendBtn.classList.contains('stop') ||
+            this.isSendButtonDisabled(sendBtn, this.getInnerMdButton(sendBtn)))
+        ) {
+          await this.delay(50);
+          searchBar = this.findSearchBar();
+          sendBtn = this.findSendButton(searchBar);
+        }
+
+        notifyGeminiBusinessSubmission();
+        noteGeTurnSubmitted();
+
+        if (
+          sendBtn &&
+          !sendBtn.classList.contains('microphone') &&
+          !sendBtn.classList.contains('stop') &&
+          !NON_SEND_ARIA_RE.test(this.getControlAriaLabel(sendBtn))
+        ) {
+          const innerBtn = this.getInnerMdButton(sendBtn);
+          if (!this.isSendButtonDisabled(sendBtn, innerBtn)) {
+            (innerBtn ?? sendBtn).click();
+            return true;
+          }
+        }
+
+        return await this.submitWithEnterKey(searchBar);
+      } finally {
+        this.isAutoInjectingFirstTurn = false;
+      }
+    });
   }
 
   private async waitForSwarmResponseAndReport(
@@ -2667,7 +3198,10 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
       }
 
       if (assignment.model) {
-        await this.trySelectSwarmModel(assignment.model);
+        const picked = await this.trySelectSwarmModel(assignment.model);
+        this.selectedSwarmModel = picked ?? this.readCurrentSelectedModel();
+      } else {
+        this.selectedSwarmModel = this.readCurrentSelectedModel();
       }
 
       await this.waitForMcpToolsHydration();
@@ -2772,10 +3306,31 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
 
   private getGeminiBusinessButtonStyles(): string {
     return `
+      /* Overflow-proof composer action toolbar protection (applies even in 'native' layout mode) */
+      div.actions-buttons.omnibar,
+      div.actions-buttons {
+        flex-wrap: wrap;
+        max-width: 100%;
+        min-width: 0;
+        box-sizing: border-box;
+        row-gap: 4px;
+        column-gap: 4px;
+      }
+
+      div.actions-gap {
+        flex: 1 1 8px;
+        min-width: 4px;
+      }
+
+      #mcp-popover-container,
       .mcp-popover-container {
         position: relative;
         display: inline-flex;
         align-items: center;
+        max-width: 100%;
+        flex-shrink: 1;
+        min-width: 0;
+        box-sizing: border-box;
       }
 
       .mcp-gemini-business-button-base {
@@ -2784,9 +3339,11 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
         justify-content: center;
         position: relative;
         box-sizing: border-box;
-        min-width: 30px;
-        height: 30px;
-        padding: 0 10px;
+        min-width: 0;
+        max-width: 100%;
+        flex-shrink: 1;
+        height: 28px;
+        padding: 0 8px;
         margin: 0 2px;
         border: 1px solid rgba(15, 23, 42, 0.12);
         border-radius: 9999px;
@@ -2795,7 +3352,7 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
         -webkit-backdrop-filter: blur(12px);
         color: #1e293b;
         font-family: 'Inter', 'Google Sans', -apple-system, BlinkMacSystemFont, Roboto, Arial, sans-serif;
-        font-size: 12px;
+        font-size: 11.5px;
         font-weight: 600;
         letter-spacing: -0.01em;
         line-height: 1;
@@ -2812,6 +3369,7 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
         -webkit-tap-highlight-color: transparent;
         outline: none;
         white-space: nowrap;
+        overflow: hidden;
         z-index: 1;
       }
 
@@ -2848,13 +3406,15 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
         display: inline-flex;
         align-items: center;
         justify-content: center;
-        gap: 5px;
+        gap: 4px;
+        min-width: 0;
+        overflow: hidden;
         position: relative;
         z-index: 1;
       }
 
       .mcp-gemini-business-button-text {
-        font-size: 12px;
+        font-size: 11.5px;
         font-weight: 600;
         line-height: 1;
         letter-spacing: 0.01em;
@@ -2864,20 +3424,25 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
 
       .mcp-gemini-business-button-base img,
       .mcp-gemini-business-button-base svg {
-        width: 15px !important;
-        height: 15px !important;
+        width: 14px !important;
+        height: 14px !important;
         border-radius: 4px;
         flex-shrink: 0;
       }
 
       /* Composer Context Ring + Speed Pill (#mcp-ge-telemetry-pill) */
+      #mcp-ge-telemetry-pill,
       .mcp-ge-telemetry-pill {
         display: inline-flex;
         align-items: center;
-        gap: 5px;
+        box-sizing: border-box;
+        gap: 4px;
         height: 28px;
-        padding: 0 9px 0 6px;
+        padding: 0 8px;
         margin: 0 2px;
+        max-width: 100%;
+        flex-shrink: 1;
+        min-width: 0;
         border-radius: 9999px;
         border: 1px solid rgba(15, 23, 42, 0.12);
         background: rgba(255, 255, 255, 0.88);
@@ -2885,12 +3450,13 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
         -webkit-backdrop-filter: blur(12px);
         color: #1e293b;
         font-family: 'Inter', 'Google Sans', -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
-        font-size: 11px;
+        font-size: 11.5px;
         font-weight: 600;
         font-variant-numeric: tabular-nums;
         line-height: 1;
         cursor: pointer;
         white-space: nowrap;
+        overflow: hidden;
         box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
         transition: background-color 160ms ease, border-color 160ms ease, color 160ms ease, transform 140ms ease;
         user-select: none;
@@ -2904,8 +3470,8 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
       }
 
       .mcp-ge-telemetry-pill .mcp-ge-ring {
-        width: 16px;
-        height: 16px;
+        width: 14px;
+        height: 14px;
         transform: rotate(-90deg);
         flex-shrink: 0;
       }
@@ -3035,6 +3601,23 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
         }
       }
 
+      @media (max-width: 680px) {
+        #mcp-ge-telemetry-pill .mcp-ge-speed,
+        .mcp-ge-telemetry-pill .mcp-ge-speed {
+          display: none !important;
+        }
+
+        #mcp-ge-telemetry-pill,
+        .mcp-ge-telemetry-pill {
+          padding: 0 6px;
+          gap: 4px;
+        }
+
+        .mcp-gemini-business-button-base {
+          padding: 0 7px;
+        }
+      }
+
       @media (prefers-contrast: high) {
         .mcp-gemini-business-button-base {
           border: 1px solid currentColor;
@@ -3137,6 +3720,6 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
   }
 
   private delay(ms: number): Promise<void> {
-    return new Promise(resolve => setTimeout(resolve, ms));
+    return bgDelay(ms);
   }
 }

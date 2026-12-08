@@ -33,7 +33,7 @@
           <div class="brand-text">
             <h1 class="brand-title">Supper Assistant GE</h1>
             <span class="cta-left">
-              <span id="version-label" class="brand-version">v0.8.0</span>
+              <span id="version-label" class="brand-version">v0.9.0</span>
               <button
                 id="popup-lang-toggle"
                 type="button"
@@ -116,8 +116,8 @@
         </div>
       </section>
 
-      <section class="glass-card orb-card" aria-labelledby="quick-pills-heading">
-        <div class="card-header">
+      <section class="glass-card orb-card vscode-card" aria-labelledby="quick-pills-heading">
+        <div class="orb-row">
           <span id="quick-pills-heading" class="card-label" data-i18n="popup.quickHeading">Speed · Layout · Cursor</span>
           <button
             id="popup-swarm-pill"
@@ -153,6 +153,24 @@
             title="Cycle AI Visual Cursor: Fast → Normal → Off"
           >
             <span id="popup-cursor-text">AI: Fast</span>
+          </button>
+        </div>
+        <div class="orb-row">
+          <button
+            id="popup-bg-browser-pill"
+            type="button"
+            class="orb-reset-btn is-done"
+            title="Background Browser Mode ON — Agents run in parallel without stealing focus (click to toggle)"
+          >
+            <span id="popup-bg-browser-text">BG: Zero-Focus</span>
+          </button>
+          <button
+            id="popup-window-mode-pill"
+            type="button"
+            class="orb-reset-btn is-done"
+            title="New-Chat Agent Mode: Background Pool (click to switch Background Pool ↔ Collapsed Group)"
+          >
+            <span id="popup-window-mode-text">Agents: Pool</span>
           </button>
         </div>
       </section>

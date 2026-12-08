@@ -23,6 +23,7 @@ import {
   querySelectorAllSiteAware,
   querySelectorInNodeRootOrDeep,
 } from '../../../utils/shadowDomTraversal';
+import { bgSetTimeout } from '../../../utils/bgTimer';
 
 const queryAllInNodeRootOrSiteAware = <T extends Element = HTMLElement>(
   node: Node | null | undefined,
@@ -274,8 +275,8 @@ const PATTERN_CACHE = {
   allFunctionPatterns: /(<function_calls>|<\/function_calls>|<invoke[^>]*>|<\/invoke>|<parameter[^>]*>|<\/parameter>)/g,
 };
 
-// Debounced rendering to prevent rapid-fire updates
-const renderingDebouncer = new Map<string, ReturnType<typeof setTimeout>>();
+// Debounced rendering to prevent rapid-fire updates (background-tab-safe via bgSetTimeout)
+const renderingDebouncer = new Map<string, () => void>();
 const RENDER_DEBOUNCE_MS = 16; // 16ms debounce (~1 frame at 60Hz) for responsive streaming rendering
 
 // Make resyncingBlocks globally accessible to prevent re-rendering during resync
@@ -344,13 +345,14 @@ const getCachedParameterContent = (blockId: string): Map<string, string> => {
  */
 const scheduleOptimizedRender = (blockId: string, target: HTMLElement): void => {
   // Clear any existing debounce timer
-  const existingTimer = renderingDebouncer.get(blockId);
-  if (existingTimer) {
-    clearTimeout(existingTimer);
+  const existingCancel = renderingDebouncer.get(blockId);
+  if (existingCancel) {
+    existingCancel();
+    renderingDebouncer.delete(blockId);
   }
 
-  // Schedule new render with debouncing
-  const timer = setTimeout(() => {
+  // Schedule new render with background-safe debouncing (unthrottled in hidden tabs)
+  const cancel = bgSetTimeout(() => {
     renderingDebouncer.delete(blockId);
 
     // Only render if not completed or resyncing
@@ -369,7 +371,7 @@ const scheduleOptimizedRender = (blockId: string, target: HTMLElement): void => 
     }
   }, RENDER_DEBOUNCE_MS);
 
-  renderingDebouncer.set(blockId, timer);
+  renderingDebouncer.set(blockId, cancel);
 };
 
 /**
@@ -802,7 +804,7 @@ export const resyncWithOriginalContent = (blockId: string): void => {
         const retryDelay = hasCleanlyClosedMarkup(originalContent)
           ? COMPLETION_STABILITY_THRESHOLD_CLOSED
           : INCOMPLETE_STABILITY_THRESHOLD;
-        setTimeout(() => {
+        bgSetTimeout(() => {
           if (completedStreams.has(blockId)) return;
           const latestContent = (originalPre.textContent || originalContent).trim();
           if (isCompletionStable(blockId, latestContent)) {
@@ -816,8 +818,8 @@ export const resyncWithOriginalContent = (blockId: string): void => {
       completionStabilityTracker.delete(blockId);
     }
 
-    // Always clean up the resync state quickly
-    setTimeout(() => {
+    // Always clean up the resync state quickly (background-safe)
+    bgSetTimeout(() => {
       resyncingBlocks.delete(blockId);
     }, 150);
   });

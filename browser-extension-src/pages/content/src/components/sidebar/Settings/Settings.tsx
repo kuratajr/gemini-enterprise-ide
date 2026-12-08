@@ -31,6 +31,16 @@ const BROWSER_CDP_ENABLED_KEY = 'mcp_browser_cdp_enabled';
 const SWARM_MAX_WORKERS_KEY = 'mcp_swarm_max_workers';
 const UI_LANGUAGE_SYNC_KEY = 'mcp_ui_language';
 
+export const BROWSER_BACKGROUND_MODE_KEY = 'mcp_browser_background_mode';
+export const DEFAULT_BROWSER_BACKGROUND_MODE = true;
+export const SWARM_WINDOW_MODE_KEY = 'mcp_swarm_window_mode';
+export type SwarmWindowMode = 'background-pool' | 'collapsed-group';
+export const DEFAULT_SWARM_WINDOW_MODE: SwarmWindowMode = 'background-pool';
+
+export function normalizeSwarmWindowMode(value: unknown): SwarmWindowMode {
+  return value === 'collapsed-group' ? 'collapsed-group' : DEFAULT_SWARM_WINDOW_MODE;
+}
+
 export const CHAT_LAYOUT_STORAGE_KEY = 'mcp_chat_layout_mode';
 export type ChatLayoutMode = 'pro-wide' | 'ultra-wide' | 'native';
 export const DEFAULT_CHAT_LAYOUT_MODE: ChatLayoutMode = 'pro-wide';
@@ -52,9 +62,9 @@ function getBrowserApi(): any {
 function getExtensionVersion(): string {
   try {
     const browserApi = getBrowserApi();
-    return String(browserApi?.runtime?.getManifest?.()?.version || '0.8.0');
+    return String(browserApi?.runtime?.getManifest?.()?.version || '0.9.0');
   } catch {
-    return '0.8.0';
+    return '0.9.0';
   }
 }
 
@@ -170,6 +180,29 @@ const AI_CURSOR_MODE_OPTIONS: Array<{
     labelVi: 'Tắt',
     hintEn: 'Hide the AI cursor overlay (browser actions still run normally).',
     hintVi: 'Tắt lớp phủ con trỏ AI (thao tác vẫn chạy bình thường).',
+  },
+];
+
+const SWARM_WINDOW_MODE_OPTIONS: Array<{
+  mode: SwarmWindowMode;
+  labelEn: string;
+  labelVi: string;
+  hintEn: string;
+  hintVi: string;
+}> = [
+  {
+    mode: 'background-pool',
+    labelEn: 'Background Pool',
+    labelVi: 'Cửa sổ nền',
+    hintEn: 'Default — runs New-Chat Agents in a dedicated non-focused background window (0 tab clutter in your main window).',
+    hintVi: 'Mặc định — chạy New-Chat Agents trong cửa sổ nền riêng không cướp focus (không làm rối tab cửa sổ chính).',
+  },
+  {
+    mode: 'collapsed-group',
+    labelEn: 'Collapsed Group',
+    labelVi: 'Nhóm tab thu gọn',
+    hintEn: 'Places New-Chat Agent tabs inside a compact collapsed Chrome Tab Group in your window.',
+    hintVi: 'Gom các tab New-Chat Agent vào một nhóm tab thu gọn ngay trong cửa sổ trình duyệt.',
   },
 ];
 
@@ -347,6 +380,8 @@ const Settings: React.FC = () => {
   const [autoLaunchVsCode, setAutoLaunchVsCode] = React.useState<boolean>(false);
   const [aiCursorMode, setAiCursorMode] = React.useState<AiCursorMode>('fast');
   const [browserCdpEnabled, setBrowserCdpEnabled] = React.useState<boolean>(false);
+  const [browserBackgroundMode, setBrowserBackgroundMode] = React.useState<boolean>(DEFAULT_BROWSER_BACKGROUND_MODE);
+  const [swarmWindowMode, setSwarmWindowMode] = React.useState<SwarmWindowMode>(DEFAULT_SWARM_WINDOW_MODE);
   const [swarmMaxWorkers, setSwarmMaxWorkers] = React.useState<number>(DEFAULT_SWARM_MAX_WORKERS);
   const [hasAllUrlsAccess, setHasAllUrlsAccess] = React.useState<boolean | null>(null);
   const [browserBridgeSettings, setBrowserBridgeSettings] = React.useState<BrowserBridgeSettings | null>(null);
@@ -397,6 +432,8 @@ const Settings: React.FC = () => {
             EXECUTION_MODE_KEY,
             AI_CURSOR_MODE_KEY,
             BROWSER_CDP_ENABLED_KEY,
+            BROWSER_BACKGROUND_MODE_KEY,
+            SWARM_WINDOW_MODE_KEY,
             SWARM_MAX_WORKERS_KEY,
             CHAT_LAYOUT_STORAGE_KEY,
           ]);
@@ -406,6 +443,8 @@ const Settings: React.FC = () => {
             setExecutionMode(normalizeExecutionMode(result?.[EXECUTION_MODE_KEY]));
             setAiCursorMode(normalizeAiCursorMode(result?.[AI_CURSOR_MODE_KEY]));
             setBrowserCdpEnabled(!isFirefox && result?.[BROWSER_CDP_ENABLED_KEY] === true);
+            setBrowserBackgroundMode(result?.[BROWSER_BACKGROUND_MODE_KEY] !== false);
+            setSwarmWindowMode(normalizeSwarmWindowMode(result?.[SWARM_WINDOW_MODE_KEY]));
             setSwarmMaxWorkers(normalizeSwarmMaxWorkers(result?.[SWARM_MAX_WORKERS_KEY]));
             setChatLayoutMode(normalizeChatLayoutMode(result?.[CHAT_LAYOUT_STORAGE_KEY]));
           }
@@ -442,6 +481,12 @@ const Settings: React.FC = () => {
         }
         if (changes[BROWSER_CDP_ENABLED_KEY]) {
           setBrowserCdpEnabled(!isFirefox && changes[BROWSER_CDP_ENABLED_KEY].newValue === true);
+        }
+        if (changes[BROWSER_BACKGROUND_MODE_KEY]) {
+          setBrowserBackgroundMode(changes[BROWSER_BACKGROUND_MODE_KEY].newValue !== false);
+        }
+        if (changes[SWARM_WINDOW_MODE_KEY]) {
+          setSwarmWindowMode(normalizeSwarmWindowMode(changes[SWARM_WINDOW_MODE_KEY].newValue));
         }
         if (changes[SWARM_MAX_WORKERS_KEY]) {
           setSwarmMaxWorkers(normalizeSwarmMaxWorkers(changes[SWARM_MAX_WORKERS_KEY].newValue));
@@ -841,6 +886,34 @@ const Settings: React.FC = () => {
     logMessage(`[Settings] Trusted CDP Mouse Input set to: ${next}`);
   };
 
+  const handleToggleBrowserBackgroundMode = () => {
+    const next = !browserBackgroundMode;
+    setBrowserBackgroundMode(next);
+    try {
+      const browserApi = getBrowserApi();
+      if (browserApi?.storage?.local) {
+        void browserApi.storage.local.set({ [BROWSER_BACKGROUND_MODE_KEY]: next });
+      }
+    } catch (error) {
+      logger.error('[Settings] Failed to persist mcp_browser_background_mode:', error);
+    }
+    logMessage(`[Settings] Zero-Focus Background Browser Mode set to: ${next}`);
+  };
+
+  const handleSwarmWindowModeChange = (mode: SwarmWindowMode) => {
+    const next = normalizeSwarmWindowMode(mode);
+    setSwarmWindowMode(next);
+    try {
+      const browserApi = getBrowserApi();
+      if (browserApi?.storage?.local) {
+        void browserApi.storage.local.set({ [SWARM_WINDOW_MODE_KEY]: next });
+      }
+    } catch (error) {
+      logger.error('[Settings] Failed to persist mcp_swarm_window_mode:', error);
+    }
+    logMessage(`[Settings] New-Chat Agent Window Mode set to: ${next}`);
+  };
+
   const handleSwarmMaxWorkersChange = (raw: number | string) => {
     const next = normalizeSwarmMaxWorkers(raw);
     setSwarmMaxWorkers(next);
@@ -969,6 +1042,7 @@ const Settings: React.FC = () => {
   const activeLayoutOption = CHAT_LAYOUT_OPTIONS.find(option => option.mode === chatLayoutMode);
   const activeExecutionOption = EXECUTION_MODE_OPTIONS.find(option => option.mode === executionMode);
   const activeCursorOption = AI_CURSOR_MODE_OPTIONS.find(option => option.mode === aiCursorMode);
+  const activeSwarmWindowModeOption = SWARM_WINDOW_MODE_OPTIONS.find(option => option.mode === swarmWindowMode);
   const hubVersionMatches = Boolean(hubEnv.version && hubEnv.version === extVersion);
   const hubVersionMismatch = Boolean(hubEnv.version && hubEnv.version !== extVersion);
 
@@ -1309,6 +1383,44 @@ const Settings: React.FC = () => {
             )}
           </p>
         </div>
+
+        {/* New-Chat Agent Window Mode segmented selector */}
+        <div className="space-y-1.5 pt-2 border-t border-slate-200/70 dark:border-white/10">
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-xs font-medium text-slate-700 dark:text-slate-200">
+              {bi('New-Chat Agent Window Mode', 'Chế độ cửa sổ New-Chat Agent')}
+            </div>
+            <span className={cn('stats-chip', swarmWindowMode === 'background-pool' ? 'streaming' : 'muted')}>
+              {swarmWindowMode === 'collapsed-group'
+                ? bi('Collapsed Group', 'Nhóm thu gọn')
+                : bi('Background Pool', 'Cửa sổ nền')}
+            </span>
+          </div>
+          <div
+            className="sidebar-segment-group"
+            role="radiogroup"
+            aria-label={bi('New-Chat Agent Window Mode', 'Chế độ cửa sổ New-Chat Agent')}>
+            {SWARM_WINDOW_MODE_OPTIONS.map(option => (
+              <button
+                key={option.mode}
+                type="button"
+                role="radio"
+                aria-checked={swarmWindowMode === option.mode}
+                title={isVi ? option.hintVi : option.hintEn}
+                onClick={() => handleSwarmWindowModeChange(option.mode)}
+                className={cn('sidebar-segment-btn', swarmWindowMode === option.mode && 'active')}>
+                {isVi ? option.labelVi : option.labelEn}
+              </button>
+            ))}
+          </div>
+          <p className="text-[11px] leading-snug text-slate-500 dark:text-slate-400">
+            {activeSwarmWindowModeOption
+              ? isVi
+                ? activeSwarmWindowModeOption.hintVi
+                : activeSwarmWindowModeOption.hintEn
+              : ''}
+          </p>
+        </div>
       </div>
 
       {/* Browser Tools Permissions (11 Browser Tools — 1-click unlock) */}
@@ -1396,6 +1508,37 @@ const Settings: React.FC = () => {
                 : bi('Grant Browser Access', 'Mở cấp quyền Trình duyệt')}
           </span>
         </button>
+
+        {/* Background Browser Mode (Zero-Focus Parallel) */}
+        <div className="space-y-1.5 pt-2 border-t border-slate-200/70 dark:border-white/10">
+          <div className="sidebar-switch-row">
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className="text-xs font-medium text-slate-700 dark:text-slate-200">
+                  {bi('Background Browser Mode (Zero-Focus Parallel)', 'Trình duyệt chạy nền (Zero-Focus song song)')}
+                </span>
+                <span className={cn('stats-chip', browserBackgroundMode ? 'streaming' : 'muted')}>
+                  {browserBackgroundMode ? bi('Zero-Focus ON', 'Zero-Focus BẬT') : bi('Foreground', 'Chạy nổi')}
+                </span>
+              </div>
+              <p className="text-[10.5px] leading-snug text-slate-500 dark:text-slate-400">
+                {bi(
+                  'Agents open, interact, and capture tabs in parallel in a background pool window without stealing your window focus.',
+                  'Agent mở, tương tác và chụp tab song song trong cửa sổ nền mà không cướp tiêu điểm cửa sổ của bạn.',
+                )}
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={browserBackgroundMode}
+              aria-label={bi('Background Browser Mode (Zero-Focus Parallel)', 'Trình duyệt chạy nền (Zero-Focus song song)')}
+              onClick={handleToggleBrowserBackgroundMode}
+              className="sidebar-switch">
+              <span className="sidebar-switch-thumb" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
 
         {/* Browser AI Cursor mode */}
         <div className="space-y-1.5 pt-2 border-t border-slate-200/70 dark:border-white/10">

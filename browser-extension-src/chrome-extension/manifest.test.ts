@@ -34,9 +34,9 @@ test('GA host is included only when both GA build keys are present', () => {
   assert.ok(buildHostPermissions(hasGa).includes('*://*.google-analytics.com/*'));
 });
 
-test('shipped manifest uses the synced 0.8.0 package version and carries no upstream admin address', () => {
-  assert.equal(manifest.version, '0.8.0');
-  assert.equal(manifest.version_name, 'v0.8.0');
+test('shipped manifest uses the synced 0.9.0 package version and carries no upstream admin address', () => {
+  assert.equal(manifest.version, '0.9.0');
+  assert.equal(manifest.version_name, 'v0.9.0');
   assert.equal(manifest.version_name, `v${manifest.version}`);
   assert.ok(!JSON.stringify(manifest).includes('admin@mcpsuperassistant.ai'));
 });

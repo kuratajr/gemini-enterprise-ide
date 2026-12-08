@@ -348,9 +348,15 @@ class MockDomEvent {
   }
 }
 
-function createIsolatedPageSandbox() {
+function createIsolatedPageSandbox(options?: {
+  visibilityState?: 'visible' | 'hidden';
+  hidden?: boolean;
+  freezeRaf?: boolean;
+  freezeTimers?: boolean;
+}) {
   let now = 0;
   let nextTimerId = 1;
+  let rafCalls = 0;
   const timers = new Map<number, { fireAt: number; delay: number; cb: () => void; cleared: boolean }>();
   const scheduledDelays: number[] = [];
 
@@ -364,6 +370,8 @@ function createIsolatedPageSandbox() {
 
   const documentObj = {
     title: 'Test Page',
+    visibilityState: options?.visibilityState ?? 'visible',
+    hidden: options?.hidden ?? (options?.visibilityState === 'hidden'),
     documentElement: docEl,
     body,
     activeElement: body as MockNode,
@@ -383,7 +391,7 @@ function createIsolatedPageSandbox() {
     // Short timers (< 500ms, e.g., animation steps / fallback timers) auto-complete asynchronously
     // via microtask/macrotask so awaiting `animateAiCursorInPage` / `doInteract` resolves promptly
     // without blocking tests, while the 1500ms idle fade timer stays inspectable on the clock.
-    if (safeDelay < 500) {
+    if (!options?.freezeTimers && safeDelay < 500) {
       queueMicrotask(() => {
         if (!entry.cleared) {
           entry.cleared = true;
@@ -405,17 +413,20 @@ function createIsolatedPageSandbox() {
   };
 
   const rafMock = (cb: () => void) => {
+    rafCalls += 1;
     const id = nextTimerId++;
     const entry = { fireAt: now + 16, delay: 16, cb, cleared: false };
     timers.set(id, entry);
-    queueMicrotask(() => {
-      if (!entry.cleared) {
-        entry.cleared = true;
-        timers.delete(id);
-        now += 40;
-        entry.cb();
-      }
-    });
+    if (!options?.freezeRaf) {
+      queueMicrotask(() => {
+        if (!entry.cleared) {
+          entry.cleared = true;
+          timers.delete(id);
+          now += 40;
+          entry.cb();
+        }
+      });
+    }
     return id;
   };
 
@@ -501,6 +512,7 @@ function createIsolatedPageSandbox() {
     elementsByPoint,
     scheduledDelays,
     scrollToCalls,
+    getRafCalls: () => rafCalls,
     runSerializedSource,
     advanceTime,
   };
@@ -982,4 +994,123 @@ test('doInteract supports select, check, uncheck, scroll, get, press, press_ente
 
   const badActionRes = await interact('teleport', null, '#agree', null, null, null, null, 'off', null);
   assert.equal(badActionRes.ok, false);
+});
+
+// ---------------------------------------------------------------------------
+// 7. Hidden / background-tab 0ms immediate positioning (never hangs on rAF)
+// ---------------------------------------------------------------------------
+
+test('animateAiCursorInPage skips rAF immediately (0ms) in hidden tabs while positioning Shadow DOM cursor at target', async () => {
+  // Case A: document.visibilityState === 'hidden' with completely frozen rAF & timers
+  const env1 = createIsolatedPageSandbox({
+    visibilityState: 'hidden',
+    hidden: false,
+    freezeRaf: true,
+    freezeTimers: true,
+  });
+  const animate1 = env1.runSerializedSource<typeof animateAiCursorInPage>(viteAnimateFnSrc);
+
+  const startedAt = Date.now();
+  const res1 = await animate1(
+    320,
+    180,
+    'click',
+    { left: 260, top: 160, width: 120, height: 40 },
+    'normal',
+    true,
+  );
+  const elapsedMs = Date.now() - startedAt;
+
+  assert.deepEqual({ ...res1 }, { ok: true, x: 320, y: 180 });
+  assert.equal(env1.getRafCalls(), 0, 'hidden tab must never call requestAnimationFrame');
+  assert.ok(
+    !env1.scheduledDelays.includes(285) && !env1.scheduledDelays.includes(155),
+    `hidden tab must not schedule glide fallback timers, got: ${JSON.stringify(env1.scheduledDelays)}`,
+  );
+  assert.ok(elapsedMs < 100, `hidden tab cursor positioning should resolve immediately, took ${elapsedMs}ms`);
+
+  const host1 = env1.documentObj.getElementById('mcp-ge-ai-cursor-host');
+  assert.ok(host1?.shadowRoot, 'Shadow DOM cursor host must still mount in hidden tab');
+  const pointer1 = host1.shadowRoot.querySelector('.mcp-ai-pointer');
+  const label1 = host1.shadowRoot.querySelector('.mcp-ai-label');
+  const highlight1 = host1.shadowRoot.querySelector('.mcp-ai-highlight');
+  assert.equal(pointer1?.style.transform, 'translate3d(320px, 180px, 0)');
+  assert.equal(label1?.textContent, 'AI \u00b7 click');
+  assert.equal(highlight1?.style.opacity, '1');
+  assert.deepEqual({ ...(env1.windowObj.__mcpAiCursorPos as Record<string, unknown>) }, { x: 320, y: 180 });
+
+  // Case B: document.hidden === true (even if visibilityState is not 'hidden')
+  const env2 = createIsolatedPageSandbox({
+    visibilityState: 'visible',
+    hidden: true,
+    freezeRaf: true,
+    freezeTimers: true,
+  });
+  const animate2 = env2.runSerializedSource<typeof animateAiCursorInPage>(viteAnimateFnSrc);
+
+  const res2 = await animate2(710, 415, 'hover', null, 'fast', false);
+  assert.deepEqual({ ...res2 }, { ok: true, x: 710, y: 415 });
+  assert.equal(env2.getRafCalls(), 0, 'document.hidden === true must also skip requestAnimationFrame');
+  const pointer2 = env2.documentObj.getElementById('mcp-ge-ai-cursor-host')?.shadowRoot?.querySelector('.mcp-ai-pointer');
+  assert.equal(pointer2?.style.transform, 'translate3d(710px, 415px, 0)');
+  assert.deepEqual({ ...(env2.windowObj.__mcpAiCursorPos as Record<string, unknown>) }, { x: 710, y: 415 });
+});
+
+test('doInteract inline cursor animator & drag complete immediately (0ms, 0 rAF) in hidden background tabs', async () => {
+  const env = createIsolatedPageSandbox({
+    visibilityState: 'hidden',
+    hidden: true,
+    freezeRaf: true,
+    freezeTimers: true,
+  });
+  const interact = env.runSerializedSource<typeof doInteract>(viteDoInteractFnSrc);
+
+  const btn = new MockNode('BUTTON');
+  btn.id = 'bg-btn';
+  btn.textContent = 'Run Background';
+  btn.setAttribute('data-mcp-idx', '0');
+  btn.rect = { left: 100, top: 140, width: 120, height: 40 }; // center (160, 160)
+  env.body.appendChild(btn);
+  env.elementsByPoint.set('160,160', btn);
+
+  const dst = new MockNode('DIV');
+  dst.id = 'bg-dst';
+  dst.setAttribute('data-mcp-idx', '1');
+  dst.rect = { left: 400, top: 260, width: 80, height: 40 }; // center (440, 280)
+  env.body.appendChild(dst);
+  env.elementsByPoint.set('440,280', dst);
+
+  const input = new MockInputElement('INPUT');
+  input.id = 'bg-input';
+  input.setAttribute('data-mcp-idx', '2');
+  input.rect = { left: 80, top: 320, width: 200, height: 32 }; // center (180, 336)
+  env.body.appendChild(input);
+
+  // 1. Click in hidden tab with frozen rAF & timers
+  const clickRes = await interact('click', 0, null, null, null, null, null, 'normal', null);
+  assert.equal(clickRes.ok, true);
+  assert.equal(clickRes.x, 160);
+  assert.equal(clickRes.y, 160);
+  assert.equal(env.getRafCalls(), 0, 'doInteract click in hidden tab must not invoke rAF');
+  assert.ok(btn.dispatchedEvents.some(e => e.type === 'click'), 'click event must still dispatch in hidden tab');
+
+  const pointer = env.documentObj.getElementById('mcp-ge-ai-cursor-host')?.shadowRoot?.querySelector('.mcp-ai-pointer');
+  assert.equal(pointer?.style.transform, 'translate3d(160px, 160px, 0)');
+  assert.deepEqual({ ...(env.windowObj.__mcpAiCursorPos as Record<string, unknown>) }, { x: 160, y: 160 });
+
+  // 2. Fill in hidden tab with frozen rAF & timers
+  const fillRes = await interact('fill', 2, null, 'bg-value', null, null, null, 'normal', null);
+  assert.equal(fillRes.ok, true);
+  assert.equal(input.value, 'bg-value');
+  assert.equal(env.getRafCalls(), 0, 'doInteract fill in hidden tab must not invoke rAF');
+  assert.equal(pointer?.style.transform, 'translate3d(180px, 336px, 0)');
+
+  // 3. Drag in hidden tab with frozen rAF & timers (stepDelay must be 0 so it never stalls!)
+  const dragRes = await interact('drag', 0, null, null, null, null, null, 'normal', { toIndex: 1 });
+  assert.equal(dragRes.ok, true);
+  assert.equal(dragRes.x, 440);
+  assert.equal(dragRes.y, 280);
+  assert.equal(env.getRafCalls(), 0, 'doInteract drag in hidden tab must not invoke rAF');
+  assert.equal(pointer?.style.transform, 'translate3d(440px, 280px, 0)');
+  assert.ok(dst.dispatchedEvents.some(e => e.type === 'mouseup'));
 });

@@ -311,11 +311,13 @@ export async function animateAiCursorInPage(
   const startY = typeof prev?.y === 'number' && Number.isFinite(prev.y) ? prev.y : Math.round(vh / 2);
   const durationMs = resolvedMode === 'normal' ? 260 : 130;
 
-  pointerEl.classList.remove('mcp-ai-clicking');
-  pointerEl.style.transform = 'translate3d(' + startX + 'px, ' + startY + 'px, 0)';
-
+  const isHiddenTab = document.visibilityState === 'hidden' || document.hidden === true;
   const dist = Math.hypot(endX - startX, endY - startY);
-  if (dist >= 1 && durationMs > 0) {
+
+  pointerEl.classList.remove('mcp-ai-clicking');
+
+  if (!isHiddenTab && dist >= 1 && durationMs > 0) {
+    pointerEl.style.transform = 'translate3d(' + startX + 'px, ' + startY + 'px, 0)';
     await new Promise<void>(resolve => {
       const nowFn =
         typeof performance !== 'undefined' && typeof performance.now === 'function'
@@ -371,6 +373,8 @@ export async function animateAiCursorInPage(
       }
     });
   } else {
+    // Background/hidden tab (or zero distance): skip rAF glide loop immediately (0ms stall)
+    // while positioning the Shadow DOM cursor directly at (endX, endY).
     pointerEl.style.transform = 'translate3d(' + endX + 'px, ' + endY + 'px, 0)';
   }
 
@@ -379,13 +383,15 @@ export async function animateAiCursorInPage(
   if (isClick) {
     rippleEl.style.left = endX + 'px';
     rippleEl.style.top = endY + 'px';
-    rippleEl.classList.remove('mcp-ai-ripple-active');
-    void rippleEl.offsetWidth;
-    rippleEl.classList.add('mcp-ai-ripple-active');
-    pointerEl.classList.add('mcp-ai-clicking');
-    setTimeout(() => {
-      pointerEl.classList.remove('mcp-ai-clicking');
-    }, 140);
+    if (!isHiddenTab) {
+      rippleEl.classList.remove('mcp-ai-ripple-active');
+      void rippleEl.offsetWidth;
+      rippleEl.classList.add('mcp-ai-ripple-active');
+      pointerEl.classList.add('mcp-ai-clicking');
+      setTimeout(() => {
+        pointerEl.classList.remove('mcp-ai-clicking');
+      }, 140);
+    }
   }
 
   win.__mcpAiCursorFadeTimer = setTimeout(() => {

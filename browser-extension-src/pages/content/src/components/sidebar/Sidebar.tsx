@@ -8,6 +8,12 @@ import ConsentBanner from './ConsentBanner';
 import AvailableTools from './AvailableTools/AvailableTools';
 import InstructionManager from './Instructions/InstructionManager';
 import Settings, {
+  BROWSER_BACKGROUND_MODE_KEY,
+  DEFAULT_BROWSER_BACKGROUND_MODE,
+  SWARM_WINDOW_MODE_KEY,
+  DEFAULT_SWARM_WINDOW_MODE,
+  normalizeSwarmWindowMode,
+  type SwarmWindowMode,
   CHAT_LAYOUT_STORAGE_KEY,
   DEFAULT_CHAT_LAYOUT_MODE,
   normalizeChatLayoutMode,
@@ -80,11 +86,78 @@ interface UsageSummaryPayload {
 
 interface SwarmWorkerSummary {
   name?: string;
+  role?: string;
   status?: string;
+  tabId?: number | null;
+  model?: string;
+  requestedModel?: string;
+  selectedModel?: string;
+  chatUrl?: string;
+  site?: string;
+  windowMode?: string;
+  createdAt?: number;
+  updatedAt?: number;
 }
 
 interface SwarmStatePayload {
-  workers?: Record<string, SwarmWorkerSummary>;
+  workers?: SwarmWorkerSummary[] | Record<string, SwarmWorkerSummary>;
+  activeCount?: number;
+  maxWorkers?: number;
+}
+
+const SWARM_STORAGE_KEY = 'mcp_ge_swarm_v1';
+const QUICK_AGENT_MODEL_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: '', label: 'Auto' },
+  { value: 'Gemini 2.5 Pro', label: 'Gemini 2.5 Pro' },
+  { value: 'Gemini 2.5 Flash', label: 'Gemini 2.5 Flash' },
+  { value: 'Thinking', label: 'Thinking' },
+];
+
+function isSwarmWorkerActive(status?: string): boolean {
+  const s = String(status || '').toLowerCase();
+  return s === 'spawning' || s === 'working' || s === 'waiting';
+}
+
+function resolveWorkerDisplayModel(worker: SwarmWorkerSummary): string {
+  const selected = typeof worker.selectedModel === 'string' ? worker.selectedModel.trim() : '';
+  if (selected) return selected;
+  const requested = typeof worker.requestedModel === 'string' ? worker.requestedModel.trim() : '';
+  if (requested) return requested;
+  const fallback = typeof worker.model === 'string' ? worker.model.trim() : '';
+  return fallback || 'Auto';
+}
+
+function hasValidChatUrl(chatUrl?: string): boolean {
+  return typeof chatUrl === 'string' && /^https?:\/\//i.test(chatUrl.trim());
+}
+
+function normalizeSwarmWorkerList(payload: SwarmStatePayload | null): SwarmWorkerSummary[] {
+  if (!payload || !payload.workers) return [];
+  const rawList = Array.isArray(payload.workers)
+    ? payload.workers
+    : typeof payload.workers === 'object'
+      ? Object.values(payload.workers)
+      : [];
+  return rawList
+    .filter((w): w is SwarmWorkerSummary => Boolean(w && typeof w === 'object'))
+    .slice()
+    .sort((a, b) => {
+      const aAct = isSwarmWorkerActive(a.status) ? 1 : 0;
+      const bAct = isSwarmWorkerActive(b.status) ? 1 : 0;
+      if (aAct !== bAct) return bAct - aAct;
+      const aTs = Number(a.updatedAt || a.createdAt || 0);
+      const bTs = Number(b.updatedAt || b.createdAt || 0);
+      return bTs - aTs;
+    });
+}
+
+function detectCurrentGeminiSite(): 'business' | 'gemini' {
+  try {
+    const host = typeof window !== 'undefined' ? String(window.location.hostname || '').toLowerCase() : '';
+    return host === 'gemini.google.com' ? 'gemini' : 'business';
+  } catch {
+    return 'business';
+  }
 }
 
 const DASHBOARD_INITIAL_TAB_KEY = 'mcp_dashboard_initial_tab';
@@ -98,9 +171,9 @@ function getBrowserApi(): any {
 function getExtensionVersion(): string {
   try {
     const browserApi = getBrowserApi();
-    return String(browserApi?.runtime?.getManifest?.()?.version || '0.8.0');
+    return String(browserApi?.runtime?.getManifest?.()?.version || '0.9.0');
   } catch {
-    return '0.8.0';
+    return '0.9.0';
   }
 }
 
@@ -433,11 +506,18 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
   const [autoLaunchVsCode, setAutoLaunchVsCode] = useState<boolean>(false);
   const lastAutoLaunchAtRef = useRef<number>(0);
 
-  // Live session telemetry + today's usage summary + Swarm worker count
+  // Live session telemetry + today's usage summary + Swarm New-Chat Agents
   const [liveTelemetry, setLiveTelemetry] = useState<LiveSessionTelemetry>(() => getLiveSessionTelemetry());
   const [usageSummary, setUsageSummary] = useState<UsageSummaryPayload | null>(null);
+  const [swarmWorkers, setSwarmWorkers] = useState<SwarmWorkerSummary[]>([]);
   const [activeSwarmWorkers, setActiveSwarmWorkers] = useState<number>(0);
   const [totalSwarmWorkers, setTotalSwarmWorkers] = useState<number>(0);
+  const [quickAgentModel, setQuickAgentModel] = useState<string>('');
+  const [quickAgentBrief, setQuickAgentBrief] = useState<string>('');
+  const [isSpawningQuickAgent, setIsSpawningQuickAgent] = useState<boolean>(false);
+  const [quickAgentFeedback, setQuickAgentFeedback] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null);
+  const [swarmWindowMode, setSwarmWindowMode] = useState<SwarmWindowMode>(DEFAULT_SWARM_WINDOW_MODE);
+  const [browserBackgroundMode, setBrowserBackgroundMode] = useState<boolean>(DEFAULT_BROWSER_BACKGROUND_MODE);
   const [executionMode, setExecutionMode] = useState<ExecutionMode>(DEFAULT_EXECUTION_MODE);
   const [hubHealth, setHubHealth] = useState<HubHealthSnapshot | null>(null);
 
@@ -734,32 +814,97 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
     });
   }, []);
 
-  // Poll today's usage summary & Swarm worker state when Stats tab is open
+  const fetchSwarmWorkers = useCallback(async () => {
+    const browserApi = getBrowserApi();
+    if (!browserApi?.runtime?.sendMessage) return;
+    try {
+      let swarmRes = await Promise.resolve(
+        browserApi.runtime.sendMessage({ type: 'mcp:get-swarm-dashboard-state' }),
+      ).catch(() => null);
+      if (!swarmRes?.ok) {
+        swarmRes = await Promise.resolve(browserApi.runtime.sendMessage({ type: 'mcp:swarm-get-state' })).catch(
+          () => null,
+        );
+      }
+      const swarmData = (swarmRes?.data ?? swarmRes) as SwarmStatePayload | null;
+      const list = normalizeSwarmWorkerList(swarmData);
+      const active =
+        typeof swarmData?.activeCount === 'number' && Number.isFinite(swarmData.activeCount)
+          ? Math.max(0, swarmData.activeCount)
+          : list.filter(w => isSwarmWorkerActive(w.status)).length;
+      setSwarmWorkers(list);
+      setActiveSwarmWorkers(active);
+      setTotalSwarmWorkers(list.length);
+    } catch {
+      // ignore invalidated context
+    }
+  }, []);
+
+  // Sync v0.9.0 background browser mode, New-Chat Agent window mode & live Swarm state changes
   useEffect(() => {
-    if (!sidebarVisible || activeTab !== 'stats') return;
+    let mounted = true;
+    const browserApi = getBrowserApi();
+    if (browserApi?.storage?.local) {
+      void Promise.resolve(
+        browserApi.storage.local.get([BROWSER_BACKGROUND_MODE_KEY, SWARM_WINDOW_MODE_KEY]),
+      )
+        .then((res: Record<string, unknown> | undefined) => {
+          if (!mounted) return;
+          setBrowserBackgroundMode(res?.[BROWSER_BACKGROUND_MODE_KEY] !== false);
+          setSwarmWindowMode(normalizeSwarmWindowMode(res?.[SWARM_WINDOW_MODE_KEY]));
+        })
+        .catch(() => undefined);
+    }
+    if (!browserApi?.storage?.onChanged) {
+      return () => {
+        mounted = false;
+      };
+    }
+    const onSwarmStorageChanged = (changes: StorageChangeMap, areaName: string) => {
+      if (areaName !== 'local') return;
+      if (changes[BROWSER_BACKGROUND_MODE_KEY]) {
+        setBrowserBackgroundMode(changes[BROWSER_BACKGROUND_MODE_KEY].newValue !== false);
+      }
+      if (changes[SWARM_WINDOW_MODE_KEY]) {
+        setSwarmWindowMode(normalizeSwarmWindowMode(changes[SWARM_WINDOW_MODE_KEY].newValue));
+      }
+      if (changes[SWARM_STORAGE_KEY]) {
+        void fetchSwarmWorkers();
+      }
+    };
+    browserApi.storage.onChanged.addListener(onSwarmStorageChanged);
+    return () => {
+      mounted = false;
+      try {
+        browserApi.storage.onChanged.removeListener(onSwarmStorageChanged);
+      } catch {
+        // ignore invalidated context
+      }
+    };
+  }, [fetchSwarmWorkers]);
+
+  // Poll today's usage summary & Swarm New-Chat Agents when panel is open
+  useEffect(() => {
+    if (!sidebarVisible) return;
     let mounted = true;
 
     const loadStatsData = async () => {
       const browserApi = getBrowserApi();
       if (!browserApi?.runtime?.sendMessage) return;
       try {
-        const [usageRes, swarmRes] = await Promise.all([
-          Promise.resolve(browserApi.runtime.sendMessage({ type: 'mcp:usage-get-summary' })).catch(() => null),
-          Promise.resolve(browserApi.runtime.sendMessage({ type: 'mcp:swarm-get-state' })).catch(() => null),
-        ]);
-        if (!mounted) return;
-        if (usageRes?.ok && usageRes.data) {
-          setUsageSummary(usageRes.data as UsageSummaryPayload);
+        const tasks: Array<Promise<any>> = [fetchSwarmWorkers()];
+        if (activeTab === 'stats') {
+          tasks.push(
+            Promise.resolve(browserApi.runtime.sendMessage({ type: 'mcp:usage-get-summary' }))
+              .then(usageRes => {
+                if (mounted && usageRes?.ok && usageRes.data) {
+                  setUsageSummary(usageRes.data as UsageSummaryPayload);
+                }
+              })
+              .catch(() => undefined),
+          );
         }
-        const swarmData = (swarmRes?.data ?? swarmRes) as SwarmStatePayload | null;
-        if (swarmData && swarmData.workers && typeof swarmData.workers === 'object') {
-          const workers = Object.values(swarmData.workers);
-          const active = workers.filter(
-            w => w?.status === 'spawning' || w?.status === 'working' || w?.status === 'waiting',
-          ).length;
-          setActiveSwarmWorkers(active);
-          setTotalSwarmWorkers(workers.length);
-        }
+        await Promise.all(tasks);
       } catch {
         // ignore invalidated context
       }
@@ -768,13 +913,125 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
     void loadStatsData();
     const intervalId = setInterval(() => {
       void loadStatsData();
-    }, 8000);
+    }, activeTab === 'stats' ? 6000 : 12000);
 
     return () => {
       mounted = false;
       clearInterval(intervalId);
     };
-  }, [sidebarVisible, activeTab]);
+  }, [sidebarVisible, activeTab, fetchSwarmWorkers]);
+
+  const handleOpenAgentChat = useCallback(
+    async (workerName: string) => {
+      if (!workerName) return;
+      const browserApi = getBrowserApi();
+      if (!browserApi?.runtime?.sendMessage) return;
+      try {
+        const res = await Promise.resolve(
+          browserApi.runtime.sendMessage({ type: 'mcp:swarm-open-chat', name: workerName }),
+        );
+        if (!res?.ok) {
+          setQuickAgentFeedback({
+            tone: 'error',
+            text:
+              typeof res?.error === 'string' && res.error
+                ? res.error
+                : bi('Unable to open agent chat', 'Không thể mở cuộc trò chuyện của agent'),
+          });
+        } else {
+          setQuickAgentFeedback(null);
+        }
+      } catch (err) {
+        setQuickAgentFeedback({
+          tone: 'error',
+          text: err instanceof Error ? err.message : bi('Unable to open agent chat', 'Không thể mở cuộc trò chuyện'),
+        });
+      }
+    },
+    [bi],
+  );
+
+  const handleQuickSpawnAgent = useCallback(async () => {
+    const trimmed = quickAgentBrief.trim();
+    if (!trimmed || isSpawningQuickAgent) return;
+    const browserApi = getBrowserApi();
+    if (!browserApi?.runtime?.sendMessage) return;
+
+    setIsSpawningQuickAgent(true);
+    setQuickAgentFeedback(null);
+    try {
+      const targetSite = detectCurrentGeminiSite();
+      const stamp = Date.now().toString(36).slice(-4);
+      const sharedModel = quickAgentModel.trim();
+      const rawLines = trimmed
+        .split(/\r?\n+/)
+        .map(line => line.trim())
+        .filter(Boolean)
+        .slice(0, 4);
+
+      const workers = rawLines.map((line, idx) => {
+        const parts = line.split('|');
+        if (parts.length >= 3 && parts[0].trim() && parts.slice(2).join('|').trim()) {
+          const lineRole = parts[0].trim();
+          const rawLineModel = parts[1].trim();
+          const lineModel =
+            rawLineModel && rawLineModel.toLowerCase() !== 'auto' ? rawLineModel : sharedModel;
+          const lineBrief = parts.slice(2).join('|').trim();
+          return {
+            name: `agent-${stamp}-${idx + 1}`,
+            role: lineRole,
+            brief: lineBrief,
+            site: targetSite,
+            ...(lineModel ? { model: lineModel } : {}),
+          };
+        }
+        return {
+          name: `agent-${stamp}-${idx + 1}`,
+          role: rawLines.length > 1 ? `agent-${idx + 1}` : 'helper',
+          brief: line,
+          site: targetSite,
+          ...(sharedModel ? { model: sharedModel } : {}),
+        };
+      });
+
+      const res = await Promise.resolve(
+        browserApi.runtime.sendMessage({
+          type: 'mcp:swarm-spawn-tabs',
+          workers,
+          windowMode: swarmWindowMode,
+          targetSite,
+          ...(sharedModel ? { model: sharedModel } : {}),
+        }),
+      );
+
+      if (res && res.ok !== false && res.isError !== true) {
+        setQuickAgentBrief('');
+        setQuickAgentFeedback({
+          tone: 'ok',
+          text: bi(
+            `Spawned ${workers.length} New-Chat Agent${workers.length > 1 ? 's' : ''} (${sharedModel || 'Auto'})`,
+            `Đã mở ${workers.length} New-Chat Agent (${sharedModel || 'Auto'})`,
+          ),
+        });
+        void fetchSwarmWorkers();
+      } else {
+        setQuickAgentFeedback({
+          tone: 'error',
+          text:
+            typeof res?.error === 'string' && res.error
+              ? res.error
+              : bi('Failed to spawn New-Chat Agent', 'Không thể khởi chạy New-Chat Agent'),
+        });
+      }
+    } catch (err) {
+      setQuickAgentFeedback({
+        tone: 'error',
+        text: err instanceof Error ? err.message : bi('Failed to spawn New-Chat Agent', 'Lỗi khởi chạy Agent'),
+      });
+    } finally {
+      setIsSpawningQuickAgent(false);
+    }
+  }, [quickAgentBrief, isSpawningQuickAgent, quickAgentModel, swarmWindowMode, bi, fetchSwarmWorkers]);
 
   const handleOpenDashboard = useCallback((initialTab?: 'overview' | 'logs' | 'servers' | 'swarm') => {
     try {
@@ -1685,6 +1942,39 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
                   {t('sidebar.tabSettings')}
                 </button>
               </div>
+
+              {/* Compact Active New-Chat Agents Quick Strip (visible on non-Stats tabs when agents are live) */}
+              {activeTab !== 'stats' && activeSwarmWorkers > 0 && (
+                <div
+                  className="mt-1.5 flex items-center gap-1.5 overflow-x-auto py-0.5"
+                  aria-label={bi('Active New-Chat Agents', 'New-Chat Agents đang chạy')}>
+                  <span className="stats-chip streaming shrink-0">
+                    <span className="sidebar-header-dot connected animate-pulse" />
+                    {bi(`${activeSwarmWorkers} live`, `${activeSwarmWorkers} chạy`)}
+                  </span>
+                  {swarmWorkers
+                    .filter(w => isSwarmWorkerActive(w.status))
+                    .slice(0, 4)
+                    .map(worker => {
+                      const wName = worker.name || 'agent';
+                      const wModel = resolveWorkerDisplayModel(worker);
+                      return (
+                        <button
+                          key={wName}
+                          type="button"
+                          onClick={() => void handleOpenAgentChat(wName)}
+                          title={bi(
+                            `Open ${wName} (${wModel} · ${worker.status || 'working'})`,
+                            `Mở ${wName} (${wModel} · ${worker.status || 'working'})`,
+                          )}
+                          className="stats-chip muted shrink-0 cursor-pointer hover:border-indigo-400/60">
+                          <span className="truncate max-w-[82px]">{wName}</span>
+                          <span className="opacity-70">· {wModel}</span>
+                        </button>
+                      );
+                    })}
+                </div>
+              )}
             </div>
 
             {/* Scrollable Tab Content Area (height: auto up to remaining panel height — zero clipping, zero dead space!) */}
@@ -1792,6 +2082,169 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
                         <span>{liveTelemetry.rateLimitedMessage}</span>
                       </div>
                     )}
+                  </div>
+
+                  {/* New-Chat Agents Live Panel & Quick Spawn (v0.9.0) */}
+                  <div className="sidebar-glass-card space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500 truncate">
+                          {bi('New-Chat Agents', 'New-Chat Agents')}
+                        </span>
+                        <span className={cn('stats-chip', activeSwarmWorkers > 0 ? 'streaming' : 'muted')}>
+                          {activeSwarmWorkers > 0
+                            ? bi(`${activeSwarmWorkers} live`, `${activeSwarmWorkers} chạy`)
+                            : bi(`${totalSwarmWorkers} total`, `${totalSwarmWorkers} tổng`)}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <span
+                          className={cn('stats-chip', browserBackgroundMode ? 'streaming' : 'muted')}
+                          title={bi(
+                            `Zero-Focus BG: ${browserBackgroundMode ? 'ON' : 'OFF'} · Mode: ${swarmWindowMode}`,
+                            `Chạy nền Zero-Focus: ${browserBackgroundMode ? 'BẬT' : 'TẮT'} · Chế độ: ${swarmWindowMode}`,
+                          )}>
+                          {swarmWindowMode === 'collapsed-group'
+                            ? bi('Group', 'Nhóm')
+                            : browserBackgroundMode
+                              ? bi('BG Pool', 'Nền')
+                              : bi('Pool', 'Cửa sổ')}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleOpenDashboard('swarm')}
+                          className="stats-chip muted cursor-pointer"
+                          title={bi('Open Swarm Console in Dashboard', 'Mở Swarm Console trong Dashboard')}>
+                          {bi('Console ↗', 'Console ↗')}
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Active & Saved New-Chat Agents List */}
+                    {swarmWorkers.length > 0 ? (
+                      <div className="space-y-1.5">
+                        {swarmWorkers.slice(0, 6).map(worker => {
+                          const wName = worker.name || 'agent';
+                          const wModel = resolveWorkerDisplayModel(worker);
+                          const wStatus = String(worker.status || 'closed').toLowerCase();
+                          const isLive = isSwarmWorkerActive(wStatus);
+                          const savedUrl = hasValidChatUrl(worker.chatUrl);
+                          const canOpen = wStatus !== 'closed' || savedUrl;
+                          const statusColor = isLive
+                            ? 'bg-emerald-500'
+                            : wStatus === 'done'
+                              ? 'bg-amber-400'
+                              : wStatus === 'error'
+                                ? 'bg-rose-500'
+                                : 'bg-slate-400';
+                          return (
+                            <div
+                              key={wName}
+                              className="flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-md border border-slate-200/70 dark:border-white/10 bg-white/50 dark:bg-slate-900/40">
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <span
+                                    className={cn('w-1.5 h-1.5 rounded-full shrink-0', statusColor, isLive && 'animate-pulse')}
+                                    aria-hidden="true"
+                                  />
+                                  <span className="text-[11px] font-medium text-slate-700 dark:text-slate-200 truncate">
+                                    {wName}
+                                  </span>
+                                  <span
+                                    className="stats-model-badge truncate max-w-[105px]"
+                                    title={
+                                      worker.requestedModel &&
+                                      worker.selectedModel &&
+                                      worker.requestedModel !== worker.selectedModel
+                                        ? `${worker.requestedModel} -> ${worker.selectedModel}`
+                                        : wModel
+                                    }>
+                                    {wModel}
+                                  </span>
+                                </div>
+                                <div className="text-[10px] text-slate-400 dark:text-slate-500 truncate">
+                                  {wStatus}
+                                  {worker.role ? ` · ${worker.role}` : ''}
+                                  {worker.site ? ` · ${worker.site}` : ''}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                disabled={!canOpen}
+                                onClick={() => void handleOpenAgentChat(wName)}
+                                title={
+                                  wStatus !== 'closed'
+                                    ? bi('Open or focus this New-Chat Agent', 'Mở hoặc chuyển tới New-Chat Agent này')
+                                    : savedUrl
+                                      ? bi('Re-open saved New-Chat URL', 'Mở lại liên kết New-Chat đã lưu')
+                                      : bi('Closed (no saved chatUrl)', 'Đã đóng (không có chatUrl)')
+                                }
+                                className={cn(
+                                  'h-6 px-2 text-[10.5px] font-medium rounded-md border shrink-0 transition-colors',
+                                  canOpen
+                                    ? 'border-indigo-400/50 bg-indigo-500/10 text-indigo-600 dark:text-indigo-300 hover:bg-indigo-500/20 cursor-pointer'
+                                    : 'border-slate-200 dark:border-white/10 text-slate-400 opacity-50 cursor-not-allowed',
+                                )}>
+                                {bi('Open Chat', 'Mở Chat')}
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        {bi(
+                          'No active New-Chat Agents yet. Spawn one below without leaving this chat.',
+                          'Chưa có New-Chat Agent nào. Khởi chạy nhanh bên dưới mà không rời cuộc trò chuyện.',
+                        )}
+                      </p>
+                    )}
+
+                    {/* Inline Quick Spawn New-Chat Agent */}
+                    <div className="space-y-1.5 pt-2 border-t border-slate-200/70 dark:border-white/10">
+                      <div className="flex items-center gap-1.5">
+                        <select
+                          aria-label={bi('Model for new agent', 'Model cho agent mới')}
+                          value={quickAgentModel}
+                          onChange={e => setQuickAgentModel(e.target.value)}
+                          className="h-7 px-1.5 text-[11px] rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-1 focus:ring-indigo-500 shrink-0">
+                          {QUICK_AGENT_MODEL_OPTIONS.map(opt => (
+                            <option key={opt.value || 'auto'} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                        <input
+                          type="text"
+                          value={quickAgentBrief}
+                          onChange={e => setQuickAgentBrief(e.target.value)}
+                          onKeyDown={e => {
+                            if (e.key === 'Enter' && !e.shiftKey) {
+                              e.preventDefault();
+                              void handleQuickSpawnAgent();
+                            }
+                          }}
+                          placeholder={bi('Quick task for New-Chat Agent…', 'Nhập task cho New-Chat Agent…')}
+                          aria-label={bi('Task for New-Chat Agent', 'Task cho New-Chat Agent')}
+                          className="flex-1 min-w-0 h-7 px-2 text-[11px] rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                        />
+                        <button
+                          type="button"
+                          disabled={isSpawningQuickAgent || !quickAgentBrief.trim()}
+                          onClick={() => void handleQuickSpawnAgent()}
+                          className="h-7 px-2.5 text-[11px] font-semibold rounded-md bg-indigo-600 hover:bg-indigo-700 disabled:opacity-45 text-white shrink-0 cursor-pointer disabled:cursor-not-allowed">
+                          {isSpawningQuickAgent ? '…' : bi('Spawn', 'Chạy')}
+                        </button>
+                      </div>
+                      {quickAgentFeedback && (
+                        <div
+                          className={cn('diag-feedback-pill', `tone-${quickAgentFeedback.tone}`)}
+                          role="status"
+                          aria-live="polite">
+                          {quickAgentFeedback.text}
+                        </div>
+                      )}
+                    </div>
                   </div>
 
                   {/* Per-Account 5h & Today Breakdown + Swarm Workers */}

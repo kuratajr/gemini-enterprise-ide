@@ -60,6 +60,7 @@ export const BROWSER_CORE_ORDER = [
   'browser_list_tabs',
   'browser_snapshot_tab',
   'browser_interact_tab',
+  'browser_parallel_run',
   'browser_read_tab',
   'browser_navigate',
   'browser_screenshot_tab',
@@ -541,6 +542,9 @@ export const generateInstructionReminder = (tools: CompactToolInput[], useRtkWit
   return formatReminderBody([], foldedCount, '', '');
 };
 
+const hasToolNamed = (tools: CompactToolInput[], target: string): boolean =>
+  tools.some(t => t.name === target || t.name.endsWith(`.${target}`) || t.name.endsWith(`__${target}`));
+
 export const generateInstructionsCompact = (
   tools: Array<{ name: string; schema: string; description: string }>,
   customInstructions?: string,
@@ -575,9 +579,16 @@ export const generateInstructionsCompact = (
   const schemaExample =
     core.find(t => /(?:^|\.|__)run_shell$/.test(t.name))?.name ?? core[0]?.name ?? tools[0]?.name ?? 'TOOL_NAME';
 
+  const parallelBrowserLine = hasToolNamed(tools, 'browser_parallel_run')
+    ? '\n- Parallel browser: use `browser_parallel_run` (1-10 tasks) for concurrent background tab actions, reads, or screenshots without stealing focus.'
+    : '';
+  const newChatAgentLine = hasToolNamed(tools, 'swarm_spawn_workers')
+    ? '\n- New-Chat agents: `swarm_spawn_workers` spawns isolated background chats with optional per-worker `model` (e.g. `Gemini 2.5 Pro`, `Flash`, `Thinking`) and `windowMode` (`background-pool` | `collapsed-group`).'
+    : '';
+
   const mechanics = `HOW TO CALL
 - Emit raw \`\`\`jsonl, then STOP for <function_result> (never fabricate or use Python/tool_code).
-- Batch-first parallel: emit multiple independent read-only calls (e.g. reading multiple files or running searches) in one reply with incrementing call_id so the extension executes them concurrently.
+- Batch-first parallel: emit multiple independent read-only calls (e.g. reading multiple files or running searches) in one reply with incrementing call_id so the extension executes them concurrently.${parallelBrowserLine}${newChatAgentLine}
 - Dependent calls wait for next reply. Call only listed or tool_lookup tools (+ bare get_tool_schema/tool_lookup); pass required params verbatim; ask if missing.
 
 ${CALL_FORMAT}

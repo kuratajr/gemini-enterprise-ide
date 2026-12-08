@@ -237,7 +237,7 @@ class PathPolicyError extends Error {
 }
 
 const HUB_SERVER_NAME = 'gemini-enterprise-ide';
-const HUB_SERVER_VERSION = '0.8.0';
+const HUB_SERVER_VERSION = '0.9.0';
 const MAX_MCP_BODY_BYTES = 8 * 1024 * 1024;
 const MAX_JSONRPC_BATCH = 64;
 const MAX_BATCH_READ_FILES = 20;

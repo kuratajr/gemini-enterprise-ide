@@ -487,10 +487,12 @@ export async function doInteract(
     const startY = typeof prev?.y === 'number' && Number.isFinite(prev.y) ? prev.y : Math.round(vh / 2);
     const durationMs = mode === 'normal' ? 260 : 130;
 
-    overlay.pointerEl.classList.remove('mcp-ai-clicking');
-    overlay.pointerEl.style.transform = 'translate3d(' + startX + 'px, ' + startY + 'px, 0)';
+    const isHiddenTab = document.visibilityState === 'hidden' || document.hidden === true;
 
-    if (Math.hypot(pt.x - startX, pt.y - startY) >= 1) {
+    overlay.pointerEl.classList.remove('mcp-ai-clicking');
+
+    if (!isHiddenTab && Math.hypot(pt.x - startX, pt.y - startY) >= 1) {
+      overlay.pointerEl.style.transform = 'translate3d(' + startX + 'px, ' + startY + 'px, 0)';
       await new Promise<void>(resolve => {
         const nowFn =
           typeof performance !== 'undefined' && typeof performance.now === 'function'
@@ -540,6 +542,8 @@ export async function doInteract(
         }
       });
     } else {
+      // Background/hidden tab (or zero distance): skip rAF glide loop immediately (0ms stall)
+      // while positioning the Shadow DOM cursor directly at (pt.x, pt.y).
       overlay.pointerEl.style.transform = 'translate3d(' + pt.x + 'px, ' + pt.y + 'px, 0)';
     }
 
@@ -548,13 +552,15 @@ export async function doInteract(
     if (isClick) {
       overlay.rippleEl.style.left = pt.x + 'px';
       overlay.rippleEl.style.top = pt.y + 'px';
-      overlay.rippleEl.classList.remove('mcp-ai-ripple-active');
-      void overlay.rippleEl.offsetWidth;
-      overlay.rippleEl.classList.add('mcp-ai-ripple-active');
-      overlay.pointerEl.classList.add('mcp-ai-clicking');
-      setTimeout(() => {
-        overlay.pointerEl.classList.remove('mcp-ai-clicking');
-      }, 140);
+      if (!isHiddenTab) {
+        overlay.rippleEl.classList.remove('mcp-ai-ripple-active');
+        void overlay.rippleEl.offsetWidth;
+        overlay.rippleEl.classList.add('mcp-ai-ripple-active');
+        overlay.pointerEl.classList.add('mcp-ai-clicking');
+        setTimeout(() => {
+          overlay.pointerEl.classList.remove('mcp-ai-clicking');
+        }, 140);
+      }
     }
 
     if (!skipAutoFade) {
@@ -962,8 +968,9 @@ export async function doInteract(
 
       const overlay = mode === 'off' ? null : ensureCursorOverlay();
       const win = window as unknown as Record<string, unknown>;
+      const isHiddenDrag = document.visibilityState === 'hidden' || document.hidden === true;
       const dragSteps = mode === 'normal' ? 14 : mode === 'fast' ? 8 : 5;
-      const stepDelay = mode === 'normal' ? 16 : mode === 'fast' ? 12 : 0;
+      const stepDelay = isHiddenDrag ? 0 : mode === 'normal' ? 16 : mode === 'fast' ? 12 : 0;
       let lastOver: Element = srcEl;
 
       for (let k = 1; k <= dragSteps; k++) {

@@ -36,7 +36,7 @@
             <div class="brand-row">
               <h1 class="brand-title">Supper Assistant GE</h1>
               <span class="brand-tag">Powertools Dashboard</span>
-              <span id="ext-version-badge" class="version-pill version-pill-ext">v0.8.0</span>
+              <span id="ext-version-badge" class="version-pill version-pill-ext">v0.9.0</span>
               <span id="hub-version-badge" class="version-pill version-pill-hub is-offline">Hub --</span>
             </div>
             <p class="brand-subtitle" data-i18n="dash.subtitle">Per-account telemetry, Hyper MCP Speed, Pro Chat Layout, AI Cursor, VS Code MCP Hub &amp; Unified Hybrid Swarm</p>
@@ -139,7 +139,7 @@
             <div class="section-header">
               <div>
                 <h2 id="speed-cursor-heading" class="section-title" data-i18n="controls.title">Hyper MCP Speed, Pro Chat Layout &amp; AI Cursor Controls</h2>
-                <p class="section-subtitle" data-i18n="controls.subtitle">Tune MCP automation speed, Pro Chat Layout width, Visual AI Cursor, Trusted CDP Input, and max concurrent Swarm tabs</p>
+                <p class="section-subtitle" data-i18n="controls.subtitle">Tune MCP automation speed, Pro Chat Layout width, Visual AI Cursor, Trusted CDP Input, Zero-Focus Background Browser, and New-Chat Agent mode</p>
               </div>
               <div id="speed-latency-pill" class="status-pill status-neutral" role="status" aria-live="polite">
                 <span class="status-dot" aria-hidden="true"></span>
@@ -217,6 +217,40 @@
                   <option value="10" data-i18n="controls.swarmMaxOpt10">10 tabs</option>
                   <option value="12" data-i18n="controls.swarmMaxOpt12">12 tabs (Max)</option>
                 </select>
+              </div>
+
+              <div id="bg-browser-tile" class="control-tile control-tile-wide">
+                <div class="control-tile-head">
+                  <span id="bg-browser-label" class="control-tile-label" data-i18n="controls.bgBrowserLabel">Background Browser (Zero-Focus)</span>
+                  <div class="control-tile-head-right">
+                    <span id="bg-keepalive-pill" class="keepalive-badge" data-i18n="controls.keepAliveBadge" data-i18n-title="controls.keepAliveTooltip" title="Service-Worker keep-alive &amp; unthrottled zero-focus execution active for background tabs">BG Keep-Alive</span>
+                    <span id="bg-browser-badge" class="control-tile-hint">Zero-Focus ON</span>
+                  </div>
+                </div>
+                <div class="cdp-toggle-row">
+                  <button
+                    id="bg-browser-toggle"
+                    type="button"
+                    class="dash-switch"
+                    role="switch"
+                    aria-checked="true"
+                    aria-labelledby="bg-browser-label"
+                  >
+                    <span class="dash-switch-thumb" aria-hidden="true"></span>
+                  </button>
+                  <span id="bg-browser-status" class="cdp-status-text" data-i18n="controls.bgBrowserStatusOn">On · Parallel background pool (no focus steal)</span>
+                </div>
+              </div>
+
+              <div class="control-tile control-tile-wide">
+                <div class="control-tile-head">
+                  <span class="control-tile-label" data-i18n="controls.windowModeLabel">New-Chat Agent Mode</span>
+                  <span id="swarm-window-mode-hint" class="control-tile-hint">Background Pool · Isolated window (0 clutter)</span>
+                </div>
+                <div class="seg-btn-group" role="group" data-i18n-aria-label="controls.windowModeAria" aria-label="New-Chat Agent Window Mode">
+                  <button type="button" class="seg-btn is-active" data-swarm-window-mode="background-pool" aria-pressed="true" data-i18n="controls.windowModePool">Background Pool</button>
+                  <button type="button" class="seg-btn" data-swarm-window-mode="collapsed-group" aria-pressed="false" data-i18n="controls.windowModeGroup">Collapsed Group</button>
+                </div>
               </div>
             </div>
 
@@ -560,6 +594,10 @@
                 <p id="swarm-summary-meta" class="section-subtitle">GE Tabs: 0 / 8 · CLI Pool: 0 / 6 · Done: 0 · Errors: 0 · Board Seq: #0</p>
               </div>
               <div class="header-btn-group">
+                <span id="swarm-keepalive-pill" class="status-pill status-ok" data-i18n-title="controls.keepAliveTooltip" title="Service-Worker keep-alive &amp; unthrottled zero-focus execution active for background tabs">
+                  <span class="status-dot" aria-hidden="true"></span>
+                  <span id="swarm-keepalive-text" data-i18n="swarm.keepAliveActive">BG Keep-Alive</span>
+                </span>
                 <button id="refresh-swarm-btn" type="button" class="btn btn-ghost" data-i18n="swarm.refresh">Refresh</button>
                 <button id="stop-all-swarm-btn" type="button" class="btn btn-danger" data-i18n="swarm.stopAll">Stop All Swarm</button>
               </div>
@@ -604,7 +642,29 @@
                   <option value="business" selected data-i18n="swarm.fanoutSiteBusiness">business.gemini.google</option>
                   <option value="gemini" data-i18n="swarm.fanoutSiteGemini">gemini.google.com</option>
                 </select>
+                <select id="swarm-fanout-window-mode" class="field-select swarm-window-mode-select" data-i18n-aria-label="swarm.fanoutWindowModeAria" aria-label="Window mode for New-Chat Agents">
+                  <option value="background-pool" selected data-i18n="controls.windowModePool">Background Pool</option>
+                  <option value="collapsed-group" data-i18n="controls.windowModeGroup">Collapsed Group</option>
+                </select>
+                <select id="swarm-fanout-model" class="field-select swarm-model-select" data-i18n-aria-label="swarm.fanoutModelAria" aria-label="Model for spawned New-Chat Agents">
+                  <option value="" selected data-i18n="swarm.modelAuto">Auto</option>
+                  <option value="Gemini 2.5 Pro" data-i18n="swarm.modelPro">Gemini 2.5 Pro</option>
+                  <option value="Gemini 2.5 Flash" data-i18n="swarm.modelFlash">Gemini 2.5 Flash</option>
+                  <option value="Thinking" data-i18n="swarm.modelThinking">Thinking</option>
+                  <option value="__custom__" data-i18n="swarm.modelCustom">Custom…</option>
+                </select>
+                <input
+                  id="swarm-fanout-model-custom"
+                  type="text"
+                  class="field-input swarm-model-custom-input is-hidden"
+                  autocomplete="off"
+                  data-i18n-aria-label="swarm.modelCustomAria"
+                  data-i18n-placeholder="swarm.modelCustomPlaceholder"
+                  aria-label="Custom model name"
+                  placeholder="Custom model name…"
+                />
                 <select id="swarm-fanout-count" class="field-select swarm-count-select" data-i18n-aria-label="swarm.fanoutCountAria" aria-label="Number of workers">
+                  <option value="1">1 worker</option>
                   <option value="2">2 workers</option>
                   <option value="3">3 workers</option>
                   <option value="4" selected>4 workers</option>
@@ -626,7 +686,7 @@
                 class="field-textarea"
                 rows="3"
                 data-i18n-placeholder="swarm.fanoutPromptPlaceholder"
-                placeholder="Enter a shared goal to auto-shard into N parallel workers, or put 1 task per line to distribute across workers…"
+                placeholder="Enter a shared goal to auto-shard into N parallel workers, 1 task per line, or per-line role|model|task…"
               ></textarea>
             </form>
 

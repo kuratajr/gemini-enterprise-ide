@@ -15,6 +15,13 @@ import {
   normalizeChatLayoutMode,
   type ChatLayoutMode,
 } from '../../services/chatLayoutOptimizer';
+import {
+  bgDelay,
+  ensureTabBackgroundKeepalive,
+  isTabHidden,
+  releaseTabBackgroundKeepalive,
+  withBackgroundTaskLock,
+} from '../../utils/bgTimer';
 
 /**
  * Gemini Adapter for Google Gemini (gemini.google.com)
@@ -137,9 +144,12 @@ export class GeminiAdapter extends BaseAdapterPlugin {
 
   // Swarm Worker Tab Runner state (in-memory per worker tab)
   private swarmWorker: SwarmWorkerAssignment | null = null;
+  private selectedSwarmModel: string | null = null;
   private swarmWorkerBadge: HTMLElement | null = null;
   private swarmTaskQueue: Promise<void> = Promise.resolve();
   private swarmCancelled: boolean = false;
+  private bgKeepaliveAcquired: boolean = false;
+  private bgTaskLockDepth: number = 0;
   private swarmKeepalivePort: {
     postMessage?: (msg: unknown) => void;
     disconnect?: () => void;
@@ -213,6 +223,12 @@ export class GeminiAdapter extends BaseAdapterPlugin {
     await super.activate();
     this.context.logger.debug(`Activating Gemini adapter instance #${this.instanceId}...`);
 
+    // Keep background tab timers & execution alive for every gemini.google.com tab
+    if (!this.bgKeepaliveAcquired) {
+      ensureTabBackgroundKeepalive();
+      this.bgKeepaliveAcquired = true;
+    }
+
     // Ensure tracking & store listeners are running (supports re-activation after deactivate())
     this.lastUrl = window.location.href;
     this.setupUrlTracking();
@@ -248,6 +264,11 @@ export class GeminiAdapter extends BaseAdapterPlugin {
     await super.deactivate();
     this.context.logger.debug('Deactivating Gemini adapter...');
 
+    if (this.bgKeepaliveAcquired) {
+      releaseTabBackgroundKeepalive();
+      this.bgKeepaliveAcquired = false;
+    }
+
     // Clean up layout, Swarm runner, first-turn auto-inject, telemetry & UI integration
     this.chatLayout.stop();
     this.cleanupSwarmWorkerRunner();
@@ -272,6 +293,11 @@ export class GeminiAdapter extends BaseAdapterPlugin {
   async cleanup(): Promise<void> {
     await super.cleanup();
     this.context.logger.debug('Cleaning up Gemini adapter...');
+
+    if (this.bgKeepaliveAcquired) {
+      releaseTabBackgroundKeepalive();
+      this.bgKeepaliveAcquired = false;
+    }
 
     // Clear URL tracking interval
     if (this.urlCheckInterval) {
@@ -308,9 +334,92 @@ export class GeminiAdapter extends BaseAdapterPlugin {
     this.geminiStylesInjected = false;
   }
 
+  private async runWithGeminiTurnLock<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.bgTaskLockDepth > 0) {
+      return fn();
+    }
+    this.bgTaskLockDepth++;
+    try {
+      return await withBackgroundTaskLock('mcp-gemini-turn', fn);
+    } finally {
+      this.bgTaskLockDepth--;
+    }
+  }
+
+  private readEditorTextPreservingLines(editorRoot: HTMLElement): string {
+    if (editorRoot.tagName === 'TEXTAREA' || editorRoot.tagName === 'INPUT') {
+      return (editorRoot as HTMLTextAreaElement).value || '';
+    }
+    if (editorRoot.classList.contains('ql-blank')) {
+      return '';
+    }
+    if (editorRoot.classList.contains('ql-editor')) {
+      const paragraphs = Array.from(editorRoot.querySelectorAll('p'));
+      if (paragraphs.length > 0) {
+        const joined = paragraphs
+          .map(p => (p.textContent ?? '').replace(/\u200B/g, ''))
+          .join('\n');
+        return joined.trim().length === 0 ? '' : joined;
+      }
+    }
+    const raw = (editorRoot.textContent ?? '').replace(/\u200B/g, '');
+    return raw.trim().length === 0 ? '' : raw;
+  }
+
+  private placeSelectionAtEnd(element: HTMLElement, selectAll: boolean): void {
+    element.focus();
+    const selection = window.getSelection();
+    if (!selection) return;
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    if (!selectAll) {
+      range.collapse(false);
+    }
+    selection.removeAllRanges();
+    selection.addRange(range);
+  }
+
+  private populateQuillParagraphs(editorRoot: HTMLElement, text: string): void {
+    const frag = document.createDocumentFragment();
+    const lines = text.split('\n');
+    for (const line of lines) {
+      const p = document.createElement('p');
+      if (line.length === 0) {
+        p.appendChild(document.createElement('br'));
+      } else {
+        p.textContent = line;
+      }
+      frag.appendChild(p);
+    }
+    editorRoot.replaceChildren(frag);
+    if (text.length > 0) {
+      editorRoot.classList.remove('ql-blank');
+    } else {
+      editorRoot.classList.add('ql-blank');
+    }
+  }
+
+  private dispatchBackgroundSafeInputEvents(editorRoot: HTMLElement, insertedData: string): void {
+    try {
+      editorRoot.dispatchEvent(
+        new InputEvent('input', {
+          inputType: 'insertText',
+          data: insertedData,
+          bubbles: true,
+          composed: true,
+        }),
+      );
+    } catch {
+      editorRoot.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    }
+    editorRoot.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+    editorRoot.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, composed: true }));
+    editorRoot.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, composed: true }));
+  }
+
   /**
    * Insert text into the Gemini chat input field
-   * Enhanced with better selector handling and event integration
+   * Enhanced with better selector handling, event integration, and background-safe Quill DOM insertion
    */
   async insertText(text: string, options?: { targetElement?: HTMLElement; source?: 'instructions' | 'tool-result' | 'capture' | 'tab-content' | 'unknown'; label?: string }): Promise<boolean> {
     if (inputChips.tryCapture(this, text, options)) {
@@ -318,68 +427,118 @@ export class GeminiAdapter extends BaseAdapterPlugin {
       return true;
     }
 
-    this.context.logger.debug(`Attempting to insert text into Gemini chat input: ${text.substring(0, 50)}${text.length > 50 ? '...' : ''}`);
+    return this.runWithGeminiTurnLock(async () => {
+      this.context.logger.debug(`Attempting to insert text into Gemini chat input: ${text.substring(0, 50)}${text.length > 50 ? '...' : ''}`);
 
-    let targetElement: HTMLElement | null = null;
+      let targetElement: HTMLElement | null = null;
 
-    if (options?.targetElement) {
-      targetElement = options.targetElement;
-    } else {
-      targetElement = this.findChatInputElement();
-      if (targetElement) {
-        this.context.logger.debug('Found chat input for Gemini insert');
-      }
-    }
-
-    if (!targetElement) {
-      this.context.logger.error('Could not find Gemini chat input element');
-      this.emitExecutionFailed('insertText', 'Chat input element not found');
-      return false;
-    }
-
-    try {
-      // Store the original value
-      const originalValue = targetElement.textContent || '';
-
-      // Focus the input element
-      targetElement.focus();
-
-      // Insert the text by updating the content and dispatching appropriate events
-      // Append the text to the original value on a new line if there's existing content
-      const newContent = originalValue ? originalValue + '\n' + text : text;
-      targetElement.textContent = newContent;
-
-      // Dispatch events to simulate user typing for better compatibility
-      targetElement.dispatchEvent(new Event('input', { bubbles: true }));
-      targetElement.dispatchEvent(new Event('change', { bubbles: true }));
-      targetElement.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true }));
-      targetElement.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
-
-      // Notify submitForm / AutomationService once when our own chip flush writes to the editor
-      // so post-flush checks compare against the exact flushed draft (and never re-trigger on a
-      // concurrent raw insert during the 300ms settle window after a user edit).
-      if (this.onFlushSnapshot) {
-        const callback = this.onFlushSnapshot;
-        this.onFlushSnapshot = null;
-        callback(this.captureComposerSnapshot());
+      if (options?.targetElement) {
+        targetElement = options.targetElement;
+      } else {
+        targetElement = this.findChatInputElement();
+        if (targetElement) {
+          this.context.logger.debug('Found chat input for Gemini insert');
+        }
       }
 
-      // Emit success event to the new event system
-      this.emitExecutionCompleted('insertText', { text }, {
-        success: true,
-        originalLength: originalValue.length,
-        newLength: text.length,
-        totalLength: newContent.length
-      });
+      if (!targetElement) {
+        this.context.logger.error('Could not find Gemini chat input element');
+        this.emitExecutionFailed('insertText', 'Chat input element not found');
+        return false;
+      }
 
-      this.context.logger.debug(`Text inserted successfully. Original: ${originalValue.length}, Added: ${text.length}, Total: ${newContent.length}`);
-      return true;
-    } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : String(error);
-      this.context.logger.error(`Error inserting text into Gemini chat input: ${errorMessage}`);
-      this.emitExecutionFailed('insertText', errorMessage);
-      return false;
-    }
+      try {
+        const editorRoot = (targetElement.closest('.ql-editor') as HTMLElement | null) ?? targetElement;
+        const originalValue = this.readEditorTextPreservingLines(editorRoot);
+        const newContent = originalValue ? `${originalValue}\n${text}` : text;
+        const hidden = isTabHidden();
+        const focused = !hidden && typeof document.hasFocus === 'function' && document.hasFocus();
+
+        let method = 'bg-quill-dom';
+
+        if (editorRoot.tagName === 'TEXTAREA' || editorRoot.tagName === 'INPUT') {
+          if (!hidden) {
+            try {
+              editorRoot.focus();
+            } catch {
+              // ignore focus error
+            }
+          }
+          (editorRoot as HTMLTextAreaElement).value = newContent;
+          this.dispatchBackgroundSafeInputEvents(editorRoot, text);
+          method = 'value-set';
+        } else {
+          let execSucceeded = false;
+
+          // When visible and focused, prefer execCommand('insertText') so Quill updates its Delta cleanly.
+          if (focused) {
+            try {
+              const insertedChunk = originalValue ? `\n${text}` : text;
+              this.placeSelectionAtEnd(editorRoot, !originalValue);
+              const cmdOk = document.execCommand('insertText', false, insertedChunk);
+              if (cmdOk) {
+                const afterExec = this.normalizeDraft(this.readDraft(editorRoot));
+                const probe = this.normalizeDraft(text).slice(0, 64);
+                if (!probe || afterExec.includes(probe)) {
+                  if (newContent.length > 0) {
+                    editorRoot.classList.remove('ql-blank');
+                  }
+                  execSucceeded = true;
+                  method = 'execCommand';
+                }
+              }
+            } catch {
+              execSucceeded = false;
+            }
+          }
+
+          // Background-safe Quill insertion when tab is hidden, unfocused, or execCommand failed.
+          if (!execSucceeded) {
+            if (!hidden) {
+              try {
+                editorRoot.focus();
+              } catch {
+                // ignore focus error in unfocused windows
+              }
+            }
+            if (editorRoot.classList.contains('ql-editor')) {
+              this.populateQuillParagraphs(editorRoot, newContent);
+            } else {
+              editorRoot.textContent = newContent;
+            }
+            this.dispatchBackgroundSafeInputEvents(editorRoot, text);
+            method = hidden ? 'bg-quill-dom' : 'quill-dom-fallback';
+          }
+        }
+
+        // Notify submitForm / AutomationService once when our own chip flush writes to the editor
+        // so post-flush checks compare against the exact flushed draft (and never re-trigger on a
+        // concurrent raw insert during the 300ms settle window after a user edit).
+        if (this.onFlushSnapshot) {
+          const callback = this.onFlushSnapshot;
+          this.onFlushSnapshot = null;
+          callback(this.captureComposerSnapshot());
+        }
+
+        // Emit success event to the new event system
+        this.emitExecutionCompleted('insertText', { text }, {
+          success: true,
+          method,
+          hidden,
+          originalLength: originalValue.length,
+          newLength: text.length,
+          totalLength: newContent.length
+        });
+
+        this.context.logger.debug(`Text inserted successfully (${method}). Original: ${originalValue.length}, Added: ${text.length}, Total: ${newContent.length}`);
+        return true;
+      } catch (error) {
+        const errorMessage = error instanceof Error ? error.message : String(error);
+        this.context.logger.error(`Error inserting text into Gemini chat input: ${errorMessage}`);
+        this.emitExecutionFailed('insertText', errorMessage);
+        return false;
+      }
+    });
   }
 
   getChipAnchors(): ChipAnchors | null {
@@ -459,6 +618,7 @@ export class GeminiAdapter extends BaseAdapterPlugin {
     }
     this.submitInFlight = true;
 
+    return this.runWithGeminiTurnLock(async () => {
     try {
       if (options?.canProceed && !options.canProceed()) return this.abortSubmit('Original composer is unavailable');
       if (options?.composerSnapshot) {
@@ -490,7 +650,7 @@ export class GeminiAdapter extends BaseAdapterPlugin {
           if (!this.findVisibleStopControl(root)) break;
           const remaining = stopDeadline - Date.now();
           if (remaining <= 0) return this.abortSubmit('Gemini is generating (stop control present)');
-          await new Promise(resolve => setTimeout(resolve, Math.min(SUBMIT_POLL_INTERVAL_MS, remaining)));
+          await bgDelay(Math.min(SUBMIT_POLL_INTERVAL_MS, remaining));
         }
       }
 
@@ -593,7 +753,7 @@ export class GeminiAdapter extends BaseAdapterPlugin {
 
         const remaining = deadline - Date.now();
         if (remaining <= 0) break;
-        await new Promise(resolve => setTimeout(resolve, Math.min(SUBMIT_POLL_INTERVAL_MS, remaining)));
+        await bgDelay(Math.min(SUBMIT_POLL_INTERVAL_MS, remaining));
       }
 
       return this.abortSubmit(
@@ -607,6 +767,7 @@ export class GeminiAdapter extends BaseAdapterPlugin {
     } finally {
       this.submitInFlight = false;
     }
+    });
   }
 
   /**
@@ -983,29 +1144,57 @@ export class GeminiAdapter extends BaseAdapterPlugin {
    */
   private getGeminiButtonStyles(): string {
     return `
-      /* Gemini MCP Button Styles - Matching toolbox-drawer-item style */
+      /* Overflow-proof responsive composer action rows */
+      .leading-actions-wrapper,
+      .input-area .actions,
+      .chat-input-actions {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        max-width: 100%;
+        min-width: 0;
+        box-sizing: border-box;
+        row-gap: 4px;
+        column-gap: 4px;
+      }
+
+      /* Compact MCP Popover container */
+      #mcp-popover-container {
+        display: inline-flex;
+        align-items: center;
+        height: 28px;
+        max-width: 100%;
+        min-width: 0;
+        margin: 0 2px;
+        flex-shrink: 1;
+        box-sizing: border-box;
+      }
+
+      /* Gemini MCP Button Styles - Sleek compact composer pill */
       .mcp-gemini-button-base {
         display: inline-flex;
         align-items: center;
         justify-content: center;
         position: relative;
         box-sizing: border-box;
-        min-width: 40px;
-        height: 40px;
-        padding: 8px 12px;
-        margin: 0 2px;
+        min-width: 0;
+        max-width: 100%;
+        height: 28px;
+        padding: 0 8px;
+        margin: 0 1px;
         border: none;
-        border-radius: 20px;
+        border-radius: 9999px;
         background: transparent;
         color: #3c4043;
         font-family: 'Google Sans', Roboto, Arial, sans-serif;
-        font-size: 14px;
+        font-size: 12px;
         font-weight: 500;
-        line-height: 20px;
+        line-height: 18px;
         text-decoration: none;
         cursor: pointer;
         transition: all 0.2s cubic-bezier(0.2, 0.0, 0.2, 1);
         overflow: hidden;
+        flex-shrink: 1;
         user-select: none;
         -webkit-tap-highlight-color: transparent;
         outline: none;
@@ -1045,16 +1234,16 @@ export class GeminiAdapter extends BaseAdapterPlugin {
         display: inline-flex;
         align-items: center;
         justify-content: center;
-        gap: 6px;
+        gap: 4px;
         position: relative;
         z-index: 1;
       }
 
       /* Text styling to match GDS label */
       .mcp-gemini-button-text {
-        font-size: 14px;
+        font-size: 12px;
         font-weight: 500;
-        line-height: 20px;
+        line-height: 18px;
         letter-spacing: 0.0178571429em;
         white-space: nowrap;
       }
@@ -1084,12 +1273,12 @@ export class GeminiAdapter extends BaseAdapterPlugin {
 
       /* Icon styling matching Google Material Symbols */
       .mcp-gemini-button-base .mcp-button-icon {
-        width: 20px;
-        height: 20px;
+        width: 16px;
+        height: 16px;
         display: inline-flex;
         align-items: center;
         justify-content: center;
-        font-size: 20px;
+        font-size: 16px;
         line-height: 1;
         font-family: 'Material Symbols Outlined', 'Google Material Icons';
       }
@@ -1186,28 +1375,46 @@ export class GeminiAdapter extends BaseAdapterPlugin {
       }
 
       /* Compact Telemetry & Layout Pill next to MCP button */
+      #mcp-gemini-telemetry-pill,
       .mcp-gemini-telemetry-pill {
         display: inline-flex;
         align-items: center;
-        gap: 6px;
-        height: 32px;
-        padding: 0 11px;
-        margin: 0 4px 0 2px;
+        gap: 5px;
+        height: 28px;
+        padding: 0 8px;
+        margin: 0 2px;
+        max-width: 100%;
+        min-width: 0;
+        flex-shrink: 1;
+        box-sizing: border-box;
         border: 1px solid rgba(60, 64, 67, 0.16);
         border-radius: 9999px;
         background: rgba(248, 250, 252, 0.88);
         color: #3c4043;
         font-family: 'Google Sans', Roboto, Arial, sans-serif;
-        font-size: 12px;
+        font-size: 11.5px;
         font-weight: 500;
         line-height: 1;
         white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
         cursor: pointer;
         user-select: none;
         transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease, transform 0.12s ease;
         position: relative;
         z-index: 1;
-        flex-shrink: 0;
+      }
+
+      @media (max-width: 680px) {
+        #mcp-gemini-telemetry-pill .mcp-gemini-pill-sep,
+        #mcp-gemini-telemetry-pill .mcp-gemini-pill-layout {
+          display: none;
+        }
+        #mcp-gemini-telemetry-pill,
+        .mcp-gemini-telemetry-pill {
+          padding: 0 7px;
+          gap: 4px;
+        }
       }
 
       .mcp-gemini-telemetry-pill:hover {
@@ -1480,31 +1687,21 @@ export class GeminiAdapter extends BaseAdapterPlugin {
   }
 
   private async waitForPageReady(): Promise<void> {
-    return new Promise((resolve, reject) => {
-      let attempts = 0;
-      const maxAttempts = 15;
-      
-      const checkReady = () => {
-        attempts++;
-        
-        // Check if the page has the necessary elements
-        const insertionPoint = this.findButtonInsertionPoint();
-        if (insertionPoint) {
-          this.context.logger.debug(`Page ready for MCP popover injection (attempt ${attempts}/${maxAttempts})`);
-          resolve();
-        } else if (attempts >= maxAttempts) {
-          this.context.logger.warn(`Failed to find button insertion point after ${maxAttempts} attempts, giving up`);
-          reject(new Error(`Could not find insertion point after ${maxAttempts} attempts`));
-        } else {
-          // Retry after a short delay
-          this.context.logger.debug(`Button insertion point not found, retrying... (attempt ${attempts}/${maxAttempts})`);
-          setTimeout(checkReady, 500);
-        }
-      };
-
-      // Start checking immediately, but with a small initial delay
-      setTimeout(checkReady, 100);
-    });
+    const maxAttempts = 15;
+    await bgDelay(100);
+    for (let attempts = 1; attempts <= maxAttempts; attempts++) {
+      const insertionPoint = this.findButtonInsertionPoint();
+      if (insertionPoint) {
+        this.context.logger.debug(`Page ready for MCP popover injection (attempt ${attempts}/${maxAttempts})`);
+        return;
+      }
+      if (attempts >= maxAttempts) {
+        this.context.logger.warn(`Failed to find button insertion point after ${maxAttempts} attempts, giving up`);
+        throw new Error(`Could not find insertion point after ${maxAttempts} attempts`);
+      }
+      this.context.logger.debug(`Button insertion point not found, retrying... (attempt ${attempts}/${maxAttempts})`);
+      await bgDelay(500);
+    }
   }
 
   private injectMCPPopoverWithRetry(maxRetries: number = 5): void {
@@ -1661,8 +1858,12 @@ export class GeminiAdapter extends BaseAdapterPlugin {
       // Create container for the popover
       const reactContainer = document.createElement('div');
       reactContainer.id = 'mcp-popover-container';
-      reactContainer.style.display = 'inline-block';
-      reactContainer.style.margin = '0 4px';
+      reactContainer.style.display = 'inline-flex';
+      reactContainer.style.alignItems = 'center';
+      reactContainer.style.height = '28px';
+      reactContainer.style.margin = '0 2px';
+      reactContainer.style.maxWidth = '100%';
+      reactContainer.style.minWidth = '0';
 
       // Insert at appropriate location
       const { container, insertAfter } = insertionPoint;
@@ -1992,18 +2193,14 @@ export class GeminiAdapter extends BaseAdapterPlugin {
   }
 
   private async checkFilePreview(): Promise<boolean> {
-    return new Promise(resolve => {
-      setTimeout(() => {
-        const filePreview = document.querySelector(this.getSelector('filePreview'));
-        if (filePreview) {
-          this.context.logger.debug('File preview element found after attachment');
-          resolve(true);
-        } else {
-          this.context.logger.warn('File preview element not found after attachment');
-          resolve(false);
-        }
-      }, 500);
-    });
+    await bgDelay(500);
+    const filePreview = document.querySelector(this.getSelector('filePreview'));
+    if (filePreview) {
+      this.context.logger.debug('File preview element found after attachment');
+      return true;
+    }
+    this.context.logger.warn('File preview element not found after attachment');
+    return false;
   }
 
   private emitExecutionCompleted(toolName: string, parameters: any, result: any): void {
@@ -2584,31 +2781,23 @@ export class GeminiAdapter extends BaseAdapterPlugin {
   }
 
   private writeQuillLines(editorRoot: HTMLElement, text: string): void {
-    editorRoot.focus();
+    const hidden = isTabHidden();
+    if (!hidden) {
+      try {
+        editorRoot.focus();
+      } catch {
+        // ignore focus errors when unfocused
+      }
+    }
     if (editorRoot.tagName === 'TEXTAREA' || editorRoot.tagName === 'INPUT') {
       (editorRoot as HTMLTextAreaElement).value = text;
     } else if (editorRoot.classList.contains('ql-editor')) {
-      const frag = document.createDocumentFragment();
-      const lines = text.split('\n');
-      for (const line of lines) {
-        const p = document.createElement('p');
-        if (line.length === 0) {
-          p.appendChild(document.createElement('br'));
-        } else {
-          p.textContent = line;
-        }
-        frag.appendChild(p);
-      }
-      editorRoot.replaceChildren(frag);
-      editorRoot.classList.remove('ql-blank');
+      this.populateQuillParagraphs(editorRoot, text);
     } else {
       editorRoot.textContent = text;
     }
 
-    editorRoot.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
-    editorRoot.dispatchEvent(new Event('change', { bubbles: true }));
-    editorRoot.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true }));
-    editorRoot.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
+    this.dispatchBackgroundSafeInputEvents(editorRoot, text);
   }
 
   private async replaceEditorContent(
@@ -2618,22 +2807,23 @@ export class GeminiAdapter extends BaseAdapterPlugin {
   ): Promise<boolean> {
     const editorRoot = (editor.closest('.ql-editor') as HTMLElement | null) ?? editor;
 
-    // 1. When focused, prefer execCommand('insertText') so Quill updates its Delta/undo stack cleanly
+    // 1. When visible & focused, prefer execCommand('insertText') so Quill updates its Delta/undo stack cleanly
     if (
       editorRoot.tagName !== 'TEXTAREA' &&
       editorRoot.tagName !== 'INPUT' &&
+      !isTabHidden() &&
       typeof document.hasFocus === 'function' &&
       document.hasFocus()
     ) {
       try {
         this.selectAllContent(editorRoot);
         document.dispatchEvent(new Event('selectionchange'));
-        await this.delay(AUTO_INJECT_SELECTION_SYNC_MS);
+        await bgDelay(AUTO_INJECT_SELECTION_SYNC_MS);
         document.execCommand('insertText', false, text);
         editorRoot.dispatchEvent(
-          new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }),
+          new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: text }),
         );
-        await this.delay(AUTO_INJECT_RECONCILE_DELAY_MS);
+        await bgDelay(AUTO_INJECT_RECONCILE_DELAY_MS);
         if (verify(this.getComposerText(editorRoot))) {
           return true;
         }
@@ -2644,7 +2834,7 @@ export class GeminiAdapter extends BaseAdapterPlugin {
 
     // 2. Direct Quill <p>-line DOM replacement (reliable in unfocused/background Swarm tabs too)
     this.writeQuillLines(editorRoot, text);
-    await this.delay(AUTO_INJECT_RECONCILE_DELAY_MS);
+    await bgDelay(AUTO_INJECT_RECONCILE_DELAY_MS);
     return verify(this.getComposerText(editorRoot));
   }
 
@@ -2859,6 +3049,7 @@ export class GeminiAdapter extends BaseAdapterPlugin {
   private cleanupSwarmWorkerRunner(): void {
     this.swarmCancelled = true;
     this.swarmWorker = null;
+    this.selectedSwarmModel = null;
     this.closeSwarmKeepalivePort();
 
     const browserApi = getBrowserApi();
@@ -2995,35 +3186,231 @@ export class GeminiAdapter extends BaseAdapterPlugin {
     }
   }
 
-  private async trySelectSwarmModel(modelName: string): Promise<void> {
-    const target = modelName.trim().toLowerCase();
-    if (!target) return;
+  private extractCleanElementLabel(el: HTMLElement | null): string {
+    if (!el) return '';
+    const iconSelector =
+      'mat-icon, .mat-icon, .google-symbols, .material-icons, .material-symbols-outlined, svg, [aria-hidden="true"]';
+    const parts: string[] = [];
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    let node: Node | null = walker.nextNode();
+    while (node) {
+      const parentEl = node.parentElement;
+      if (!parentEl || !parentEl.closest(iconSelector)) {
+        const txt = (node.textContent ?? '').trim();
+        if (txt) parts.push(txt);
+      }
+      node = walker.nextNode();
+    }
+    let label = parts.join(' ').replace(/\s+/g, ' ').trim();
+    if (!label) {
+      label = (el.textContent ?? '')
+        .replace(/\b(?:keyboard_arrow_down|expand_more|arrow_drop_down|check_circle|check|chevron_right)\b/gi, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    }
+    if (!label) {
+      label = (el.getAttribute('aria-label') ?? '').replace(/\s+/g, ' ').trim();
+    }
+    return label;
+  }
 
-    const trigger = document.querySelector<HTMLElement>(
-      'button[data-test-id="bard-mode-menu-button"], button.logo-pill-btn, button[aria-label*="Switch model" i], button[aria-label*="Choose your model" i]',
-    );
-    if (!trigger) return;
+  private normalizeModelTokens(raw: string): string[] {
+    return raw
+      .toLowerCase()
+      .replace(/[-_/]+/g, ' ')
+      .replace(/[^a-z0-9.\s]+/g, ' ')
+      .split(/\s+/)
+      .map(t => t.replace(/^\.+|\.+$/g, ''))
+      .filter(Boolean);
+  }
 
-    const currentLabel = (trigger.textContent ?? '').toLowerCase();
-    if (currentLabel.includes(target)) return;
+  private scoreGeminiModelMatch(requestedModel: string, candidateText: string, primaryTitle?: string): number {
+    const reqNorm = this.normalizeModelTokens(requestedModel).join(' ');
+    const candNorm = this.normalizeModelTokens(candidateText).join(' ');
+    const titleNorm = primaryTitle ? this.normalizeModelTokens(primaryTitle).join(' ') : candNorm;
+    if (!reqNorm || !candNorm) return 0;
+
+    if (titleNorm === reqNorm || candNorm === reqNorm) return 1000;
+    if (titleNorm.includes(reqNorm)) return 850;
+    if (candNorm.includes(reqNorm)) return 750;
+
+    const allTokens = this.normalizeModelTokens(requestedModel);
+    const specificTokens = allTokens.filter(t => t !== 'gemini' && t !== 'model');
+    const tokens = specificTokens.length > 0 ? specificTokens : allTokens;
+    const candTokens = new Set(this.normalizeModelTokens(candidateText));
+    const titleTokens = new Set(this.normalizeModelTokens(primaryTitle || candidateText));
+
+    const tokenMatches = (token: string, tokenSet: Set<string>, haystack: string): number => {
+      if (tokenSet.has(token)) return 100;
+      if (haystack.includes(token)) return 70;
+      if ((token === 'fast' && tokenSet.has('flash')) || (token === 'flash' && tokenSet.has('fast'))) return 55;
+      if ((token === 'think' && tokenSet.has('thinking')) || (token === 'thinking' && tokenSet.has('think'))) return 65;
+      return 0;
+    };
+
+    let exactTitleHits = 0;
+    let matchedCount = 0;
+    let score = 0;
+
+    for (const token of tokens) {
+      const titleHit = tokenMatches(token, titleTokens, titleNorm);
+      const bodyHit = tokenMatches(token, candTokens, candNorm);
+      const best = Math.max(titleHit, bodyHit);
+      if (best > 0) {
+        matchedCount++;
+        score += best;
+        if (titleHit >= 70) {
+          exactTitleHits++;
+          score += 35;
+        }
+      }
+    }
+
+    if (matchedCount === 0) return 0;
+    if (matchedCount === tokens.length) {
+      score += 300 + exactTitleHits * 20;
+    } else if (tokens.length > 1) {
+      const ratio = matchedCount / tokens.length;
+      if (ratio < 0.5) return 0;
+      score = Math.round(score * ratio);
+    }
+
+    score -= Math.min(40, Math.floor(titleNorm.length / 4));
+    return Math.max(1, score);
+  }
+
+  private findGeminiModelPickerTrigger(): HTMLElement | null {
+    const explicitSelectors = [
+      '[data-test-id="bard-mode-menu-button"]',
+      'bard-mode-switcher button',
+      'button[aria-label*="model" i]',
+      'button.gds-mode-switch-button',
+      'button[aria-label*="Switch model" i]',
+      'button[aria-label*="Choose your model" i]',
+      'button.logo-pill-btn',
+    ];
+
+    let firstConnected: HTMLElement | null = null;
+    for (const selector of explicitSelectors) {
+      let matches: NodeListOf<HTMLElement>;
+      try {
+        matches = document.querySelectorAll<HTMLElement>(selector);
+      } catch {
+        continue;
+      }
+      for (const el of Array.from(matches)) {
+        if (el.closest('[data-mcp-extension-root], #mcp-popover-container, #mcp-gemini-telemetry-pill')) continue;
+        if (!firstConnected && el.isConnected) firstConnected = el;
+        if (this.isElementVisible(el)) return el;
+      }
+    }
+    if (firstConnected) return firstConnected;
+
+    // Fallback: visible mode button containing Gemini / Flash / Pro / Thinking / Fast
+    const modeLabelRe = /\b(?:gemini|flash|pro|thinking|fast)\b/i;
+    const candidates = Array.from(document.querySelectorAll<HTMLElement>('button, [role="button"]'));
+    for (const el of candidates) {
+      if (!this.isElementVisible(el)) continue;
+      if (
+        el.closest(
+          '[data-mcp-extension-root], #mcp-popover-container, #mcp-gemini-telemetry-pill, model-response, user-query',
+        )
+      ) {
+        continue;
+      }
+      const label = this.extractCleanElementLabel(el);
+      if (!label || label.length > 64) continue;
+      if (!modeLabelRe.test(label)) continue;
+      if (STOP_CONTROL_RE.test(label) || SEND_HINT_RE.test(label)) continue;
+      return el;
+    }
+
+    return null;
+  }
+
+  private readCurrentGeminiModel(): string | null {
+    const trigger = this.findGeminiModelPickerTrigger();
+    if (!trigger) return null;
+    const label = this.extractCleanElementLabel(trigger);
+    return label || null;
+  }
+
+  private async trySelectGeminiModel(modelName: string): Promise<string | null> {
+    const requested = modelName.trim();
+    if (!requested) return null;
+
+    const trigger = this.findGeminiModelPickerTrigger();
+    if (!trigger) return null;
+
+    const currentLabel = this.extractCleanElementLabel(trigger);
+    if (currentLabel && this.scoreGeminiModelMatch(requested, currentLabel, currentLabel) >= 450) {
+      this.selectedSwarmModel = currentLabel;
+      return currentLabel;
+    }
 
     try {
       trigger.click();
-      await this.delay(280);
+      await bgDelay(260);
 
-      const items = Array.from(
-        document.querySelectorAll<HTMLElement>('[role="menuitem"], [role="option"], button.mat-mdc-menu-item'),
+      const rawItems = Array.from(
+        document.querySelectorAll<HTMLElement>(
+          '[role="menuitem"], [role="option"], [role="menuitemradio"], button.bard-mode-list-button, .mat-mdc-menu-item',
+        ),
+      ).filter(
+        el =>
+          el.isConnected &&
+          !el.closest('[data-mcp-extension-root], #mcp-popover-container, #mcp-gemini-telemetry-pill'),
       );
-      const match = items.find(el => (el.textContent ?? '').toLowerCase().includes(target));
-      if (match) {
-        match.click();
-        await this.delay(220);
-      } else {
-        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-        await this.delay(100);
+
+      const visibleItems = rawItems.filter(el => this.isElementVisible(el));
+      const candidates = visibleItems.length > 0 ? visibleItems : rawItems;
+
+      let bestItem: HTMLElement | null = null;
+      let bestScore = 0;
+      let bestPrimaryTitle = '';
+
+      for (const item of candidates) {
+        const titleEl = item.querySelector<HTMLElement>(
+          '.mode-title, .gds-label-l, .title, .mdc-list-item__primary-text, [data-test-id*="title"]',
+        );
+        const primaryTitle = titleEl ? this.extractCleanElementLabel(titleEl) : this.extractCleanElementLabel(item);
+        const fullText = [this.extractCleanElementLabel(item), item.getAttribute('aria-label') ?? '']
+          .filter(Boolean)
+          .join(' ');
+        let score = this.scoreGeminiModelMatch(requested, fullText, primaryTitle);
+        if (score <= 0) continue;
+
+        const isDisabled =
+          item.getAttribute('aria-disabled') === 'true' ||
+          item.hasAttribute('disabled') ||
+          item.classList.contains('disabled') ||
+          item.classList.contains('mat-mdc-menu-item-disabled');
+        if (isDisabled) score = Math.max(1, Math.floor(score / 4));
+
+        if (score > bestScore) {
+          bestScore = score;
+          bestItem = item;
+          bestPrimaryTitle = primaryTitle;
+        }
       }
-    } catch {
-      // keep default model if menu interaction fails
+
+      if (bestItem) {
+        bestItem.click();
+        await bgDelay(200);
+
+        const updatedTrigger = this.findGeminiModelPickerTrigger() ?? trigger;
+        const actualLabel = this.extractCleanElementLabel(updatedTrigger) || bestPrimaryTitle || requested;
+        this.selectedSwarmModel = actualLabel;
+        this.context.logger.debug(`Gemini model selected: "${actualLabel}" (requested: "${requested}")`);
+        return actualLabel;
+      }
+
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      await bgDelay(100);
+      return null;
+    } catch (error) {
+      this.context.logger.debug('Gemini model picker interaction failed:', error);
+      return null;
     }
   }
 
@@ -3069,11 +3456,14 @@ export class GeminiAdapter extends BaseAdapterPlugin {
     try {
       const browserApi = getBrowserApi();
       if (browserApi?.runtime?.id && typeof browserApi.runtime.sendMessage === 'function') {
+        const activeModel = this.selectedSwarmModel ?? this.readCurrentGeminiModel();
         const p = browserApi.runtime.sendMessage({
           type: 'mcp:swarm-worker-report',
           workerName,
           text,
           isDone,
+          chatUrl: window.location.href,
+          ...(activeModel ? { selectedModel: activeModel } : {}),
           ...(error ? { error } : {}),
         });
         if (p && typeof (p as Promise<unknown>).catch === 'function') {
@@ -3086,33 +3476,35 @@ export class GeminiAdapter extends BaseAdapterPlugin {
   }
 
   private async submitSwarmPromptText(editor: HTMLElement, promptText: string): Promise<boolean> {
-    this.isAutoInjectingFirstTurn = true;
-    try {
-      const minExpectedLen = Math.min(20, promptText.trim().length);
-      await this.replaceEditorContent(editor, promptText, after => after.length >= minExpectedLen);
+    return this.runWithGeminiTurnLock(async () => {
+      this.isAutoInjectingFirstTurn = true;
+      try {
+        const minExpectedLen = Math.min(20, promptText.trim().length);
+        await this.replaceEditorContent(editor, promptText, after => after.length >= minExpectedLen);
 
-      const deadline = Date.now() + 2000;
-      let sendBtn: HTMLButtonElement | null = null;
-      while (Date.now() < deadline) {
-        const root = this.resolveComposerRoot(editor);
-        if (!this.findVisibleStopControl(root)) {
-          sendBtn = this.findUsableSendControl(root);
-          if (sendBtn) break;
+        const deadline = Date.now() + 2000;
+        let sendBtn: HTMLButtonElement | null = null;
+        while (Date.now() < deadline) {
+          const root = this.resolveComposerRoot(editor);
+          if (!this.findVisibleStopControl(root)) {
+            sendBtn = this.findUsableSendControl(root);
+            if (sendBtn) break;
+          }
+          await bgDelay(SUBMIT_POLL_INTERVAL_MS);
         }
-        await this.delay(SUBMIT_POLL_INTERVAL_MS);
+
+        notifyGeminiSubmission();
+
+        if (sendBtn && sendBtn.isConnected && !this.isControlDisabled(sendBtn)) {
+          sendBtn.click();
+          return true;
+        }
+
+        return this.dispatchEnterKeyFallback(editor);
+      } finally {
+        this.isAutoInjectingFirstTurn = false;
       }
-
-      notifyGeminiSubmission();
-
-      if (sendBtn && sendBtn.isConnected && !this.isControlDisabled(sendBtn)) {
-        sendBtn.click();
-        return true;
-      }
-
-      return this.dispatchEnterKeyFallback(editor);
-    } finally {
-      this.isAutoInjectingFirstTurn = false;
-    }
+    });
   }
 
   private async waitForSwarmResponseAndReport(
@@ -3126,7 +3518,7 @@ export class GeminiAdapter extends BaseAdapterPlugin {
     let settledSince: number | null = null;
 
     while (!this.swarmCancelled && this.currentStatus === 'active' && Date.now() - startAt < maxWaitMs) {
-      await this.delay(SWARM_POLL_INTERVAL_MS);
+      await bgDelay(SWARM_POLL_INTERVAL_MS);
       const generating = this.isGenerating();
       const pendingTools = this.getPendingAutomationCount();
       const responseCount = this.getAssistantResponseCount();
@@ -3178,7 +3570,10 @@ export class GeminiAdapter extends BaseAdapterPlugin {
       }
 
       if (assignment.model) {
-        await this.trySelectSwarmModel(assignment.model);
+        const pickedModel = await this.trySelectGeminiModel(assignment.model);
+        this.selectedSwarmModel = pickedModel ?? this.readCurrentGeminiModel();
+      } else {
+        this.selectedSwarmModel = this.readCurrentGeminiModel();
       }
 
       await this.waitForMcpToolsHydration();
@@ -3262,7 +3657,7 @@ export class GeminiAdapter extends BaseAdapterPlugin {
   }
 
   private delay(ms: number): Promise<void> {
-    return new Promise(resolve => setTimeout(resolve, ms));
+    return bgDelay(ms);
   }
 
   // Event handlers - Enhanced for new architecture integration

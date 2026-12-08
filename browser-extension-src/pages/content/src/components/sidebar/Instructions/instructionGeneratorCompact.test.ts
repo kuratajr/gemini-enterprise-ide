@@ -699,7 +699,7 @@ const make33IdeTools = () => [
   { name: 'job_cancel', schema: objSchema({ jobId: { type: 'string' } }, ['jobId']), description: 'Cancel a background job.' },
 ];
 
-const make11BrowserTools = () => [
+const make12BrowserTools = () => [
   { name: 'browser_list_tabs', schema: objSchema({}), description: 'List open browser tabs.' },
   { name: 'browser_read_tab', schema: objSchema({ tabId: { type: 'number' } }, ['tabId']), description: 'Read readable text from a tab.' },
   { name: 'browser_snapshot_tab', schema: objSchema({ tabId: { type: 'number' } }, ['tabId']), description: 'Snapshot interactive elements in a tab.' },
@@ -711,6 +711,11 @@ const make11BrowserTools = () => [
   { name: 'browser_focus_tab', schema: objSchema({ tabId: { type: 'number' } }, ['tabId']), description: 'Focus a browser tab.' },
   { name: 'browser_close_tab', schema: objSchema({ tabId: { type: 'number' } }, ['tabId']), description: 'Close a browser tab.' },
   { name: 'browser_interact_tab', schema: objSchema({ tabId: { type: 'number' } }, ['tabId']), description: 'Click, fill, or batch actions in a tab.' },
+  {
+    name: 'browser_parallel_run',
+    schema: objSchema({ tasks: { type: 'array', items: { type: 'object' } } }, ['tasks']),
+    description: 'Run 1-10 background browser tasks concurrently without stealing focus.',
+  },
 ];
 
 const makeSwarmTools = () => [
@@ -773,6 +778,7 @@ test('splitToolNamespace recognizes dot, dunder, and all IDE/Swarm/Browser under
   assert.deepEqual(splitToolNamespace('project_diagnostics'), { prefix: 'project_', base: 'diagnostics' });
   assert.deepEqual(splitToolNamespace('editor_open_file'), { prefix: 'editor_', base: 'open_file' });
   assert.deepEqual(splitToolNamespace('browser_snapshot_tab'), { prefix: 'browser_', base: 'snapshot_tab' });
+  assert.deepEqual(splitToolNamespace('browser_parallel_run'), { prefix: 'browser_', base: 'parallel_run' });
   assert.deepEqual(splitToolNamespace('repo_'), { prefix: '', base: 'repo_' });
   assert.deepEqual(splitToolNamespace('list_projects'), { prefix: '', base: 'list_projects' });
 });
@@ -785,15 +791,16 @@ const makeRepoReadFilesTool = () => ({
 
 test('partitionToolsForCompactIndex promotes all core IDE, Swarm, and real Browser tools without truncation', () => {
   const ideTools = make33IdeTools();
-  const browserTools = make11BrowserTools();
+  const browserTools = make12BrowserTools();
   const swarmTools = makeSwarmTools();
   assert.equal(ideTools.length, 33);
-  assert.equal(browserTools.length, 11);
+  assert.equal(browserTools.length, 12);
 
   const allTools = [...ideTools, makeRepoReadFilesTool(), ...browserTools, ...swarmTools];
   const { core, deferredGroups } = partitionToolsForCompactIndex(allTools);
 
   assert.equal(IDE_CORE_ORDER[0], 'repo_read_files');
+  assert.ok(BROWSER_CORE_ORDER.length <= 7, `expected browser core <= 7 items, got ${BROWSER_CORE_ORDER.length}`);
   assert.deepEqual(
     core.map(t => t.name),
     [...IDE_CORE_ORDER, ...BROWSER_CORE_ORDER],
@@ -804,6 +811,7 @@ test('partitionToolsForCompactIndex promotes all core IDE, Swarm, and real Brows
       'browser_list_tabs',
       'browser_snapshot_tab',
       'browser_interact_tab',
+      'browser_parallel_run',
       'browser_read_tab',
       'browser_navigate',
       'browser_screenshot_tab',
@@ -849,16 +857,25 @@ test('partitionToolsForCompactIndex supports server-prefixed IDE suites and brow
   assert.ok(deferredGroups.some(g => g.prefix === 'ide.job_' && g.names.length === 5));
 
   // 6 browser READ_TOOLS alongside 33 IDE tools must still keep browser_screenshot_tab in core.
-  const readOnlyBrowser = make11BrowserTools().slice(0, 6);
+  const readOnlyBrowser = make12BrowserTools().slice(0, 6);
   const combined = partitionToolsForCompactIndex([...make33IdeTools(), ...readOnlyBrowser]);
   assert.ok(combined.core.some(t => t.name === 'browser_screenshot_tab'));
   assert.ok(combined.core.some(t => t.name === 'browser_snapshot_tab'));
   const browserDeferred = combined.deferredGroups.find(g => g.prefix === 'browser_');
   assert.deepEqual(browserDeferred?.names, ['get_selection', 'wait']);
+
+  // Standalone 12 browser tools promote browser_parallel_run right after browser_interact_tab in core.
+  const standaloneBrowser = partitionToolsForCompactIndex(make12BrowserTools());
+  assert.deepEqual(
+    standaloneBrowser.core.map(t => t.name),
+    [...BROWSER_CORE_ORDER],
+  );
+  assert.equal(standaloneBrowser.deferredGroups.length, 1);
+  assert.deepEqual(standaloneBrowser.deferredGroups[0].names, ['get_selection', 'wait', 'open_tab', 'focus_tab', 'close_tab']);
 });
 
 test('generateInstructionsCompact gives zero-lookup signatures for IDE/Browser/Swarm and batch-first parallel guidance', () => {
-  const allTools = [...make33IdeTools(), ...make11BrowserTools(), ...makeSwarmTools()];
+  const allTools = [...make33IdeTools(), ...make12BrowserTools(), ...makeSwarmTools()];
   const out = withHost('business.gemini.google', () => generateInstructionsCompact(allTools, '', false, false));
 
   // Zero-lookup Turn-1 signatures for core IDE, Swarm, and Browser tools.
@@ -881,6 +898,12 @@ test('generateInstructionsCompact gives zero-lookup signatures for IDE/Browser/S
   assert.ok(out.includes('- browser_list_tabs() —'));
   assert.ok(out.includes('- browser_snapshot_tab(tabId: num) —'));
   assert.ok(out.includes('- browser_interact_tab(tabId: num) —'));
+  assert.ok(out.includes('- browser_parallel_run(tasks: object[]) —'));
+  assert.ok(
+    out.indexOf('- browser_interact_tab(') < out.indexOf('- browser_parallel_run(') &&
+      out.indexOf('- browser_parallel_run(') < out.indexOf('- browser_read_tab('),
+    'browser_parallel_run must be promoted directly after browser_interact_tab',
+  );
   assert.ok(out.includes('- browser_read_tab(tabId: num) —'));
   assert.ok(out.includes('- browser_navigate(tabId: num) —'));
   assert.ok(out.includes('- browser_screenshot_tab() —'));
@@ -894,19 +917,37 @@ test('generateInstructionsCompact gives zero-lookup signatures for IDE/Browser/S
   assert.ok(out.includes('More browser_* (5):'));
   assert.ok(out.includes('More swarm_* (9):'));
 
-  // Batch-first parallel guidance present on both Gemini and Claude hosts.
+  // Batch-first parallel + v0.9.0 parallel browser + New-Chat multi-agent model guidance on both Gemini and Claude hosts.
   assert.ok(out.includes('Batch-first parallel:'));
   assert.ok(out.includes('independent read-only calls'));
   assert.ok(out.includes('incrementing call_id'));
   assert.ok(out.includes('concurrently'));
+  assert.ok(out.includes('Parallel browser: use `browser_parallel_run`'));
+  assert.ok(out.includes('without stealing focus'));
+  assert.ok(out.includes('New-Chat agents: `swarm_spawn_workers`'));
+  assert.ok(out.includes('per-worker `model`'));
+  assert.ok(out.includes('`background-pool` | `collapsed-group`'));
 
   const claudeOut = withHost('claude.ai', () => generateInstructionsCompact(allTools, '', false, false));
   assert.ok(claudeOut.includes('Batch-first parallel:'));
+  assert.ok(claudeOut.includes('Parallel browser: use `browser_parallel_run`'));
+  assert.ok(claudeOut.includes('New-Chat agents: `swarm_spawn_workers`'));
+  assert.ok(claudeOut.includes('- browser_parallel_run(tasks: object[]) —'));
   assert.ok(claudeOut.includes('- repo_read_file(path) —'));
+
+  // Conditional gating: disabled browser_parallel_run or swarm_spawn_workers must not be referenced.
+  const withoutParallelAndSwarm = allTools.filter(
+    t => t.name !== 'browser_parallel_run' && t.name !== 'swarm_spawn_workers',
+  );
+  const gatedOut = withHost('business.gemini.google', () =>
+    generateInstructionsCompact(withoutParallelAndSwarm, '', false, false),
+  );
+  assert.ok(!gatedOut.includes('Parallel browser:'), 'disabled browser_parallel_run must not emit guidance');
+  assert.ok(!gatedOut.includes('New-Chat agents:'), 'disabled swarm_spawn_workers must not emit guidance');
 });
 
-test('generateInstructionReminder respects REMINDER_BUDGET_* with 33 IDE + 11 Browser + Swarm tools', () => {
-  const ideBrowserSwarm = [...make33IdeTools(), ...make11BrowserTools(), ...makeSwarmTools()];
+test('generateInstructionReminder respects REMINDER_BUDGET_* with 33 IDE + 12 Browser + Swarm tools', () => {
+  const ideBrowserSwarm = [...make33IdeTools(), ...make12BrowserTools(), ...makeSwarmTools()];
   const reminder = generateInstructionReminder(ideBrowserSwarm, false);
   assert.ok(reminder.length < 760, `expected IDE+Browser+Swarm reminder < 760 chars, got ${reminder.length}`);
   assert.ok(reminder.includes('repo_read_file'));
@@ -925,7 +966,7 @@ test('generateInstructionReminder respects REMINDER_BUDGET_* with 33 IDE + 11 Br
 
 test('compact prompt, reminder, and browser primer teach Single-Line Compact Call format with repo_read_files priority', () => {
   const compactExample = '{"tool":"TOOL_NAME","id":1,"args":{"PARAM":"VALUE"}}';
-  const ideWithBatchRead = [...make33IdeTools(), makeRepoReadFilesTool(), ...make11BrowserTools(), ...makeSwarmTools()];
+  const ideWithBatchRead = [...make33IdeTools(), makeRepoReadFilesTool(), ...make12BrowserTools(), ...makeSwarmTools()];
 
   // Gemini compact prompt
   const geminiPrompt = withHost('gemini.google.com', () =>
@@ -936,13 +977,14 @@ test('compact prompt, reminder, and browser primer teach Single-Line Compact Cal
   assert.ok(!geminiPrompt.includes('"type": "description"'), 'compact prompt must have zero wasted description line');
   assert.ok(geminiPrompt.length < 3020, `expected Gemini compact prompt < 3020 chars, got ${geminiPrompt.length}`);
 
-  // Claude compact prompt with repo_read_files promoted first in IDE_CORE_ORDER
+  // Claude compact prompt with repo_read_files promoted first in IDE_CORE_ORDER and browser_parallel_run in BROWSER_CORE_ORDER
   const claudeIdePrompt = withHost('claude.ai', () =>
     generateInstructionsCompact(ideWithBatchRead, '', false, false),
   );
   assert.ok(claudeIdePrompt.includes(compactExample));
   assert.ok(!claudeIdePrompt.includes('function_call_start'));
   assert.ok(claudeIdePrompt.includes('- repo_read_files(paths: string[]) —'));
+  assert.ok(claudeIdePrompt.includes('- browser_parallel_run(tasks: object[]) —'));
   assert.ok(
     claudeIdePrompt.indexOf('- repo_read_files(') < claudeIdePrompt.indexOf('- repo_read_file('),
     'repo_read_files must appear ahead of repo_read_file in core index',
@@ -955,8 +997,9 @@ test('compact prompt, reminder, and browser primer teach Single-Line Compact Cal
   assert.ok(reminder.includes('repo_read_files'));
   assert.ok(reminder.length < 760, `expected reminder < 760 chars, got ${reminder.length}`);
 
-  // Browser primer inherits single-line compact CALL_FORMAT
-  const primer = withHost('gemini.google.com', () => generateBrowserPrimer(make11BrowserTools()));
+  // Browser primer inherits single-line compact CALL_FORMAT and includes browser_parallel_run
+  const primer = withHost('gemini.google.com', () => generateBrowserPrimer(make12BrowserTools()));
   assert.ok(primer.includes(compactExample), 'browser primer must use single-line compact CALL_FORMAT');
   assert.ok(!primer.includes('function_call_start'));
+  assert.ok(primer.includes('- browser_parallel_run —'));
 });

@@ -63,14 +63,18 @@
   const CHAT_LAYOUT_MODE_KEY = 'mcp_chat_layout_mode';
   const AI_CURSOR_MODE_KEY = 'mcp_ai_cursor_mode';
   const BROWSER_CDP_ENABLED_KEY = 'mcp_browser_cdp_enabled';
+  const BROWSER_BACKGROUND_MODE_KEY = 'mcp_browser_background_mode';
+  const SWARM_WINDOW_MODE_KEY = 'mcp_swarm_window_mode';
   const SWARM_MAX_WORKERS_KEY = 'mcp_swarm_max_workers';
   const LATENCY_METRICS_KEY = 'mcp_latency_metrics_v1';
   const VALID_TABS = new Set(['overview', 'logs', 'servers', 'swarm']);
   const VALID_SPEED_PROFILES = new Set(['hyper', 'turbo', 'balanced', 'careful']);
   const VALID_CHAT_LAYOUT_MODES = new Set(['pro-wide', 'ultra-wide', 'native']);
   const VALID_CURSOR_MODES = new Set(['fast', 'normal', 'off']);
+  const VALID_SWARM_WINDOW_MODES = new Set(['background-pool', 'collapsed-group']);
   const VALID_SWARM_FILTERS = new Set(['all', 'browser', 'cli', 'active']);
   const VALID_FANOUT_SITES = new Set(['business', 'gemini']);
+  const CUSTOM_MODEL_SENTINEL = '__custom__';
   const CLI_ENGINES = ['claude', 'codex', 'gemini', 'agy'];
   const LEGACY_ACCOUNT_ID = 'legacy';
   const FIVE_HOURS_MS = 5 * 60 * 60 * 1000;
@@ -78,7 +82,7 @@
   const LOG_PAGE_SIZE = 100;
 
   const state = {
-    extVersion: '0.8.0',
+    extVersion: '0.9.0',
     activeTab: 'overview',
     usage: {
       version: 1,
@@ -107,6 +111,8 @@
       cdpEnabled: false,
       cdpSupported: false,
       cdpPermissionGranted: false,
+      browserBackgroundMode: true,
+      swarmWindowMode: 'background-pool',
       swarmMaxWorkers: 8,
       latencyMetrics: [],
     },
@@ -202,6 +208,13 @@
     cdpInputStatus: document.getElementById('cdp-input-status'),
     swarmMaxHint: document.getElementById('swarm-max-hint'),
     swarmMaxWorkersSelect: document.getElementById('swarm-max-workers-select'),
+    bgBrowserTile: document.getElementById('bg-browser-tile'),
+    bgBrowserBadge: document.getElementById('bg-browser-badge'),
+    bgKeepalivePill: document.getElementById('bg-keepalive-pill'),
+    bgBrowserToggle: document.getElementById('bg-browser-toggle'),
+    bgBrowserStatus: document.getElementById('bg-browser-status'),
+    swarmWindowModeHint: document.getElementById('swarm-window-mode-hint'),
+    swarmWindowModeButtons: Array.from(document.querySelectorAll('[data-swarm-window-mode]')),
     latencyExecAvg: document.getElementById('latency-exec-avg'),
     latencyInsertAvg: document.getElementById('latency-insert-avg'),
     latencySubmitAvg: document.getElementById('latency-submit-avg'),
@@ -266,6 +279,8 @@
     screenshotPreviewBox: document.getElementById('screenshot-preview-box'),
 
     swarmSummaryMeta: document.getElementById('swarm-summary-meta'),
+    swarmKeepalivePill: document.getElementById('swarm-keepalive-pill'),
+    swarmKeepaliveText: document.getElementById('swarm-keepalive-text'),
     refreshSwarmBtn: document.getElementById('refresh-swarm-btn'),
     stopAllSwarmBtn: document.getElementById('stop-all-swarm-btn'),
     swarmKpiTabs: document.getElementById('swarm-kpi-tabs'),
@@ -276,6 +291,9 @@
     swarmFanoutHint: document.getElementById('swarm-fanout-hint'),
     swarmFanoutMode: document.getElementById('swarm-fanout-mode'),
     swarmFanoutSite: document.getElementById('swarm-fanout-site'),
+    swarmFanoutWindowMode: document.getElementById('swarm-fanout-window-mode'),
+    swarmFanoutModel: document.getElementById('swarm-fanout-model'),
+    swarmFanoutModelCustom: document.getElementById('swarm-fanout-model-custom'),
     swarmFanoutCount: document.getElementById('swarm-fanout-count'),
     swarmFanoutWorktree: document.getElementById('swarm-fanout-worktree'),
     swarmFanoutPrompt: document.getElementById('swarm-fanout-prompt'),
@@ -755,6 +773,37 @@
     return VALID_CURSOR_MODES.has(raw) ? raw : 'fast';
   }
 
+  function normalizeSwarmWindowMode(value) {
+    const raw = typeof value === 'string' ? value.trim().toLowerCase() : '';
+    return VALID_SWARM_WINDOW_MODES.has(raw) ? raw : 'background-pool';
+  }
+
+  function swarmWindowModeLabel(mode) {
+    return normalizeSwarmWindowMode(mode) === 'collapsed-group'
+      ? t('controls.windowModeGroup')
+      : t('controls.windowModePool');
+  }
+
+  function swarmWindowModeHintText(mode) {
+    return normalizeSwarmWindowMode(mode) === 'collapsed-group'
+      ? t('controls.windowModeHintGroup')
+      : t('controls.windowModeHintPool');
+  }
+
+  function normalizeModelName(raw) {
+    const cleaned = typeof raw === 'string' ? raw.trim() : '';
+    if (!cleaned || cleaned.toLowerCase() === 'auto') return '';
+    return cleaned;
+  }
+
+  function resolveSelectedFanoutModel() {
+    const selected = els.swarmFanoutModel ? els.swarmFanoutModel.value : '';
+    if (selected === CUSTOM_MODEL_SENTINEL) {
+      return normalizeModelName(els.swarmFanoutModelCustom?.value);
+    }
+    return normalizeModelName(selected);
+  }
+
   function normalizeFanoutSite(value) {
     const raw = typeof value === 'string' ? value.trim().toLowerCase() : '';
     return VALID_FANOUT_SITES.has(raw) ? raw : 'business';
@@ -912,6 +961,8 @@
           CHAT_LAYOUT_MODE_KEY,
           AI_CURSOR_MODE_KEY,
           BROWSER_CDP_ENABLED_KEY,
+          BROWSER_BACKGROUND_MODE_KEY,
+          SWARM_WINDOW_MODE_KEY,
           SWARM_MAX_WORKERS_KEY,
           LATENCY_METRICS_KEY,
         ]);
@@ -919,10 +970,15 @@
         state.controls.chatLayoutMode = normalizeChatLayoutMode(stored?.[CHAT_LAYOUT_MODE_KEY]);
         state.controls.aiCursorMode = normalizeAiCursorMode(stored?.[AI_CURSOR_MODE_KEY]);
         state.controls.cdpEnabled = cdpSupported ? Boolean(stored?.[BROWSER_CDP_ENABLED_KEY]) : false;
+        state.controls.browserBackgroundMode = stored?.[BROWSER_BACKGROUND_MODE_KEY] !== false;
+        state.controls.swarmWindowMode = normalizeSwarmWindowMode(stored?.[SWARM_WINDOW_MODE_KEY]);
         state.controls.swarmMaxWorkers = normalizeSwarmMaxWorkers(stored?.[SWARM_MAX_WORKERS_KEY]);
         state.controls.latencyMetrics = Array.isArray(stored?.[LATENCY_METRICS_KEY])
           ? stored[LATENCY_METRICS_KEY]
           : [];
+        if (els.swarmFanoutWindowMode) {
+          els.swarmFanoutWindowMode.value = state.controls.swarmWindowMode;
+        }
         if (!state.swarm.workers.length) {
           state.swarm.maxWorkers = state.controls.swarmMaxWorkers;
         }
@@ -935,6 +991,8 @@
 
     renderSpeedAndCursorCard();
     renderGlobalBadges();
+    updateFanoutHint();
+    renderSwarmKeepAliveBadge();
   }
 
   async function handleSetAutomationProfile(profile) {
@@ -1005,6 +1063,48 @@
     );
   }
 
+  async function handleToggleBrowserBackgroundMode() {
+    const nextEnabled = !state.controls.browserBackgroundMode;
+    state.controls.browserBackgroundMode = nextEnabled;
+    renderSpeedAndCursorCard();
+    renderSwarmKeepAliveBadge();
+    const ok = await saveLocalStorageKeys({ [BROWSER_BACKGROUND_MODE_KEY]: nextEnabled });
+    showToast(
+      ok
+        ? nextEnabled
+          ? t('controls.bgBrowserToastOn')
+          : t('controls.bgBrowserToastOff')
+        : t('controls.bgBrowserToastErr'),
+      !ok,
+    );
+  }
+
+  async function handleSetSwarmWindowMode(rawMode) {
+    const nextMode = normalizeSwarmWindowMode(rawMode);
+    state.controls.swarmWindowMode = nextMode;
+    if (els.swarmFanoutWindowMode) {
+      els.swarmFanoutWindowMode.value = nextMode;
+    }
+    renderSpeedAndCursorCard();
+    updateFanoutHint();
+    const ok = await saveLocalStorageKeys({ [SWARM_WINDOW_MODE_KEY]: nextMode });
+    showToast(
+      ok
+        ? t('controls.windowModeToastOk', { mode: swarmWindowModeLabel(nextMode) })
+        : t('controls.windowModeToastErr'),
+      !ok,
+    );
+  }
+
+  function renderSwarmKeepAliveBadge() {
+    if (!els.swarmKeepalivePill || !els.swarmKeepaliveText) return;
+    const enabled = state.controls.browserBackgroundMode !== false;
+    els.swarmKeepalivePill.classList.remove('status-ok', 'status-neutral');
+    els.swarmKeepalivePill.classList.add(enabled ? 'status-ok' : 'status-neutral');
+    els.swarmKeepaliveText.textContent = enabled ? t('swarm.keepAliveActive') : t('controls.bgBrowserBadgeOff');
+    els.swarmKeepalivePill.title = enabled ? t('controls.keepAliveTooltip') : t('controls.bgBrowserStatusOff');
+  }
+
   function renderSpeedAndCursorCard() {
     const ctrl = state.controls;
 
@@ -1067,6 +1167,31 @@
     }
     if (els.swarmMaxHint) {
       els.swarmMaxHint.textContent = t('controls.swarmMaxHint', { count: ctrl.swarmMaxWorkers });
+    }
+
+    if (els.bgBrowserToggle && els.bgBrowserStatus && els.bgBrowserBadge) {
+      const bgOn = ctrl.browserBackgroundMode !== false;
+      els.bgBrowserToggle.setAttribute('aria-checked', String(bgOn));
+      els.bgBrowserBadge.textContent = bgOn ? t('controls.bgBrowserBadgeOn') : t('controls.bgBrowserBadgeOff');
+      els.bgBrowserStatus.textContent = bgOn ? t('controls.bgBrowserStatusOn') : t('controls.bgBrowserStatusOff');
+      els.bgBrowserStatus.title = t('controls.bgBrowserDesc');
+      if (els.bgKeepalivePill) {
+        els.bgKeepalivePill.textContent = t('controls.keepAliveBadge');
+        els.bgKeepalivePill.classList.toggle('is-off', !bgOn);
+        els.bgKeepalivePill.title = t('controls.keepAliveTooltip');
+      }
+    }
+
+    if (els.swarmWindowModeHint) {
+      els.swarmWindowModeHint.textContent = swarmWindowModeHintText(ctrl.swarmWindowMode);
+    }
+    for (const btn of els.swarmWindowModeButtons) {
+      const isSelected = btn.dataset.swarmWindowMode === ctrl.swarmWindowMode;
+      btn.classList.toggle('is-active', isSelected);
+      btn.setAttribute('aria-pressed', String(isSelected));
+    }
+    if (els.swarmFanoutWindowMode && els.swarmFanoutWindowMode.value !== ctrl.swarmWindowMode) {
+      els.swarmFanoutWindowMode.value = ctrl.swarmWindowMode;
     }
 
     const stats = computeLatencyStats(ctrl.latencyMetrics);
@@ -2355,35 +2480,96 @@
     }
   }
 
-  function buildFanoutWorkers({ mode, targetSite, count, worktree, prompt, installedEngines }) {
-    const safeCount = Math.min(10, Math.max(2, Math.round(Number(count) || 4)));
+  function parseStructuredFanoutLine(line) {
+    const raw = String(line || '').trim();
+    const parts = raw.split('|');
+    if (parts.length < 3) return null;
+    const role = parts[0].trim();
+    const model = normalizeModelName(parts[1]);
+    const brief = parts.slice(2).join('|').trim();
+    if (!role || !brief) return null;
+    return { role, model, brief };
+  }
+
+  function buildFanoutWorkers({ mode, targetSite, windowMode, model, count, worktree, prompt, installedEngines }) {
+    const safeCount = Math.min(10, Math.max(1, Math.round(Number(count) || 4)));
     const safeSite = normalizeFanoutSite(targetSite);
+    const safeWindowMode = normalizeSwarmWindowMode(windowMode);
+    const sharedModel = normalizeModelName(model);
     const trimmed = String(prompt || '').trim();
     const rawLines = trimmed
       .split(/\r?\n+/)
       .map(line => line.trim().replace(/^([-*•]|\d+[.)])\s+/, '').trim())
       .filter(Boolean);
 
-    const taskPrompts = [];
-    if (rawLines.length >= 2) {
+    const parsedLines = rawLines.map(parseStructuredFanoutLine);
+    const allStructured = rawLines.length > 0 && parsedLines.every(Boolean);
+
+    const taskSpecs = [];
+    if (allStructured && (rawLines.length >= 2 || safeCount === 1)) {
+      const capped = parsedLines.slice(0, 10);
+      for (let i = 0; i < capped.length; i += 1) {
+        const entry = capped[i];
+        taskSpecs.push({
+          role: entry.role,
+          model: entry.model || sharedModel,
+          brief: entry.brief,
+        });
+      }
+    } else if (allStructured && rawLines.length === 1) {
+      const entry = parsedLines[0];
+      for (let i = 0; i < safeCount; i += 1) {
+        taskSpecs.push({
+          role: safeCount === 1 ? entry.role : `${entry.role}-${i + 1}`,
+          model: entry.model || sharedModel,
+          brief:
+            safeCount === 1
+              ? entry.brief
+              : `[Parallel Shard ${i + 1}/${safeCount}] Focus on slice ${i + 1} of ${safeCount} without duplicating other workers:\n\n${entry.brief}`,
+        });
+      }
+    } else if (rawLines.length >= 2) {
       const buckets = Array.from({ length: safeCount }, () => []);
       for (let i = 0; i < rawLines.length; i += 1) {
         buckets[i % safeCount].push(rawLines[i]);
       }
       for (let i = 0; i < safeCount; i += 1) {
-        if (buckets[i].length > 0) {
-          taskPrompts.push(buckets[i].join('\n'));
+        const bucket = buckets[i];
+        if (bucket.length === 1) {
+          const structured = parseStructuredFanoutLine(bucket[0]);
+          if (structured) {
+            taskSpecs.push({
+              role: structured.role,
+              model: structured.model || sharedModel,
+              brief: structured.brief,
+            });
+            continue;
+          }
+        }
+        if (bucket.length > 0) {
+          taskSpecs.push({
+            role: `shard-${i + 1}/${safeCount}`,
+            model: sharedModel,
+            brief: bucket.join('\n'),
+          });
         } else {
-          taskPrompts.push(
-            `[Parallel Shard ${i + 1}/${safeCount}] Assist with review, edge cases, and verification for:\n${trimmed}`,
-          );
+          taskSpecs.push({
+            role: `shard-${i + 1}/${safeCount}`,
+            model: sharedModel,
+            brief: `[Parallel Shard ${i + 1}/${safeCount}] Assist with review, edge cases, and verification for:\n${trimmed}`,
+          });
         }
       }
     } else {
       for (let i = 0; i < safeCount; i += 1) {
-        taskPrompts.push(
-          `[Parallel Shard ${i + 1}/${safeCount}] Focus on slice ${i + 1} of ${safeCount} without duplicating other workers:\n\n${trimmed}`,
-        );
+        taskSpecs.push({
+          role: safeCount === 1 ? 'agent' : `shard-${i + 1}/${safeCount}`,
+          model: sharedModel,
+          brief:
+            safeCount === 1
+              ? trimmed
+              : `[Parallel Shard ${i + 1}/${safeCount}] Focus on slice ${i + 1} of ${safeCount} without duplicating other workers:\n\n${trimmed}`,
+        });
       }
     }
 
@@ -2392,11 +2578,14 @@
       return {
         kind: 'browser',
         targetSite: safeSite,
-        workers: taskPrompts.map((slicePrompt, idx) => ({
+        windowMode: safeWindowMode,
+        model: sharedModel || undefined,
+        workers: taskSpecs.map((spec, idx) => ({
           name: `ge-fan-${stamp}-${idx + 1}`,
-          role: `shard-${idx + 1}/${safeCount}`,
-          brief: slicePrompt,
+          role: spec.role,
+          brief: spec.brief,
           site: safeSite,
+          ...(spec.model ? { model: spec.model } : {}),
         })),
       };
     }
@@ -2409,13 +2598,14 @@
 
     return {
       kind: 'cli',
-      workers: taskPrompts.map((slicePrompt, idx) => {
+      workers: taskSpecs.map((spec, idx) => {
         const engine = explicitEngine === 'mix' ? mixPool[idx % mixPool.length] : explicitEngine;
         return {
           name: `${engine}-${stamp}-${idx + 1}`,
-          role: `shard-${idx + 1}/${safeCount}`,
+          role: spec.role,
           engine,
-          prompt: slicePrompt,
+          prompt: spec.brief,
+          ...(spec.model ? { model: spec.model } : {}),
           worktree: Boolean(worktree),
         };
       }),
@@ -2425,17 +2615,31 @@
   function updateFanoutHint() {
     if (!els.swarmFanoutHint || !els.swarmFanoutMode || !els.swarmFanoutCount) return;
     const mode = els.swarmFanoutMode.value || 'ge-tabs';
-    const count = Math.min(10, Math.max(2, Number(els.swarmFanoutCount.value) || 4));
+    const count = Math.min(10, Math.max(1, Number(els.swarmFanoutCount.value) || 4));
     const useWorktree = Boolean(els.swarmFanoutWorktree?.checked);
     const isBrowserTabs = mode === 'ge-tabs';
     if (els.swarmFanoutSite) {
       els.swarmFanoutSite.classList.toggle('is-hidden', !isBrowserTabs);
     }
+    if (els.swarmFanoutWindowMode) {
+      els.swarmFanoutWindowMode.classList.toggle('is-hidden', !isBrowserTabs);
+    }
+    if (els.swarmFanoutModel) {
+      els.swarmFanoutModel.classList.toggle('is-hidden', !isBrowserTabs);
+    }
+    if (els.swarmFanoutModelCustom) {
+      const showCustom = isBrowserTabs && els.swarmFanoutModel?.value === CUSTOM_MODEL_SENTINEL;
+      els.swarmFanoutModelCustom.classList.toggle('is-hidden', !showCustom);
+    }
     if (isBrowserTabs) {
       const siteLabel = formatFanoutSiteLabel(els.swarmFanoutSite?.value);
+      const windowMode = normalizeSwarmWindowMode(els.swarmFanoutWindowMode?.value || state.controls.swarmWindowMode);
+      const selectedModel = resolveSelectedFanoutModel() || t('swarm.modelAuto');
       els.swarmFanoutHint.textContent = t('swarm.fanoutHintTabs', {
         count,
         site: siteLabel,
+        windowMode: swarmWindowModeLabel(windowMode),
+        model: selectedModel,
         wtPart: useWorktree ? t('swarm.fanoutHintWtTabs') : '',
       });
     } else {
@@ -2708,11 +2912,15 @@
 
     const mode = els.swarmFanoutMode ? els.swarmFanoutMode.value : 'ge-tabs';
     const targetSite = normalizeFanoutSite(els.swarmFanoutSite?.value);
+    const windowMode = normalizeSwarmWindowMode(els.swarmFanoutWindowMode?.value || state.controls.swarmWindowMode);
+    const selectedModel = resolveSelectedFanoutModel();
     const count = els.swarmFanoutCount ? Number(els.swarmFanoutCount.value) : 4;
     const worktree = Boolean(els.swarmFanoutWorktree?.checked);
     const plan = buildFanoutWorkers({
       mode,
       targetSite,
+      windowMode,
+      model: selectedModel,
       count,
       worktree,
       prompt,
@@ -2731,8 +2939,10 @@
         res = await sendRuntimeMessage({
           type: 'mcp:swarm-spawn-tabs',
           workers: plan.workers,
+          windowMode: plan.windowMode,
+          ...(plan.model ? { model: plan.model } : {}),
           targetSite: plan.targetSite,
-          dedicatedWindow: true,
+          dedicatedWindow: plan.windowMode !== 'collapsed-group',
           autoWorktree: worktree,
         });
       } else {
@@ -2749,6 +2959,7 @@
             ? t('swarm.toastTabsSpawned', {
                 count: plan.workers.length,
                 site: formatFanoutSiteLabel(plan.targetSite),
+                windowMode: swarmWindowModeLabel(plan.windowMode),
               })
             : t('swarm.toastCliSpawned', { count: plan.workers.length }),
           false,
@@ -2838,6 +3049,7 @@
     if (els.stopAllSwarmBtn) els.stopAllSwarmBtn.disabled = browserActive + cliActive === 0;
 
     renderInstalledEnginesStrip();
+    renderSwarmKeepAliveBadge();
     updateFanoutHint();
 
     for (const btn of els.swarmFilterButtons) {
@@ -2850,6 +3062,10 @@
     for (const worker of browserWorkers) {
       if (!worker) continue;
       const st = statusMetaForWorker(worker.status);
+      const selectedModel = typeof worker.selectedModel === 'string' ? worker.selectedModel.trim() : '';
+      const requestedModel = typeof worker.requestedModel === 'string' ? worker.requestedModel.trim() : '';
+      const fallbackModel = typeof worker.model === 'string' ? worker.model.trim() : '';
+      const resolvedModel = selectedModel || requestedModel || fallbackModel || 'Auto';
       unified.push({
         kind: 'browser',
         id: `tab:${worker.name}`,
@@ -2858,7 +3074,9 @@
         engine: 'ge-tab',
         status: worker.status || 'closed',
         statusMeta: st,
-        model: worker.model || 'Auto',
+        model: resolvedModel,
+        requestedModel,
+        selectedModel,
         branch: worker.worktreeBranch || worker.worktreePath || '',
         startedAt: worker.createdAt || worker.updatedAt || 0,
         finishedAt: st.active ? null : worker.updatedAt || worker.lastReportAt || null,
@@ -2932,10 +3150,20 @@
         const tdAgent = el('td');
         const agentBox = el('div', 'swarm-agent-cell');
         agentBox.appendChild(el('span', 'swarm-agent-name', row.name));
-        const subText =
-          row.kind === 'browser'
-            ? `${row.role}${row.raw.tabId !== null && row.raw.tabId !== undefined ? ` · tab #${row.raw.tabId}` : ''}`
-            : `${row.role} · ${String(row.raw.runId || '').slice(0, 12)}${row.raw.pid ? ` · pid ${row.raw.pid}` : ''}`;
+        let subText;
+        if (row.kind === 'browser') {
+          const modeTag =
+            row.raw.windowMode === 'collapsed-group'
+              ? 'group'
+              : row.raw.windowMode === 'background-pool'
+                ? 'pool'
+                : '';
+          const siteTag = row.raw.site ? String(row.raw.site) : '';
+          const tabTag = row.raw.tabId !== null && row.raw.tabId !== undefined ? `tab #${row.raw.tabId}` : '';
+          subText = [row.role, siteTag, modeTag, tabTag].filter(Boolean).join(' · ');
+        } else {
+          subText = `${row.role} · ${String(row.raw.runId || '').slice(0, 12)}${row.raw.pid ? ` · pid ${row.raw.pid}` : ''}`;
+        }
         agentBox.appendChild(el('span', 'swarm-agent-sub', subText));
         tdAgent.appendChild(agentBox);
         tr.appendChild(tdAgent);
@@ -2956,7 +3184,14 @@
 
         // 4. Model
         const tdModel = el('td');
-        tdModel.appendChild(el('span', 'model-chip', row.model));
+        const modelChip = el('span', 'model-chip', row.model);
+        if (row.kind === 'browser' && row.requestedModel && row.selectedModel && row.requestedModel !== row.selectedModel) {
+          modelChip.title = t('swarm.modelRequestedTooltip', {
+            requested: row.requestedModel,
+            selected: row.selectedModel,
+          });
+        }
+        tdModel.appendChild(modelChip);
         tr.appendChild(tdModel);
 
         // 5. Worktree / Branch
@@ -2980,17 +3215,29 @@
         const actionsWrap = el('div', 'swarm-actions-cell');
         if (row.kind === 'browser') {
           const worker = row.raw;
-          const focusBtn = el('button', 'btn btn-gold btn-sm', t('swarm.btnFocusTab'));
-          focusBtn.type = 'button';
-          focusBtn.disabled = worker.status === 'closed';
-          focusBtn.addEventListener('click', async () => {
-            const res = await sendRuntimeMessage({ type: 'mcp:swarm-focus-worker', name: worker.name });
-            if (!res?.ok) {
-              showToast(res?.error || t('swarm.toastFocusErr'), true);
+          const hasSavedChatUrl = typeof worker.chatUrl === 'string' && /^https?:\/\//i.test(worker.chatUrl.trim());
+          const openChatBtn = el('button', 'btn btn-gold btn-sm', t('swarm.btnOpenChat'));
+          openChatBtn.type = 'button';
+          openChatBtn.disabled = worker.status === 'closed' && !hasSavedChatUrl;
+          openChatBtn.title =
+            worker.status !== 'closed'
+              ? t('swarm.tipOpenChatLive')
+              : hasSavedChatUrl
+                ? t('swarm.tipOpenChatSaved', { url: worker.chatUrl.trim() })
+                : t('swarm.tipOpenChatUnavailable');
+          openChatBtn.addEventListener('click', async () => {
+            const res = await sendRuntimeMessage({ type: 'mcp:swarm-open-chat', name: worker.name });
+            if (res?.ok) {
+              if (worker.status === 'closed') {
+                showToast(t('swarm.toastOpenChatOk', { name: worker.name }), false);
+                await loadSwarmState();
+              }
+            } else {
+              showToast(res?.error || t('swarm.toastOpenChatErr'), true);
               await loadSwarmState();
             }
           });
-          actionsWrap.appendChild(focusBtn);
+          actionsWrap.appendChild(openChatBtn);
 
           if (worker.status !== 'closed') {
             const closeBtn = el('button', 'btn btn-danger-soft btn-sm', t('swarm.btnClose'));
@@ -3301,6 +3548,20 @@
       });
     }
 
+    if (els.bgBrowserToggle) {
+      els.bgBrowserToggle.addEventListener('click', () => {
+        void handleToggleBrowserBackgroundMode();
+      });
+    }
+
+    els.swarmWindowModeButtons.forEach(btn => {
+      btn.addEventListener('click', () => {
+        if (btn.dataset.swarmWindowMode) {
+          void handleSetSwarmWindowMode(btn.dataset.swarmWindowMode);
+        }
+      });
+    });
+
     if (els.addSoftCapForm) {
       els.addSoftCapForm.addEventListener('submit', e => {
         e.preventDefault();
@@ -3391,6 +3652,22 @@
     if (els.swarmFanoutSite) {
       els.swarmFanoutSite.addEventListener('change', updateFanoutHint);
     }
+    if (els.swarmFanoutWindowMode) {
+      els.swarmFanoutWindowMode.addEventListener('change', () => {
+        void handleSetSwarmWindowMode(els.swarmFanoutWindowMode.value);
+      });
+    }
+    if (els.swarmFanoutModel) {
+      els.swarmFanoutModel.addEventListener('change', () => {
+        updateFanoutHint();
+        if (els.swarmFanoutModel.value === CUSTOM_MODEL_SENTINEL) {
+          els.swarmFanoutModelCustom?.focus();
+        }
+      });
+    }
+    if (els.swarmFanoutModelCustom) {
+      els.swarmFanoutModelCustom.addEventListener('input', updateFanoutHint);
+    }
     if (els.swarmFanoutCount) {
       els.swarmFanoutCount.addEventListener('change', updateFanoutHint);
     }
@@ -3454,6 +3731,8 @@
           changes[CHAT_LAYOUT_MODE_KEY] ||
           changes[AI_CURSOR_MODE_KEY] ||
           changes[BROWSER_CDP_ENABLED_KEY] ||
+          changes[BROWSER_BACKGROUND_MODE_KEY] ||
+          changes[SWARM_WINDOW_MODE_KEY] ||
           changes[SWARM_MAX_WORKERS_KEY] ||
           changes[LATENCY_METRICS_KEY]
         ) {
@@ -3514,14 +3793,14 @@
   }
 
   function initVersion() {
-    let ver = '0.8.0';
+    let ver = '0.9.0';
     try {
       const manifest = api?.runtime?.getManifest?.();
       if (manifest?.version) {
-        ver = String(manifest.version).trim().replace(/^v/i, '') || '0.8.0';
+        ver = String(manifest.version).trim().replace(/^v/i, '') || '0.9.0';
       }
     } catch {
-      ver = '0.8.0';
+      ver = '0.9.0';
     }
     state.extVersion = ver;
     if (els.extVersionBadge) {

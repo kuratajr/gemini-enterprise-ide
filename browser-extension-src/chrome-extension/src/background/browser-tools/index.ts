@@ -21,7 +21,13 @@ import {
   type AiCursorMode,
   type CursorRect,
 } from './cursorOverlay';
-import { dispatchCdpMouseAction, detachCdpTab, hasCdpPermission, type CdpMouseAction } from './cdpInput';
+import {
+  captureCdpScreenshot,
+  dispatchCdpMouseAction,
+  detachCdpTab,
+  hasCdpPermission,
+  type CdpMouseAction,
+} from './cdpInput';
 
 const logger = createLogger('BrowserTools');
 
@@ -36,6 +42,10 @@ const NEED_PERMISSION_MSG =
 
 const AI_CURSOR_MODE_STORAGE_KEY = 'mcp_ai_cursor_mode';
 const BROWSER_CDP_ENABLED_STORAGE_KEY = 'mcp_browser_cdp_enabled';
+const BROWSER_BACKGROUND_MODE_STORAGE_KEY = 'mcp_browser_background_mode';
+const AGENT_BROWSER_WINDOW_SESSION_KEY = 'mcp_agent_browser_window_id';
+const PARALLEL_MAX_TASKS = 10;
+const PARALLEL_DEFAULT_MAX_CHARS = 8000;
 
 // Hostnames that block content-script injection or should never be touched.
 const EXCLUDED_HOSTS = ['chromewebstore.google.com', 'chrome.google.com', 'addons.mozilla.org'];
@@ -186,7 +196,7 @@ const READ_TOOLS: BrowserTool[] = [
   ),
   defineTool(
     'browser_screenshot_tab',
-    'Capture a JPEG screenshot of a browser tab (defaults to the active tab in the current window). Optional "tabId" focuses that tab if needed; optional "quality" (40..85, default 65); optional "includeCursor" (default true; pass false to hide the AI cursor overlay before capture). Returns metadata plus a bounded dataUrlPreview and caches the full screenshot in extension session storage for Dashboard preview.',
+    'Capture a JPEG screenshot of a browser tab (defaults to the active tab in the current window). In Background Browser Mode (default ON), background/inactive tabs are captured via Chromium CDP Page.captureScreenshot with ZERO focus stealing (or within the background Agent Browser window without focusing it). Pass "foreground": true only to explicitly focus an inactive tab in the user\'s window. Optional "quality" (40..85, default 65); optional "includeCursor" (default true). Returns metadata plus a bounded dataUrlPreview and caches the full screenshot in extension session storage for Dashboard preview.',
     {
       type: 'object',
       properties: {
@@ -196,21 +206,71 @@ const READ_TOOLS: BrowserTool[] = [
           type: 'boolean',
           description: 'Include the visual AI cursor overlay in the screenshot (default true). Pass false to hide it before capturing.',
         },
+        foreground: {
+          type: 'boolean',
+          description: 'Explicitly activate the tab and focus its window if CDP background capture is unavailable (default false).',
+        },
       },
       additionalProperties: false,
     },
   ),
 ];
 
+const INTERACT_STEP_SCHEMA = {
+  type: 'object',
+  properties: {
+    action: {
+      type: 'string',
+      enum: [...INTERACT_ACTIONS],
+    },
+    index: { type: 'number', description: 'Element index from browser_snapshot_tab.' },
+    selector: { type: 'string', description: 'CSS selector (alternative to index).' },
+    x: { type: 'number', description: 'Viewport X coordinate in pixels (for click_at, move, or drag start).' },
+    y: { type: 'number', description: 'Viewport Y coordinate in pixels (for click_at, move, or drag start).' },
+    toX: { type: 'number', description: 'Destination viewport X coordinate in pixels (for drag).' },
+    toY: { type: 'number', description: 'Destination viewport Y coordinate in pixels (for drag).' },
+    toIndex: { type: 'number', description: 'Destination element index from browser_snapshot_tab (for drag).' },
+    toSelector: { type: 'string', description: 'Destination CSS selector (for drag).' },
+    value: {
+      type: 'string',
+      description:
+        "fill: text; select: option value/label; scroll: px or 'top'/'bottom'; press: key name e.g. 'Enter','Tab','ArrowDown'.",
+    },
+    modifiers: {
+      type: 'array',
+      items: { type: 'string', enum: ['ctrl', 'shift', 'alt', 'meta'] },
+      description: 'For press: modifier keys held with the key.',
+    },
+    get: {
+      type: 'string',
+      enum: ['text', 'value', 'attr', 'exists'],
+      description: 'For action=get: what to read.',
+    },
+    attr: { type: 'string', description: 'For get:attr — attribute name.' },
+    wait: {
+      type: 'string',
+      enum: ['selector', 'text', 'url_substring', 'ms', 'load'],
+      description: "For action=wait: what to wait for. arg comes from 'value'.",
+    },
+    timeout: { type: 'number', description: 'For action=wait: ms deadline (default 6000, max 20000).' },
+  },
+  required: ['action'],
+  additionalProperties: false,
+} as const;
+
 const ACT_TOOLS: BrowserTool[] = [
   defineTool(
     'browser_open_tab',
-    'Open a new browser tab at an http/https URL. Optional "background": true opens it without switching to it. Returns {tabId, url}.',
+    'Open a new browser tab at an http/https URL. In Background Browser Mode (default ON), opens/reuses a dedicated non-intrusive background Agent Browser window without stealing focus unless "foreground": true or "background": false is passed. Returns {tabId, url, windowId, background}.',
     {
       type: 'object',
       properties: {
         url: { type: 'string', description: 'Absolute http(s) URL to open.' },
         background: { type: 'boolean', description: 'Open in the background without focusing it.' },
+        foreground: {
+          type: 'boolean',
+          description: 'Explicitly open and focus the tab in the user\'s active window.',
+        },
       },
       required: ['url'],
       additionalProperties: false,
@@ -260,47 +320,7 @@ const ACT_TOOLS: BrowserTool[] = [
         actions: {
           type: 'array',
           description: 'Steps run in order, stop on first failure. Preferred over the single-action params.',
-          items: {
-            type: 'object',
-            properties: {
-              action: {
-                type: 'string',
-                enum: [...INTERACT_ACTIONS],
-              },
-              index: { type: 'number', description: 'Element index from browser_snapshot_tab.' },
-              selector: { type: 'string', description: 'CSS selector (alternative to index).' },
-              x: { type: 'number', description: 'Viewport X coordinate in pixels (for click_at, move, or drag start).' },
-              y: { type: 'number', description: 'Viewport Y coordinate in pixels (for click_at, move, or drag start).' },
-              toX: { type: 'number', description: 'Destination viewport X coordinate in pixels (for drag).' },
-              toY: { type: 'number', description: 'Destination viewport Y coordinate in pixels (for drag).' },
-              toIndex: { type: 'number', description: 'Destination element index from browser_snapshot_tab (for drag).' },
-              toSelector: { type: 'string', description: 'Destination CSS selector (for drag).' },
-              value: {
-                type: 'string',
-                description:
-                  "fill: text; select: option value/label; scroll: px or 'top'/'bottom'; press: key name e.g. 'Enter','Tab','ArrowDown'.",
-              },
-              modifiers: {
-                type: 'array',
-                items: { type: 'string', enum: ['ctrl', 'shift', 'alt', 'meta'] },
-                description: 'For press: modifier keys held with the key.',
-              },
-              get: {
-                type: 'string',
-                enum: ['text', 'value', 'attr', 'exists'],
-                description: 'For action=get: what to read.',
-              },
-              attr: { type: 'string', description: 'For get:attr — attribute name.' },
-              wait: {
-                type: 'string',
-                enum: ['selector', 'text', 'url_substring', 'ms', 'load'],
-                description: "For action=wait: what to wait for. arg comes from 'value'.",
-              },
-              timeout: { type: 'number', description: 'For action=wait: ms deadline (default 6000, max 20000).' },
-            },
-            required: ['action'],
-            additionalProperties: false,
-          },
+          items: INTERACT_STEP_SCHEMA,
         },
         action: {
           type: 'string',
@@ -323,6 +343,61 @@ const ACT_TOOLS: BrowserTool[] = [
         timeout: { type: 'number' },
       },
       required: ['tabId'],
+      additionalProperties: false,
+    },
+  ),
+  defineTool(
+    'browser_parallel_run',
+    'Execute 1 to 10 browser tasks IN PARALLEL across background tabs without stealing focus from the user\'s active window. Each task opens its URL in the dedicated background Agent Browser window (or targets an existing tabId), runs optional interaction actions concurrently with sibling tasks, optionally extracts readable content (readAfter), optionally captures a zero-focus background screenshot (screenshotAfter), and optionally closes its tab (closeAfter). Operations on different tabs execute concurrently; operations targeting the same tabId serialize safely.',
+    {
+      type: 'object',
+      properties: {
+        tasks: {
+          type: 'array',
+          minItems: 1,
+          maxItems: PARALLEL_MAX_TASKS,
+          description: '1 to 10 parallel browser tasks executed concurrently.',
+          items: {
+            type: 'object',
+            properties: {
+              name: { type: 'string', description: 'Optional label identifying this task in the results.' },
+              tabId: { type: 'number', description: 'Optional existing tabId to operate on.' },
+              url: {
+                type: 'string',
+                description: 'Optional http(s) URL to open in a background Agent Browser tab (or navigate tabId to).',
+              },
+              actions: {
+                type: 'array',
+                description: 'Optional sequence of interaction steps to run on this task\'s tab.',
+                items: INTERACT_STEP_SCHEMA,
+              },
+              readAfter: {
+                type: 'boolean',
+                description: 'Extract readable content from the tab after actions complete.',
+              },
+              readMode: {
+                type: 'string',
+                enum: ['article', 'full_text'],
+                description: 'Extraction mode when readAfter is true.',
+              },
+              maxChars: {
+                type: 'number',
+                description: 'Maximum characters to return when readAfter is true (default 8000).',
+              },
+              screenshotAfter: {
+                type: 'boolean',
+                description: 'Capture a background JPEG screenshot without stealing focus after actions complete.',
+              },
+              closeAfter: {
+                type: 'boolean',
+                description: 'Close the task\'s tab when finished (useful for temporary background tabs).',
+              },
+            },
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ['tasks'],
       additionalProperties: false,
     },
   ),
@@ -394,6 +469,298 @@ async function readInteractRuntimePrefs(): Promise<{ cursorMode: AiCursorMode; c
     logger.warn('[BrowserTools] Could not read cursor/CDP preferences from storage.local:', err);
   }
   return { cursorMode: 'fast', cdpEnabled: false };
+}
+
+/**
+ * Reads `mcp_browser_background_mode` from `storage.local` (default `true` —
+ * Zero-Focus Non-Intrusive Background Agent Browser).
+ */
+async function readBackgroundModePref(): Promise<boolean> {
+  try {
+    const api = getApi();
+    if (api?.storage?.local?.get) {
+      const stored = (await api.storage.local.get([BROWSER_BACKGROUND_MODE_STORAGE_KEY])) as Record<string, unknown>;
+      const raw = stored?.[BROWSER_BACKGROUND_MODE_STORAGE_KEY];
+      if (typeof raw === 'boolean') return raw;
+    }
+  } catch (err) {
+    logger.warn('[BrowserTools] Could not read background mode preference from storage.local:', err);
+  }
+  return true;
+}
+
+const tabLocks = new Map<number, Promise<void>>();
+
+/**
+ * Per-tab async mutex: operations on the SAME `tabId` serialize safely (no DOM
+ * or CDP races), while operations on DIFFERENT `tabId`s run 100% in parallel.
+ */
+export async function withTabLock<T>(tabId: number, fn: () => Promise<T>): Promise<T> {
+  const previous = tabLocks.get(tabId) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>(resolve => {
+    release = resolve;
+  });
+  const chained = previous.then(() => current);
+  tabLocks.set(tabId, chained);
+
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (tabLocks.get(tabId) === chained) {
+      tabLocks.delete(tabId);
+    }
+  }
+}
+
+let agentBrowserWindowId: number | null = null;
+let agentWindowRemovedListenerRegistered = false;
+let agentWindowOpChain: Promise<void> = Promise.resolve();
+let agentWindowCaptureChain: Promise<void> = Promise.resolve();
+
+async function withAgentWindowLock<T>(fn: () => Promise<T>): Promise<T> {
+  const previous = agentWindowOpChain;
+  let release!: () => void;
+  const current = new Promise<void>(resolve => {
+    release = resolve;
+  });
+  agentWindowOpChain = previous.then(() => current);
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    release();
+  }
+}
+
+async function withAgentWindowCaptureLock<T>(fn: () => Promise<T>): Promise<T> {
+  const previous = agentWindowCaptureChain;
+  let release!: () => void;
+  const current = new Promise<void>(resolve => {
+    release = resolve;
+  });
+  agentWindowCaptureChain = previous.then(() => current);
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    release();
+  }
+}
+
+async function persistAgentBrowserWindowId(windowId: number | null): Promise<void> {
+  try {
+    const api = getApi();
+    if (!api?.storage?.session) return;
+    if (windowId == null) {
+      if (typeof api.storage.session.remove === 'function') {
+        await api.storage.session.remove(AGENT_BROWSER_WINDOW_SESSION_KEY);
+      } else if (typeof api.storage.session.set === 'function') {
+        await api.storage.session.set({ [AGENT_BROWSER_WINDOW_SESSION_KEY]: null });
+      }
+    } else if (typeof api.storage.session.set === 'function') {
+      await api.storage.session.set({ [AGENT_BROWSER_WINDOW_SESSION_KEY]: windowId });
+    }
+  } catch {
+    // Session storage is optional in tests or restricted contexts.
+  }
+}
+
+function ensureAgentWindowListener(): void {
+  if (agentWindowRemovedListenerRegistered) return;
+  const api = getApi();
+  if (typeof api?.windows?.onRemoved?.addListener !== 'function') return;
+  agentWindowRemovedListenerRegistered = true;
+  try {
+    api.windows.onRemoved.addListener((windowId: number) => {
+      if (agentBrowserWindowId === windowId) {
+        agentBrowserWindowId = null;
+        void persistAgentBrowserWindowId(null);
+      }
+    });
+  } catch {
+    agentWindowRemovedListenerRegistered = false;
+  }
+}
+
+async function loadTrackedAgentBrowserWindowId(): Promise<number | null> {
+  if (agentBrowserWindowId != null) return agentBrowserWindowId;
+  try {
+    const api = getApi();
+    if (typeof api?.storage?.session?.get === 'function') {
+      const stored = (await api.storage.session.get(AGENT_BROWSER_WINDOW_SESSION_KEY)) as Record<string, unknown>;
+      const raw = stored?.[AGENT_BROWSER_WINDOW_SESSION_KEY];
+      if (typeof raw === 'number' && Number.isFinite(raw)) {
+        agentBrowserWindowId = raw;
+        return raw;
+      }
+    }
+  } catch {
+    // Ignore session storage failures.
+  }
+  return null;
+}
+
+async function getExistingAgentBrowserWindowId(): Promise<number | null> {
+  ensureAgentWindowListener();
+  const candidate = await loadTrackedAgentBrowserWindowId();
+  if (candidate == null) return null;
+
+  const api = getApi();
+  if (typeof api?.windows?.get !== 'function') return candidate;
+
+  try {
+    const win = (await api.windows.get(candidate)) as { id?: number } | undefined;
+    if (win && typeof win.id === 'number') {
+      agentBrowserWindowId = win.id;
+      return win.id;
+    }
+  } catch {
+    // Dedicated window was closed.
+  }
+
+  agentBrowserWindowId = null;
+  await persistAgentBrowserWindowId(null);
+  return null;
+}
+
+async function markTabNonDiscardable(tabId: number | undefined): Promise<void> {
+  if (tabId == null) return;
+  const api = getApi();
+  if (typeof api?.tabs?.update !== 'function') return;
+  try {
+    await api.tabs.update(tabId, { autoDiscardable: false });
+  } catch {
+    // Firefox MV3 does not support autoDiscardable; safely ignore.
+  }
+}
+
+/**
+ * Ensures a single dedicated non-intrusive background Agent Browser window exists
+ * (`focused: false`, `type: 'normal'`) and returns its `windowId`.
+ */
+export async function ensureAgentBrowserWindowId(initialUrl?: string): Promise<number | null> {
+  return withAgentWindowLock(async () => {
+    const existing = await getExistingAgentBrowserWindowId();
+    if (existing != null) return existing;
+
+    const api = getApi();
+    if (typeof api?.windows?.create !== 'function') return null;
+
+    const createOpts: Record<string, unknown> = {
+      focused: false,
+      type: 'normal',
+    };
+    if (initialUrl) {
+      createOpts.url = initialUrl;
+    }
+
+    const created = (await api.windows.create(createOpts)) as
+      | { id?: number; tabs?: BrowserTabLike[] }
+      | undefined;
+    const winId = typeof created?.id === 'number' ? created.id : null;
+    if (winId != null) {
+      agentBrowserWindowId = winId;
+      await persistAgentBrowserWindowId(winId);
+      if (created?.tabs?.[0]?.id != null) {
+        await markTabNonDiscardable(created.tabs[0].id);
+      }
+    }
+    return winId;
+  });
+}
+
+/**
+ * Opens `url` inside our single dedicated background Agent Browser window
+ * (`focused: false`, `active: false`, `autoDiscardable: false`), creating the
+ * window on first open so parallel calls never create duplicate windows or
+ * steal focus from the user's active browser window.
+ */
+async function createAgentBackgroundTab(url: string): Promise<{ tab: BrowserTabLike; inAgentWindow: boolean }> {
+  return withAgentWindowLock(async () => {
+    const api = getApi();
+    const existingWinId = await getExistingAgentBrowserWindowId();
+
+    if (existingWinId != null) {
+      try {
+        const tab = (await api.tabs.create({
+          windowId: existingWinId,
+          url,
+          active: false,
+        })) as BrowserTabLike;
+        await markTabNonDiscardable(tab?.id);
+        return { tab, inAgentWindow: true };
+      } catch {
+        // Window may have closed concurrently; clear and recreate below.
+        agentBrowserWindowId = null;
+        await persistAgentBrowserWindowId(null);
+      }
+    }
+
+    if (typeof api?.windows?.create === 'function') {
+      const created = (await api.windows.create({
+        url,
+        focused: false,
+        type: 'normal',
+      })) as { id?: number; tabs?: BrowserTabLike[] } | undefined;
+      const winId = typeof created?.id === 'number' ? created.id : null;
+      if (winId != null) {
+        agentBrowserWindowId = winId;
+        await persistAgentBrowserWindowId(winId);
+        let tab = created?.tabs?.[0];
+        if (!tab && typeof api?.tabs?.query === 'function') {
+          const winTabs = (await api.tabs.query({ windowId: winId })) as BrowserTabLike[];
+          tab = winTabs?.[0];
+        }
+        if (tab) {
+          await markTabNonDiscardable(tab.id);
+          return { tab, inAgentWindow: true };
+        }
+      }
+    }
+
+    const fallbackTab = (await api.tabs.create({ url, active: false })) as BrowserTabLike;
+    await markTabNonDiscardable(fallbackTab?.id);
+    return { tab: fallbackTab, inAgentWindow: false };
+  });
+}
+
+async function isTabVisibleActiveInFocusedWindow(tab: BrowserTabLike): Promise<boolean> {
+  if (!tab.active || tab.windowId == null) return false;
+  const api = getApi();
+  if (typeof api?.windows?.get === 'function') {
+    try {
+      const win = (await api.windows.get(tab.windowId)) as { focused?: boolean } | undefined;
+      if (win && typeof win.focused === 'boolean') {
+        return win.focused;
+      }
+    } catch {
+      // Fall back to tab.active when windows.get fails.
+    }
+  }
+  return Boolean(tab.active);
+}
+
+function validateAllowedHttpUrl(raw: string, denylist: string[]): { ok: true; url: string } | { ok: false; error: string } {
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    return { ok: false, error: 'A valid absolute http(s) URL is required.' };
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    return { ok: false, error: 'Only http(s) URLs can be opened.' };
+  }
+  const host = normalizeHostname(u.hostname);
+  if (EXCLUDED_HOSTS.some(h => host === h || host.endsWith(`.${h}`))) {
+    return { ok: false, error: 'Browser store pages cannot be opened.' };
+  }
+  if (isDeniedHostname(host, denylist)) {
+    return { ok: false, error: 'That destination is on your denylist.' };
+  }
+  return { ok: true, url: raw };
 }
 
 /**
@@ -598,7 +965,12 @@ async function waitForComplete(tabId: number, timeoutMs = 10000): Promise<Browse
   const api = getApi();
   const start = Date.now();
   let tab = (await api.tabs.get(tabId)) as BrowserTabLike;
-  while (Date.now() - start < timeoutMs && (tab.status !== 'complete' || tab.discarded)) {
+  while (
+    Date.now() - start < timeoutMs &&
+    (tab.status !== 'complete' ||
+      tab.discarded ||
+      (Boolean(tab.pendingUrl) && (!tab.url || tab.url === 'about:blank')))
+  ) {
     await new Promise(r => setTimeout(r, 200));
     tab = (await api.tabs.get(tabId)) as BrowserTabLike;
   }
@@ -681,6 +1053,8 @@ export async function executeBrowserTool(
         return await screenshotTab(args, denylist);
       case 'browser_interact_tab':
         return await interactTab(args, denylist, callerTabId);
+      case 'browser_parallel_run':
+        return await parallelRun(args, denylist, callerTabId);
       case 'browser_open_tab':
         return await openTab(args, denylist);
       case 'browser_navigate':
@@ -731,8 +1105,7 @@ export type ReadTabResult =
   | { ok: true; title: string; url: string; content: string; truncated: boolean }
   | { ok: false; error: string; needsPermission?: boolean };
 
-/** Read readable content of a tab. Loads settings internally for denylist + default mode. */
-export async function readTabRaw(
+async function readTabRawUnlocked(
   tabId: number,
   opts?: { mode?: 'article' | 'full_text'; maxChars?: number; includeLinks?: boolean },
 ): Promise<ReadTabResult> {
@@ -773,6 +1146,15 @@ export async function readTabRaw(
   };
 }
 
+/** Read readable content of a tab. Loads settings internally for denylist + default mode. */
+export async function readTabRaw(
+  tabId: number,
+  opts?: { mode?: 'article' | 'full_text'; maxChars?: number; includeLinks?: boolean },
+): Promise<ReadTabResult> {
+  if (!Number.isFinite(tabId)) return { ok: false, error: 'A numeric tabId is required.' };
+  return withTabLock(tabId, () => readTabRawUnlocked(tabId, opts));
+}
+
 async function listTabs(denylist: string[]) {
   // Strip favIconUrl so the MCP tool output stays byte-compatible with before.
   const rows = (await listTabsRaw(denylist)).map(({ favIconUrl, ...r }) => r);
@@ -801,32 +1183,34 @@ async function snapshotTab(args: Record<string, unknown>, denylist: string[]) {
   }
   if (!(await hasAllUrls())) return textResult(NEED_PERMISSION_MSG);
 
-  const api = getApi();
-  let tab = (await api.tabs.get(tabId)) as BrowserTabLike;
-  const reason = tabExclusionReason(tab, denylist);
-  if (reason) return textResult(reason);
+  return withTabLock(tabId, async () => {
+    const api = getApi();
+    let tab = (await api.tabs.get(tabId)) as BrowserTabLike;
+    const reason = tabExclusionReason(tab, denylist);
+    if (reason) return textResult(reason);
 
-  if (tab.discarded) {
-    await api.tabs.reload(tabId);
-    tab = await waitForComplete(tabId);
-  } else if (tab.status !== 'complete') {
-    tab = await waitForComplete(tabId);
-  }
+    if (tab.discarded) {
+      await api.tabs.reload(tabId);
+      tab = await waitForComplete(tabId);
+    } else if (tab.status !== 'complete') {
+      tab = await waitForComplete(tabId);
+    }
 
-  const maxElements = parseTabId(args.maxElements) ?? 60;
-  const query = args.query != null ? String(args.query) : '';
-  const scope = args.scope != null ? String(args.scope) : '';
+    const maxElements = parseTabId(args.maxElements) ?? 60;
+    const query = args.query != null ? String(args.query) : '';
+    const scope = args.scope != null ? String(args.scope) : '';
 
-  const [injection] = await api.scripting.executeScript({
-    target: { tabId },
-    func: snapshotInteractive,
-    args: [maxElements, query, scope],
+    const [injection] = await api.scripting.executeScript({
+      target: { tabId },
+      func: snapshotInteractive,
+      args: [maxElements, query, scope],
+    });
+    const data = injection?.result as { title: string; url: string; elements: unknown[] } | undefined;
+    if (!data) return textResult('Could not snapshot that tab (the page may block content extraction).');
+
+    const header = `Title: ${data.title}\nURL: ${data.url}\nInteractive elements: ${data.elements.length}\n\n`;
+    return textResult(header + JSON.stringify(data.elements, null, 2));
   });
-  const data = injection?.result as { title: string; url: string; elements: unknown[] } | undefined;
-  if (!data) return textResult('Could not snapshot that tab (the page may block content extraction).');
-
-  const header = `Title: ${data.title}\nURL: ${data.url}\nInteractive elements: ${data.elements.length}\n\n`;
-  return textResult(header + JSON.stringify(data.elements, null, 2));
 }
 
 // One step of a browser_interact_tab batch (also used to wrap a legacy single-action call).
@@ -848,13 +1232,18 @@ interface InteractStep {
   timeout?: unknown;
 }
 
-async function interactTab(args: Record<string, unknown>, denylist: string[], callerTabId?: number) {
-  const tabId = parseTabId(args.tabId);
-  if (tabId === null) return textResult('browser_interact_tab requires a numeric tabId.');
-  if (callerTabId != null && tabId === callerTabId) return textResult('Refusing to interact with the AI chat tab.');
+interface InteractBatchOutcome {
+  ok: boolean;
+  steps: string[];
+  finalUrl: string;
+  error?: string;
+}
 
-  if (!(await hasAllUrls())) return textResult(NEED_PERMISSION_MSG);
-
+async function interactTabUnlocked(
+  tabId: number,
+  args: Record<string, unknown>,
+  denylist: string[],
+): Promise<InteractBatchOutcome> {
   const api = getApi();
 
   // Re-checked before every step: a click or Enter can navigate the tab onto a blocked site.
@@ -864,7 +1253,7 @@ async function interactTab(args: Record<string, unknown>, denylist: string[], ca
     return tabExclusionReason(t, denylist) ?? (t.pendingUrl ? tabExclusionReason({ ...t, url: t.pendingUrl }, denylist) : null);
   };
   const reason = await blocked();
-  if (reason) return textResult(reason);
+  if (reason) return { ok: false, steps: [], finalUrl: '', error: reason };
 
   const { cursorMode, cdpEnabled } = await readInteractRuntimePrefs();
   const canUseCdp = cdpEnabled && (await hasCdpPermission());
@@ -894,6 +1283,8 @@ async function interactTab(args: Record<string, unknown>, denylist: string[], ca
 
   const VALID: readonly string[] = INTERACT_ACTIONS;
   const results: string[] = [];
+  let allSucceeded = true;
+  let failureNote: string | undefined;
 
   for (let i = 0; i < steps.length; i++) {
     const s = steps[i];
@@ -901,12 +1292,18 @@ async function interactTab(args: Record<string, unknown>, denylist: string[], ca
     if (i > 0) {
       const now = await blocked();
       if (now) {
-        results.push(`step ${i + 1}: stopped. ${now}`);
+        const msg = `step ${i + 1}: stopped. ${now}`;
+        results.push(msg);
+        allSucceeded = false;
+        failureNote = msg;
         break;
       }
     }
     if (!VALID.includes(action)) {
-      results.push(`step ${i + 1} ${action || '(none)'}: invalid action`);
+      const msg = `step ${i + 1} ${action || '(none)'}: invalid action`;
+      results.push(msg);
+      allSucceeded = false;
+      failureNote = msg;
       break;
     }
 
@@ -915,8 +1312,13 @@ async function interactTab(args: Record<string, unknown>, denylist: string[], ca
       const arg = s.value != null ? String(s.value) : '';
       const timeout = Math.min(Number(s.timeout) || 6000, 20000);
       const w = await runWait(tabId, kind, arg, timeout);
-      results.push(`step ${i + 1} ${w.note}`);
-      if (!w.matched) break;
+      const msg = `step ${i + 1} ${w.note}`;
+      results.push(msg);
+      if (!w.matched) {
+        allSucceeded = false;
+        failureNote = msg;
+        break;
+      }
       continue;
     }
 
@@ -950,11 +1352,17 @@ async function interactTab(args: Record<string, unknown>, denylist: string[], ca
       });
       const resolved = resolveInj?.result as ResolvedPointerTarget | undefined;
       if (!resolved) {
-        results.push(`step ${i + 1} ${action}: page blocked extraction`);
+        const msg = `step ${i + 1} ${action}: page blocked extraction`;
+        results.push(msg);
+        allSucceeded = false;
+        failureNote = msg;
         break;
       }
       if (!resolved.ok && !resolved.fallbackDom) {
-        results.push(`step ${i + 1} ${action}: ${resolved.note}`);
+        const msg = `step ${i + 1} ${action}: ${resolved.note}`;
+        results.push(msg);
+        allSucceeded = false;
+        failureNote = msg;
         break;
       }
       if (resolved.ok && typeof resolved.x === 'number' && typeof resolved.y === 'number') {
@@ -1022,19 +1430,44 @@ async function interactTab(args: Record<string, unknown>, denylist: string[], ca
     });
     const r = inj?.result as InteractResult | undefined;
     if (!r) {
-      results.push(`step ${i + 1} ${action}: page blocked extraction`);
+      const msg = `step ${i + 1} ${action}: page blocked extraction`;
+      results.push(msg);
+      allSucceeded = false;
+      failureNote = msg;
       break;
     }
-    results.push(
-      `step ${i + 1} ${action}: ${r.note}${r.value != null ? ' => ' + r.value : ''}${r.urlChanged ? ' (url changed)' : ''}`,
-    );
+    const stepLine = `step ${i + 1} ${action}: ${r.note}${r.value != null ? ' => ' + r.value : ''}${r.urlChanged ? ' (url changed)' : ''}`;
+    results.push(stepLine);
     // A click/Enter may navigate — settle before the next step so re-injection hits the new context.
     if (r.urlChanged) await waitForComplete(tabId, 4000);
-    if (!r.ok) break;
+    if (!r.ok) {
+      allSucceeded = false;
+      failureNote = stepLine;
+      break;
+    }
   }
 
   const finalTab = (await api.tabs.get(tabId)) as BrowserTabLike;
-  return textResult(results.join('\n') + `\nFinal URL: ${finalTab.url}`);
+  return {
+    ok: allSucceeded,
+    steps: results,
+    finalUrl: finalTab?.url || '',
+    error: failureNote,
+  };
+}
+
+async function interactTab(args: Record<string, unknown>, denylist: string[], callerTabId?: number) {
+  const tabId = parseTabId(args.tabId);
+  if (tabId === null) return textResult('browser_interact_tab requires a numeric tabId.');
+  if (callerTabId != null && tabId === callerTabId) return textResult('Refusing to interact with the AI chat tab.');
+
+  if (!(await hasAllUrls())) return textResult(NEED_PERMISSION_MSG);
+
+  const outcome = await withTabLock(tabId, () => interactTabUnlocked(tabId, args, denylist));
+  if (!outcome.ok && outcome.steps.length === 0 && outcome.error) {
+    return textResult(outcome.error);
+  }
+  return textResult(outcome.steps.join('\n') + `\nFinal URL: ${outcome.finalUrl}`);
 }
 
 async function waitTab(args: Record<string, unknown>, denylist: string[]) {
@@ -1042,57 +1475,96 @@ async function waitTab(args: Record<string, unknown>, denylist: string[]) {
   if (tabId === null) return textResult('browser_wait requires a numeric tabId.');
   if (!(await hasAllUrls())) return textResult(NEED_PERMISSION_MSG);
 
-  const api = getApi();
-  const tab = (await api.tabs.get(tabId)) as BrowserTabLike;
-  const reason = tabExclusionReason(tab, denylist);
-  if (reason) return textResult(reason);
+  return withTabLock(tabId, async () => {
+    const api = getApi();
+    const tab = (await api.tabs.get(tabId)) as BrowserTabLike;
+    const reason = tabExclusionReason(tab, denylist);
+    if (reason) return textResult(reason);
 
-  const kind = String(args.wait ?? 'load');
-  const arg = args.value != null ? String(args.value) : '';
-  const timeout = Math.min(Number(args.timeout) || 6000, 20000);
-  const w = await runWait(tabId, kind, arg, timeout);
-  const finalTab = (await api.tabs.get(tabId)) as BrowserTabLike;
-  return textResult(`${w.note}\nURL: ${finalTab.url}`);
+    const kind = String(args.wait ?? 'load');
+    const arg = args.value != null ? String(args.value) : '';
+    const timeout = Math.min(Number(args.timeout) || 6000, 20000);
+    const w = await runWait(tabId, kind, arg, timeout);
+    const finalTab = (await api.tabs.get(tabId)) as BrowserTabLike;
+    return textResult(`${w.note}\nURL: ${finalTab.url}`);
+  });
 }
 
 async function getSelection(args: Record<string, unknown>, denylist: string[]) {
   const api = getApi();
   let tabId = args.tabId != null ? parseTabId(args.tabId) : null;
-  let tab: BrowserTabLike | undefined;
+  let initialTab: BrowserTabLike | undefined;
   if (tabId === null) {
-    [tab] = (await api.tabs.query({ active: true, currentWindow: true })) as BrowserTabLike[];
-    tabId = tab?.id ?? null;
-  } else {
-    tab = (await api.tabs.get(tabId)) as BrowserTabLike;
+    [initialTab] = (await api.tabs.query({ active: true, currentWindow: true })) as BrowserTabLike[];
+    tabId = initialTab?.id ?? null;
   }
-  if (!tab || tabId === null) return textResult('No tab found to read a selection from.');
+  if (tabId === null) return textResult('No tab found to read a selection from.');
 
-  const reason = tabExclusionReason(tab, denylist);
-  if (reason) return textResult(reason);
-  if (!(await hasAllUrls())) return textResult(NEED_PERMISSION_MSG);
+  const resolvedTabId = tabId;
+  return withTabLock(resolvedTabId, async () => {
+    const tab = initialTab ?? ((await api.tabs.get(resolvedTabId)) as BrowserTabLike);
+    if (!tab) return textResult('No tab found to read a selection from.');
 
-  const [injection] = await api.scripting.executeScript({ target: { tabId }, func: extractSelection });
-  const data = injection?.result as { title: string; url: string; selection: string } | undefined;
-  if (!data) return textResult('Could not read the selection from that tab.');
-  if (!data.selection) return textResult(`No text is currently selected in "${data.title}".`);
-  return textResult(`Selection from "${data.title}" (${data.url}):\n\n${data.selection}`);
+    const reason = tabExclusionReason(tab, denylist);
+    if (reason) return textResult(reason);
+    if (!(await hasAllUrls())) return textResult(NEED_PERMISSION_MSG);
+
+    const [injection] = await api.scripting.executeScript({ target: { tabId: resolvedTabId }, func: extractSelection });
+    const data = injection?.result as { title: string; url: string; selection: string } | undefined;
+    if (!data) return textResult('Could not read the selection from that tab.');
+    if (!data.selection) return textResult(`No text is currently selected in "${data.title}".`);
+    return textResult(`Selection from "${data.title}" (${data.url}):\n\n${data.selection}`);
+  });
 }
 
 async function openTab(args: Record<string, unknown>, denylist: string[]) {
   const raw = String(args.url ?? '');
-  let u: URL;
-  try {
-    u = new URL(raw);
-  } catch {
-    return textResult('browser_open_tab requires a valid absolute URL.');
+  const checked = validateAllowedHttpUrl(raw, denylist);
+  if (!checked.ok) {
+    if (checked.error.includes('absolute')) return textResult('browser_open_tab requires a valid absolute URL.');
+    return textResult(checked.error);
   }
-  if (u.protocol !== 'http:' && u.protocol !== 'https:') return textResult('Only http(s) URLs can be opened.');
-  const host = normalizeHostname(u.hostname);
-  if (EXCLUDED_HOSTS.some(h => host === h || host.endsWith(`.${h}`))) return textResult('Browser store pages cannot be opened.');
-  if (isDeniedHostname(host, denylist)) return textResult('That destination is on your denylist.');
+
+  const backgroundMode = await readBackgroundModePref();
+  const explicitForeground = args.foreground === true;
+  const useAgentBackgroundWindow = backgroundMode && !explicitForeground && args.background !== false;
+
+  if (useAgentBackgroundWindow) {
+    const { tab, inAgentWindow } = await createAgentBackgroundTab(checked.url);
+    return textResult(
+      JSON.stringify(
+        {
+          tabId: tab.id,
+          url: checked.url,
+          windowId: tab.windowId,
+          background: true,
+          agentWindow: inAgentWindow,
+        },
+        null,
+        2,
+      ),
+    );
+  }
+
   const api = getApi();
-  const tab = (await api.tabs.create({ url: raw, active: !args.background })) as BrowserTabLike;
-  return textResult(JSON.stringify({ tabId: tab.id, url: raw }, null, 2));
+  const active = explicitForeground ? true : !args.background;
+  const tab = (await api.tabs.create({ url: checked.url, active })) as BrowserTabLike;
+  if (!active) {
+    await markTabNonDiscardable(tab?.id);
+  }
+  return textResult(
+    JSON.stringify(
+      {
+        tabId: tab.id,
+        url: checked.url,
+        windowId: tab.windowId,
+        background: !active,
+        agentWindow: false,
+      },
+      null,
+      2,
+    ),
+  );
 }
 
 async function navigate(args: Record<string, unknown>, denylist: string[], callerTabId?: number) {
@@ -1100,69 +1572,75 @@ async function navigate(args: Record<string, unknown>, denylist: string[], calle
   if (tabId === null) return textResult('browser_navigate requires a numeric tabId.');
   if (callerTabId != null && tabId === callerTabId) return textResult('Refusing to navigate the AI chat tab.');
 
-  const api = getApi();
-  const tab = (await api.tabs.get(tabId)) as BrowserTabLike;
-  const reason = tabExclusionReason(tab, denylist);
-  if (reason) return textResult(reason);
+  return withTabLock(tabId, async () => {
+    const api = getApi();
+    const tab = (await api.tabs.get(tabId)) as BrowserTabLike;
+    const reason = tabExclusionReason(tab, denylist);
+    if (reason) return textResult(reason);
 
-  const navAction = args.action != null ? String(args.action) : '';
-  if (navAction === 'back' || navAction === 'forward' || navAction === 'reload') {
-    if (navAction === 'reload') {
-      await api.tabs.reload(tabId);
-    } else {
-      // tabs.goBack/goForward misfire ("Cannot find a next page in history")
-      // even with valid history; drive the page's own history API instead.
-      await api.scripting.executeScript({
-        target: { tabId },
-        func: (dir: string) => {
-          if (dir === 'forward') history.forward();
-          else history.back();
-        },
-        args: [navAction],
-      });
+    const navAction = args.action != null ? String(args.action) : '';
+    if (navAction === 'back' || navAction === 'forward' || navAction === 'reload') {
+      if (navAction === 'reload') {
+        await api.tabs.reload(tabId);
+      } else {
+        // tabs.goBack/goForward misfire ("Cannot find a next page in history")
+        // even with valid history; drive the page's own history API instead.
+        await api.scripting.executeScript({
+          target: { tabId },
+          func: (dir: string) => {
+            if (dir === 'forward') history.forward();
+            else history.back();
+          },
+          args: [navAction],
+        });
+      }
+      return textResult(`Tab ${tabId}: ${navAction}.`);
     }
-    return textResult(`Tab ${tabId}: ${navAction}.`);
-  }
 
-  const raw = String(args.url ?? '');
-  let u: URL;
-  try {
-    u = new URL(raw);
-  } catch {
-    return textResult('browser_navigate requires a valid absolute URL (or action: back/forward/reload).');
-  }
-  if (u.protocol !== 'http:' && u.protocol !== 'https:') return textResult('Only http(s) URLs are allowed.');
-  const host = normalizeHostname(u.hostname);
-  if (EXCLUDED_HOSTS.some(h => host === h || host.endsWith(`.${h}`))) return textResult('Browser store pages cannot be opened.');
-  if (isDeniedHostname(host, denylist)) return textResult('That destination is on your denylist.');
+    const raw = String(args.url ?? '');
+    const checked = validateAllowedHttpUrl(raw, denylist);
+    if (!checked.ok) {
+      if (checked.error.includes('absolute')) {
+        return textResult('browser_navigate requires a valid absolute URL (or action: back/forward/reload).');
+      }
+      if (checked.error.includes('Only http(s)')) return textResult('Only http(s) URLs are allowed.');
+      return textResult(checked.error);
+    }
 
-  await api.tabs.update(tabId, { url: raw });
-  return textResult(`Navigated tab ${tabId} to ${raw}.`);
+    await api.tabs.update(tabId, { url: checked.url });
+    return textResult(`Navigated tab ${tabId} to ${checked.url}.`);
+  });
 }
 
 async function focusTab(args: Record<string, unknown>, denylist: string[]) {
   const tabId = parseTabId(args.tabId);
   if (tabId === null) return textResult('browser_focus_tab requires a numeric tabId.');
-  const api = getApi();
-  const tab = (await api.tabs.get(tabId)) as BrowserTabLike;
-  const reason = tabExclusionReason(tab, denylist);
-  if (reason) return textResult(reason);
-  await api.tabs.update(tabId, { active: true });
-  if (tab.windowId != null) await api.windows.update(tab.windowId, { focused: true });
-  return textResult(`Focused tab ${tabId}.`);
+
+  return withTabLock(tabId, async () => {
+    const api = getApi();
+    const tab = (await api.tabs.get(tabId)) as BrowserTabLike;
+    const reason = tabExclusionReason(tab, denylist);
+    if (reason) return textResult(reason);
+    await api.tabs.update(tabId, { active: true });
+    if (tab.windowId != null) await api.windows.update(tab.windowId, { focused: true });
+    return textResult(`Focused tab ${tabId}.`);
+  });
 }
 
 async function closeTab(args: Record<string, unknown>, denylist: string[], callerTabId?: number) {
   const tabId = parseTabId(args.tabId);
   if (tabId === null) return textResult('browser_close_tab requires a numeric tabId.');
   if (callerTabId != null && tabId === callerTabId) return textResult('Refusing to close the AI chat tab.');
-  const api = getApi();
-  const tab = (await api.tabs.get(tabId)) as BrowserTabLike;
-  const reason = tabExclusionReason(tab, denylist);
-  if (reason) return textResult(reason);
-  await detachCdpTab(tabId);
-  await api.tabs.remove(tabId);
-  return textResult(`Closed tab ${tabId}.`);
+
+  return withTabLock(tabId, async () => {
+    const api = getApi();
+    const tab = (await api.tabs.get(tabId)) as BrowserTabLike;
+    const reason = tabExclusionReason(tab, denylist);
+    if (reason) return textResult(reason);
+    await detachCdpTab(tabId);
+    await api.tabs.remove(tabId);
+    return textResult(`Closed tab ${tabId}.`);
+  });
 }
 
 export const LAST_SCREENSHOT_STORAGE_KEY = 'mcp_ge_last_screenshot_v1';
@@ -1205,41 +1683,48 @@ export async function getLastTabScreenshot(): Promise<LastTabScreenshot | null> 
   return lastScreenshotMemory;
 }
 
-async function screenshotTab(args: Record<string, unknown>, denylist: string[]) {
-  if (!(await hasAllUrls())) return textResult(NEED_PERMISSION_MSG);
+type ScreenshotCaptureMethod =
+  | 'visible_tab'
+  | 'cdp_background'
+  | 'agent_window_visible_tab'
+  | 'focused_visible_tab';
 
+interface ScreenshotOutcome {
+  ok: boolean;
+  error?: string;
+  tabId?: number;
+  title?: string;
+  url?: string;
+  format?: 'jpeg';
+  quality?: number;
+  includeCursor?: boolean;
+  captureMethod?: ScreenshotCaptureMethod;
+  byteLength?: number;
+  truncated?: boolean;
+  dataUrlPreview?: string;
+}
+
+async function screenshotTabUnlocked(
+  tabId: number,
+  initialTab: BrowserTabLike | undefined,
+  args: Record<string, unknown>,
+  denylist: string[],
+  opts?: { forceNonIntrusive?: boolean },
+): Promise<ScreenshotOutcome> {
   const api = getApi();
-  let tabId: number | null = null;
-  let tab: BrowserTabLike | undefined;
-  if (args.tabId != null) {
-    tabId = parseTabId(args.tabId);
-    if (tabId === null) return textResult('browser_screenshot_tab requires a numeric tabId when provided.');
-    tab = (await api.tabs.get(tabId)) as BrowserTabLike;
-  } else {
-    [tab] = (await api.tabs.query({ active: true, currentWindow: true })) as BrowserTabLike[];
-    tabId = tab?.id ?? null;
-  }
-
-  if (!tab || tabId === null) return textResult('No tab found to capture.');
+  let tab = initialTab ?? ((await api.tabs.get(tabId)) as BrowserTabLike);
+  if (!tab) return { ok: false, error: 'No tab found to capture.' };
 
   const reason = tabExclusionReason(tab, denylist);
-  if (reason) return textResult(reason);
+  if (reason) return { ok: false, error: reason };
 
-  if (tab.windowId == null) return textResult('Unable to determine browser window for that tab.');
+  if (tab.windowId == null) return { ok: false, error: 'Unable to determine browser window for that tab.' };
 
   if (tab.discarded) {
     await api.tabs.reload(tabId);
     tab = await waitForComplete(tabId);
   } else if (tab.status !== 'complete') {
     tab = await waitForComplete(tabId, 5000);
-  }
-
-  // captureVisibleTab captures the active tab of the target window; focus if needed.
-  if (!tab.active) {
-    await api.tabs.update(tabId, { active: true });
-    await api.windows.update(tab.windowId, { focused: true });
-    await sleep(180);
-    tab = (await api.tabs.get(tabId)) as BrowserTabLike;
   }
 
   const includeCursor = args.includeCursor !== false;
@@ -1258,7 +1743,80 @@ async function screenshotTab(args: Record<string, unknown>, denylist: string[]) 
   const rawQuality = args.quality != null ? Number(args.quality) : 65;
   const quality = Number.isFinite(rawQuality) ? Math.min(85, Math.max(40, Math.round(rawQuality))) : 65;
 
-  const dataUrl = (await api.tabs.captureVisibleTab(tab.windowId, { format: 'jpeg', quality })) as string;
+  const backgroundMode = opts?.forceNonIntrusive ? true : await readBackgroundModePref();
+  const explicitForeground = args.foreground === true;
+  const isActiveFocused = await isTabVisibleActiveInFocusedWindow(tab);
+  const agentWindowId = await getExistingAgentBrowserWindowId();
+  const isInAgentWindow = agentWindowId != null && tab.windowId === agentWindowId;
+
+  let dataUrl = '';
+  let captureMethod: ScreenshotCaptureMethod = 'visible_tab';
+
+  if (isActiveFocused) {
+    dataUrl = (await api.tabs.captureVisibleTab(tab.windowId, { format: 'jpeg', quality })) as string;
+    captureMethod = 'visible_tab';
+  } else if (backgroundMode) {
+    // 1. Try CDP Page.captureScreenshot first — captures hidden/inactive tabs with ZERO focus stealing!
+    const cdpShot = await captureCdpScreenshot(tabId, quality);
+    if (cdpShot.ok && cdpShot.dataUrl) {
+      dataUrl = cdpShot.dataUrl;
+      captureMethod = 'cdp_background';
+    } else if (isInAgentWindow) {
+      // 2. Fallback (e.g. Firefox) when tab lives inside our dedicated Agent Browser window:
+      //    activate ONLY within the background Agent Browser window WITHOUT focusing any window.
+      dataUrl = await withAgentWindowCaptureLock(async () => {
+        const fresh = (await api.tabs.get(tabId)) as BrowserTabLike;
+        if (!fresh.active) {
+          await api.tabs.update(tabId, { active: true });
+          await sleep(140);
+        }
+        return (await api.tabs.captureVisibleTab(fresh.windowId ?? tab.windowId, {
+          format: 'jpeg',
+          quality,
+        })) as string;
+      });
+      captureMethod = 'agent_window_visible_tab';
+    } else if (tab.active && !explicitForeground) {
+      // Tab is already active in its window (window is simply unfocused); capture without focusing.
+      try {
+        dataUrl = (await api.tabs.captureVisibleTab(tab.windowId, { format: 'jpeg', quality })) as string;
+        captureMethod = 'visible_tab';
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return {
+          ok: false,
+          error: `Could not capture tab ${tabId} without focusing its window (${cdpShot.error || msg}). Pass foreground: true to focus it explicitly.`,
+        };
+      }
+    } else if (explicitForeground) {
+      // 3. Explicit foreground override requested by caller.
+      await api.tabs.update(tabId, { active: true });
+      await api.windows.update(tab.windowId, { focused: true });
+      await sleep(180);
+      tab = (await api.tabs.get(tabId)) as BrowserTabLike;
+      dataUrl = (await api.tabs.captureVisibleTab(tab.windowId, { format: 'jpeg', quality })) as string;
+      captureMethod = 'focused_visible_tab';
+    } else {
+      // Inactive tab in user's window and CDP unavailable: refuse to hijack user's focus!
+      return {
+        ok: false,
+        error: `Cannot capture inactive tab ${tabId} in your active browser window without stealing focus because Background Browser Mode is enabled and CDP screenshot is unavailable${cdpShot.error ? ` (${cdpShot.error})` : ''}. Pass foreground: true to focus that tab explicitly, or open the page in the background Agent Browser window.`,
+      };
+    }
+  } else {
+    // Legacy mode (backgroundMode === false): activate/focus when inactive.
+    if (!tab.active) {
+      await api.tabs.update(tabId, { active: true });
+      await api.windows.update(tab.windowId, { focused: true });
+      await sleep(180);
+      tab = (await api.tabs.get(tabId)) as BrowserTabLike;
+      captureMethod = 'focused_visible_tab';
+    } else {
+      captureMethod = 'visible_tab';
+    }
+    dataUrl = (await api.tabs.captureVisibleTab(tab.windowId, { format: 'jpeg', quality })) as string;
+  }
+
   const byteLength = estimateBase64ByteLength(dataUrl);
   const capturedAt = Date.now();
 
@@ -1286,19 +1844,364 @@ async function screenshotTab(args: Record<string, unknown>, denylist: string[]) 
     ? `${dataUrl.slice(0, MAX_DATA_URL_PREVIEW_CHARS)}...[truncated ${dataUrl.length - MAX_DATA_URL_PREVIEW_CHARS} chars; full preview stored in Dashboard]`
     : dataUrl;
 
+  return {
+    ok: true,
+    tabId,
+    title: record.title,
+    url: record.url,
+    format: 'jpeg',
+    quality,
+    includeCursor,
+    captureMethod,
+    byteLength,
+    truncated,
+    dataUrlPreview,
+  };
+}
+
+async function screenshotTab(args: Record<string, unknown>, denylist: string[]) {
+  if (!(await hasAllUrls())) return textResult(NEED_PERMISSION_MSG);
+
+  const api = getApi();
+  let tabId: number | null = null;
+  let initialTab: BrowserTabLike | undefined;
+  if (args.tabId != null) {
+    tabId = parseTabId(args.tabId);
+    if (tabId === null) return textResult('browser_screenshot_tab requires a numeric tabId when provided.');
+  } else {
+    [initialTab] = (await api.tabs.query({ active: true, currentWindow: true })) as BrowserTabLike[];
+    tabId = initialTab?.id ?? null;
+  }
+
+  if (tabId === null) return textResult('No tab found to capture.');
+
+  const resolvedTabId = tabId;
+  const outcome = await withTabLock(resolvedTabId, () =>
+    screenshotTabUnlocked(resolvedTabId, initialTab, args, denylist),
+  );
+  if (!outcome.ok) return textResult(outcome.error || 'Failed to capture screenshot.');
+
   return textResult(
     JSON.stringify(
       {
         ok: true,
-        tabId,
-        title: record.title,
-        url: record.url,
-        format: 'jpeg',
-        quality,
-        includeCursor,
-        byteLength,
-        truncated,
-        dataUrlPreview,
+        tabId: outcome.tabId,
+        title: outcome.title,
+        url: outcome.url,
+        format: outcome.format,
+        quality: outcome.quality,
+        includeCursor: outcome.includeCursor,
+        captureMethod: outcome.captureMethod,
+        byteLength: outcome.byteLength,
+        truncated: outcome.truncated,
+        dataUrlPreview: outcome.dataUrlPreview,
+      },
+      null,
+      2,
+    ),
+  );
+}
+
+interface ParallelTaskInput {
+  name?: unknown;
+  tabId?: unknown;
+  url?: unknown;
+  actions?: unknown;
+  readAfter?: unknown;
+  readMode?: unknown;
+  maxChars?: unknown;
+  screenshotAfter?: unknown;
+  closeAfter?: unknown;
+}
+
+interface ParallelTaskResult {
+  ok: boolean;
+  name: string;
+  tabId: number | null;
+  url: string;
+  title?: string;
+  steps: string[];
+  content?: string;
+  truncated?: boolean;
+  screenshot?: {
+    ok: boolean;
+    format?: 'jpeg';
+    quality?: number;
+    captureMethod?: ScreenshotCaptureMethod;
+    byteLength?: number;
+    truncated?: boolean;
+    dataUrlPreview?: string;
+    error?: string;
+  };
+  closed?: boolean;
+  error?: string;
+}
+
+async function runSingleParallelTask(
+  rawTask: ParallelTaskInput,
+  index: number,
+  denylist: string[],
+  callerTabId?: number,
+): Promise<ParallelTaskResult> {
+  const name = typeof rawTask?.name === 'string' && rawTask.name.trim() ? rawTask.name.trim() : `task-${index + 1}`;
+  const hasTabId = rawTask?.tabId != null;
+  const hasUrl = typeof rawTask?.url === 'string' && rawTask.url.trim().length > 0;
+  const rawUrl = hasUrl ? String(rawTask.url).trim() : '';
+  const actions = Array.isArray(rawTask?.actions) ? (rawTask.actions as InteractStep[]) : [];
+  const readAfter = rawTask?.readAfter === true;
+  const readMode =
+    rawTask?.readMode === 'article' || rawTask?.readMode === 'full_text' ? rawTask.readMode : undefined;
+  const parsedMaxChars = parseTabId(rawTask?.maxChars);
+  const maxChars = parsedMaxChars != null && parsedMaxChars > 0 ? parsedMaxChars : PARALLEL_DEFAULT_MAX_CHARS;
+  const screenshotAfter = rawTask?.screenshotAfter === true;
+  const closeAfter = rawTask?.closeAfter === true;
+
+  if (!hasTabId && !hasUrl) {
+    return { ok: false, name, tabId: null, url: '', steps: [], error: 'Task requires either tabId or url.' };
+  }
+
+  if (hasUrl) {
+    const checked = validateAllowedHttpUrl(rawUrl, denylist);
+    if (!checked.ok) {
+      return { ok: false, name, tabId: null, url: rawUrl, steps: [], error: checked.error };
+    }
+  }
+
+  let resolvedTabId: number | null = null;
+  let openedNewTab = false;
+
+  try {
+    if (hasTabId) {
+      const parsedId = parseTabId(rawTask.tabId);
+      if (parsedId === null) {
+        return { ok: false, name, tabId: null, url: rawUrl, steps: [], error: 'Task tabId must be numeric.' };
+      }
+      if (callerTabId != null && parsedId === callerTabId) {
+        return {
+          ok: false,
+          name,
+          tabId: parsedId,
+          url: rawUrl,
+          steps: [],
+          error: 'Refusing to control the AI chat tab.',
+        };
+      }
+      resolvedTabId = parsedId;
+    } else {
+      const { tab } = await createAgentBackgroundTab(rawUrl);
+      if (tab?.id == null) {
+        return {
+          ok: false,
+          name,
+          tabId: null,
+          url: rawUrl,
+          steps: [],
+          error: 'Failed to open background Agent Browser tab.',
+        };
+      }
+      resolvedTabId = tab.id;
+      openedNewTab = true;
+    }
+
+    const activeTabId = resolvedTabId;
+    return await withTabLock(activeTabId, async () => {
+      const api = getApi();
+      const steps: string[] = [];
+      let taskOk = true;
+      let taskError: string | undefined;
+      let finalUrl = rawUrl;
+      let finalTitle: string | undefined;
+      let content: string | undefined;
+      let truncated: boolean | undefined;
+      let screenshot: ParallelTaskResult['screenshot'] | undefined;
+      let closed = false;
+      let allowClose = openedNewTab;
+
+      try {
+        let tab = (await api.tabs.get(activeTabId)) as BrowserTabLike;
+        let blockedReason: string | null = null;
+
+        if (!openedNewTab) {
+          const preReason = tabExclusionReason(tab, denylist);
+          if (preReason) {
+            blockedReason = preReason;
+            finalUrl = tab?.url || rawUrl;
+            finalTitle = tab?.title || undefined;
+          } else {
+            allowClose = true;
+            if (hasUrl) {
+              const prevUrl = tab?.url || '';
+              await api.tabs.update(activeTabId, { url: rawUrl });
+              if (rawUrl !== prevUrl) {
+                const navStartDeadline = Date.now() + 400;
+                while (Date.now() < navStartDeadline) {
+                  tab = (await api.tabs.get(activeTabId)) as BrowserTabLike;
+                  if (tab.status === 'loading' || (tab.url && tab.url !== prevUrl)) break;
+                  await sleep(50);
+                }
+              }
+              tab = await waitForComplete(activeTabId, 12000);
+            } else if (tab.discarded) {
+              await api.tabs.reload(activeTabId);
+              tab = await waitForComplete(activeTabId, 12000);
+            } else if (tab.status !== 'complete') {
+              tab = await waitForComplete(activeTabId, 10000);
+            }
+          }
+        } else {
+          tab = await waitForComplete(activeTabId, 12000);
+        }
+
+        if (!blockedReason) {
+          finalUrl = tab?.url || rawUrl;
+          finalTitle = tab?.title || undefined;
+
+          blockedReason =
+            tabExclusionReason(tab, denylist) ??
+            (tab?.pendingUrl ? tabExclusionReason({ ...tab, url: tab.pendingUrl }, denylist) : null);
+        }
+
+        if (blockedReason) {
+          taskOk = false;
+          taskError = blockedReason;
+        } else {
+          if (actions.length > 0) {
+            const interactRes = await interactTabUnlocked(activeTabId, { actions }, denylist);
+            steps.push(...interactRes.steps);
+            if (interactRes.finalUrl) finalUrl = interactRes.finalUrl;
+            if (!interactRes.ok) {
+              taskOk = false;
+              taskError = interactRes.error || 'One or more interaction steps failed.';
+            }
+          }
+
+          if (readAfter) {
+            const readRes = await readTabRawUnlocked(activeTabId, {
+              mode: readMode,
+              maxChars,
+              includeLinks: true,
+            });
+            if (readRes.ok) {
+              content = readRes.content;
+              truncated = readRes.truncated;
+              finalTitle = readRes.title || finalTitle;
+              finalUrl = readRes.url || finalUrl;
+            } else {
+              taskOk = false;
+              taskError = taskError ? `${taskError}; ${readRes.error}` : readRes.error;
+            }
+          }
+
+          if (screenshotAfter) {
+            const shotTab = (await api.tabs.get(activeTabId)) as BrowserTabLike;
+            const shotRes = await screenshotTabUnlocked(
+              activeTabId,
+              shotTab,
+              { quality: 65, includeCursor: true },
+              denylist,
+              { forceNonIntrusive: true },
+            );
+            if (shotRes.ok) {
+              screenshot = {
+                ok: true,
+                format: shotRes.format,
+                quality: shotRes.quality,
+                captureMethod: shotRes.captureMethod,
+                byteLength: shotRes.byteLength,
+                truncated: shotRes.truncated,
+                dataUrlPreview: shotRes.dataUrlPreview,
+              };
+            } else {
+              screenshot = { ok: false, error: shotRes.error };
+              taskOk = false;
+              taskError = taskError
+                ? `${taskError}; ${shotRes.error || 'Screenshot failed.'}`
+                : shotRes.error || 'Screenshot failed.';
+            }
+          }
+
+          try {
+            const latestTab = (await api.tabs.get(activeTabId)) as BrowserTabLike;
+            if (latestTab?.url) finalUrl = latestTab.url;
+            if (latestTab?.title) finalTitle = latestTab.title;
+          } catch {
+            // Tab may already have navigated or closed.
+          }
+        }
+      } finally {
+        if (closeAfter && allowClose && (callerTabId == null || activeTabId !== callerTabId)) {
+          try {
+            await detachCdpTab(activeTabId);
+            await api.tabs.remove(activeTabId);
+            closed = true;
+          } catch {
+            // Ignore close errors if tab is already closed.
+          }
+        }
+      }
+
+      const out: ParallelTaskResult = {
+        ok: taskOk,
+        name,
+        tabId: activeTabId,
+        url: finalUrl,
+        steps,
+      };
+      if (finalTitle !== undefined) out.title = finalTitle;
+      if (content !== undefined) {
+        out.content = content;
+        out.truncated = truncated;
+      }
+      if (screenshot !== undefined) out.screenshot = screenshot;
+      if (closed) out.closed = true;
+      if (taskError) out.error = taskError;
+      return out;
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      name,
+      tabId: resolvedTabId,
+      url: rawUrl,
+      steps: [],
+      error: message,
+    };
+  }
+}
+
+async function parallelRun(args: Record<string, unknown>, denylist: string[], callerTabId?: number) {
+  const rawTasks = args.tasks;
+  if (!Array.isArray(rawTasks) || rawTasks.length === 0) {
+    return textResult('browser_parallel_run requires a non-empty "tasks" array (1 to 10 items).');
+  }
+  if (rawTasks.length > PARALLEL_MAX_TASKS) {
+    return textResult(`browser_parallel_run accepts at most ${PARALLEL_MAX_TASKS} tasks per call.`);
+  }
+
+  const needsPageAccess = (rawTasks as ParallelTaskInput[]).some(
+    t => (Array.isArray(t?.actions) && t.actions.length > 0) || t?.readAfter === true || t?.screenshotAfter === true,
+  );
+  if (needsPageAccess && !(await hasAllUrls())) {
+    return textResult(NEED_PERMISSION_MSG);
+  }
+
+  const startedAt = Date.now();
+  const results = await Promise.all(
+    (rawTasks as ParallelTaskInput[]).map((task, idx) => runSingleParallelTask(task, idx, denylist, callerTabId)),
+  );
+  const succeeded = results.filter(r => r.ok).length;
+  const failed = results.length - succeeded;
+
+  return textResult(
+    JSON.stringify(
+      {
+        ok: failed === 0,
+        total: results.length,
+        succeeded,
+        failed,
+        durationMs: Date.now() - startedAt,
+        results,
       },
       null,
       2,

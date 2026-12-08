@@ -1551,7 +1551,7 @@ body {
   color: #cbd5e1;
 }
 
-/* v0.8.0 Hyper MCP Speed, Pro Chat Layout & AI Cursor Controls Card */
+/* v0.9.0 Hyper MCP Speed, Pro Chat Layout, AI Cursor & Zero-Focus Background Controls Card */
 .speed-controls-grid {
   display: grid;
   grid-template-columns: repeat(6, minmax(0, 1fr));
@@ -1587,6 +1587,34 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+
+.control-tile-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.keepalive-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: #a7f3d0;
+  background: var(--accent-emerald-soft);
+  border: 1px solid var(--accent-emerald-border);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.keepalive-badge.is-off {
+  color: var(--text-muted);
+  background: rgba(255, 255, 255, 0.04);
+  border-color: var(--border-hairline);
 }
 
 .control-tile-label {
@@ -1793,7 +1821,19 @@ body {
 }
 
 .swarm-site-select {
-  min-width: 190px;
+  min-width: 184px;
+}
+
+.swarm-window-mode-select {
+  min-width: 150px;
+}
+
+.swarm-model-select {
+  min-width: 146px;
+}
+
+.swarm-model-custom-input {
+  width: 164px;
 }
 
 .field-textarea {
