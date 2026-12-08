@@ -97,7 +97,9 @@ if (typeof cfg.bigOutputBytes === 'number' && cfg.bigOutputBytes > 0) {
   const chunkBytes = Buffer.byteLength(chunk, 'utf8');
   let written = 0;
   while (written < cfg.bigOutputBytes) {
-    process.stdout.write(chunk);
+    if (!process.stdout.write(chunk)) {
+      await new Promise(r => process.stdout.once('drain', r));
+    }
     written += chunkBytes;
   }
 }
@@ -120,7 +122,7 @@ if (Array.isArray(cfg.linesAfter)) {
   }
 }
 
-process.exit(typeof cfg.exitCode === 'number' ? cfg.exitCode : 0);
+process.exitCode = typeof cfg.exitCode === 'number' ? cfg.exitCode : 0;
 `;
   fs.writeFileSync(scriptPath, source, 'utf8');
   return scriptPath;
