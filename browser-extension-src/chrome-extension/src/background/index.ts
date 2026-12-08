@@ -43,6 +43,9 @@ import {
   focusSwarmWorkerByName,
   openSwarmWorkerChatByName,
   closeSwarmWorkerByName,
+  resolveSwarmSenderFallback,
+  type SwarmMessageSender,
+  type SwarmWorkerSite,
 } from './swarm-tools';
 
 // Import message types for type safety
@@ -1660,9 +1663,21 @@ api?.runtime?.onMessage?.addListener?.((message: any, sender: RuntimeMessageSend
               ...(typeof w.worktreePath === 'string' && w.worktreePath.trim()
                 ? { worktreePath: w.worktreePath.trim() }
                 : {}),
+              ...(w.autoCloseOnDone !== undefined ? { autoCloseOnDone: Boolean(w.autoCloseOnDone) } : {}),
             };
           })
         : body.workers;
+      const rawPreferredSite =
+        typeof body.targetSite === 'string' && body.targetSite.trim()
+          ? body.targetSite.trim().toLowerCase()
+          : Array.isArray(normalizedWorkers) &&
+              typeof normalizedWorkers[0]?.site === 'string' &&
+              normalizedWorkers[0].site.trim()
+            ? normalizedWorkers[0].site.trim().toLowerCase()
+            : undefined;
+      const preferredSite: SwarmWorkerSite | undefined =
+        rawPreferredSite === 'business' || rawPreferredSite === 'gemini' ? rawPreferredSite : undefined;
+      const effectiveSender = await resolveSwarmSenderFallback(sender, preferredSite);
       const toolRes = await executeSwarmTool(
         'swarm_spawn_workers',
         {
@@ -1672,12 +1687,13 @@ api?.runtime?.onMessage?.addListener?.((message: any, sender: RuntimeMessageSend
             : {}),
           ...(body.dedicatedWindow !== undefined ? { dedicatedWindow: Boolean(body.dedicatedWindow) } : {}),
           ...(body.autoWorktree !== undefined ? { autoWorktree: Boolean(body.autoWorktree) } : {}),
+          ...(body.autoCloseOnDone !== undefined ? { autoCloseOnDone: Boolean(body.autoCloseOnDone) } : {}),
           ...(typeof body.repoPath === 'string' && body.repoPath.trim() ? { repoPath: body.repoPath.trim() } : {}),
           ...(typeof body.targetSite === 'string' && body.targetSite.trim()
             ? { targetSite: body.targetSite.trim() }
             : {}),
         },
-        sender,
+        effectiveSender,
       );
       const rawText = Array.isArray(toolRes?.content)
         ? toolRes.content
@@ -2067,7 +2083,25 @@ async function handleMcpMessage(
             result = await executeBrowserTool(toolName, args || {}, sender);
           } else if (isSwarmTool) {
             logger.debug(`Executing local swarm tool: ${toolName}`);
-            result = await executeSwarmTool(toolName, args || {}, sender);
+            const swarmArgs = (args || {}) as Record<string, unknown>;
+            let swarmSender: SwarmMessageSender = sender;
+            if (toolName === 'swarm_spawn_workers') {
+              const rawWorkers = Array.isArray(swarmArgs.workers) ? swarmArgs.workers : [];
+              const firstWorker =
+                rawWorkers[0] && typeof rawWorkers[0] === 'object'
+                  ? (rawWorkers[0] as Record<string, unknown>)
+                  : undefined;
+              const rawTarget =
+                typeof swarmArgs.targetSite === 'string' && swarmArgs.targetSite.trim()
+                  ? swarmArgs.targetSite.trim().toLowerCase()
+                  : typeof firstWorker?.site === 'string' && firstWorker.site.trim()
+                    ? firstWorker.site.trim().toLowerCase()
+                    : undefined;
+              const preferredSite: SwarmWorkerSite | undefined =
+                rawTarget === 'business' || rawTarget === 'gemini' ? rawTarget : undefined;
+              swarmSender = await resolveSwarmSenderFallback(sender, preferredSite);
+            }
+            result = await executeSwarmTool(toolName, swarmArgs, swarmSender);
           } else {
             logger.debug(`Calling tool: ${toolName} from adapter: ${adapterName || 'unknown'}`);
             result = await callToolWithBackwardsCompatibility(

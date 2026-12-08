@@ -92,7 +92,7 @@ const completionStabilityTracker = new Map<
 >();
 
 // Minimum time between completion checks to ensure stability
-const COMPLETION_STABILITY_THRESHOLD_CLOSED = 25; // 25ms for cleanly-closed blocks (Hyper fast-path)
+const COMPLETION_STABILITY_THRESHOLD_CLOSED = 15; // 15ms for cleanly-closed blocks (Hyper fast-path)
 const INCOMPLETE_STABILITY_THRESHOLD = 200; // 200ms fallback guard against jitter on incomplete streams
 const REQUIRED_STABLE_CHECKS = 1; // 1 stable check suffices once closed markup is confirmed
 const INCOMPLETE_REQUIRED_STABLE_CHECKS = 2; // Require 2 consecutive checks when markup is not cleanly closed
@@ -223,7 +223,7 @@ export const hasCleanlyClosedMarkup = (content: string): boolean => {
 
 /**
  * Check if completion state is stable to prevent jitter.
- * Cleanly-closed blocks stabilize after 25ms and 1 check; unclosed/incomplete streams retain
+ * Cleanly-closed blocks stabilize after 15ms and 1 check; unclosed/incomplete streams retain
  * the conservative 200ms / 2-check guard against premature firing.
  */
 export const isCompletionStable = (blockId: string, content?: string): boolean => {
@@ -277,7 +277,7 @@ const PATTERN_CACHE = {
 
 // Debounced rendering to prevent rapid-fire updates (background-tab-safe via bgSetTimeout)
 const renderingDebouncer = new Map<string, () => void>();
-const RENDER_DEBOUNCE_MS = 16; // 16ms debounce (~1 frame at 60Hz) for responsive streaming rendering
+const RENDER_DEBOUNCE_MS = 12; // 12ms debounce for ultra-responsive streaming rendering
 
 // Make resyncingBlocks globally accessible to prevent re-rendering during resync
 if (typeof window !== 'undefined') {

@@ -62,9 +62,9 @@ function getBrowserApi(): any {
 function getExtensionVersion(): string {
   try {
     const browserApi = getBrowserApi();
-    return String(browserApi?.runtime?.getManifest?.()?.version || '0.9.0');
+    return String(browserApi?.runtime?.getManifest?.()?.version || '0.10.0');
   } catch {
-    return '0.9.0';
+    return '0.10.0';
   }
 }
 

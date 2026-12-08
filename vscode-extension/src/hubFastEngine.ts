@@ -47,6 +47,9 @@ export interface HubFastCacheStats {
 const DEFAULT_CACHE_MAX_ENTRIES = 128;
 const DEFAULT_CACHE_MAX_TOTAL_BYTES = 16 * 1024 * 1024; // 16 MiB
 const DEFAULT_CACHE_TTL_MS = 2500;
+const DEFAULT_DIR_LIST_MAX_ENTRIES = 32;
+const DEFAULT_DIR_LIST_TTL_MS = 2000;
+const RG_PATH_CACHE_TTL_MS = 5000;
 
 const DEFAULT_BATCH_CONCURRENCY = 10;
 const MAX_BATCH_CONCURRENCY = 20;
@@ -134,16 +137,31 @@ interface CacheEntry {
   cachedAt: number;
 }
 
+interface DirListCacheEntry {
+  result: unknown;
+  dirMtimeMs?: number;
+  cachedAt: number;
+}
+
 export class HubFastCache {
   private readonly maxEntries: number;
   private readonly maxTotalBytes: number;
   private readonly ttlMs: number;
+  private readonly dirListMaxEntries: number;
+  private readonly dirListTtlMs: number;
   private readonly map = new Map<string, CacheEntry>();
+  private readonly dirMap = new Map<string, DirListCacheEntry>();
   private totalBytes = 0;
   private hits = 0;
   private misses = 0;
 
-  constructor(opts?: { maxEntries?: number; maxTotalBytes?: number; ttlMs?: number }) {
+  constructor(opts?: {
+    maxEntries?: number;
+    maxTotalBytes?: number;
+    ttlMs?: number;
+    dirListMaxEntries?: number;
+    dirListTtlMs?: number;
+  }) {
     this.maxEntries = clampInt(opts?.maxEntries, 1, 100_000, DEFAULT_CACHE_MAX_ENTRIES);
     this.maxTotalBytes = clampInt(
       opts?.maxTotalBytes,
@@ -152,6 +170,18 @@ export class HubFastCache {
       DEFAULT_CACHE_MAX_TOTAL_BYTES,
     );
     this.ttlMs = clampInt(opts?.ttlMs, 0, 24 * 60 * 60 * 1000, DEFAULT_CACHE_TTL_MS);
+    this.dirListMaxEntries = clampInt(
+      opts?.dirListMaxEntries,
+      1,
+      10_000,
+      DEFAULT_DIR_LIST_MAX_ENTRIES,
+    );
+    this.dirListTtlMs = clampInt(
+      opts?.dirListTtlMs,
+      0,
+      24 * 60 * 60 * 1000,
+      DEFAULT_DIR_LIST_TTL_MS,
+    );
   }
 
   getFile(absPath: string, mtimeMs: number, size: number): string | null {
@@ -213,6 +243,47 @@ export class HubFastCache {
     this.totalBytes += bytes;
   }
 
+  getDirList<T = unknown>(key: string, dirMtimeMs?: number): T | null {
+    const entry = this.dirMap.get(key);
+    if (!entry) return null;
+
+    const now = Date.now();
+    if (
+      now - entry.cachedAt > this.dirListTtlMs ||
+      (dirMtimeMs !== undefined && entry.dirMtimeMs !== undefined && entry.dirMtimeMs !== dirMtimeMs)
+    ) {
+      this.dirMap.delete(key);
+      return null;
+    }
+
+    // Refresh LRU order (move to most-recently-used tail of Map)
+    this.dirMap.delete(key);
+    this.dirMap.set(key, entry);
+    return entry.result as T;
+  }
+
+  setDirList<T = unknown>(key: string, result: T, dirMtimeMs?: number): void {
+    if (this.dirMap.has(key)) {
+      this.dirMap.delete(key);
+    }
+
+    while (this.dirMap.size >= this.dirListMaxEntries) {
+      const oldestKey = this.dirMap.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.dirMap.delete(oldestKey);
+    }
+
+    this.dirMap.set(key, {
+      result,
+      dirMtimeMs,
+      cachedAt: Date.now(),
+    });
+  }
+
+  invalidateAllDirs(): void {
+    this.dirMap.clear();
+  }
+
   invalidatePath(absPath: string): void {
     const key = normalizePathKey(absPath);
     const existing = this.map.get(key);
@@ -223,6 +294,7 @@ export class HubFastCache {
 
   clear(): void {
     this.map.clear();
+    this.dirMap.clear();
     this.totalBytes = 0;
   }
 
@@ -290,7 +362,19 @@ function resolveExecutableFromPath(
   return null;
 }
 
+interface RgPathCacheEntry {
+  pathEnv: string;
+  bin: string | null;
+  resolvedAt: number;
+}
+
+let cachedRgFromPath: RgPathCacheEntry | null = null;
 let cachedBundledRg: string | null | undefined;
+
+export function clearRgBinaryCache(): void {
+  cachedRgFromPath = null;
+  cachedBundledRg = undefined;
+}
 
 function findBundledRgBinary(): string | null {
   if (cachedBundledRg !== undefined) return cachedBundledRg;
@@ -348,9 +432,36 @@ function findBundledRgBinary(): string | null {
   return null;
 }
 
-function resolveRgBinary(
+function resolveRgFromPathCached(
+  excludeDirs: string[],
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  const pathEnv = getPathEnvValue(env);
+  const now = Date.now();
+
+  let entry = cachedRgFromPath;
+  if (!entry || entry.pathEnv !== pathEnv || now - entry.resolvedAt > RG_PATH_CACHE_TTL_MS) {
+    const bin = resolveExecutableFromPath('rg', [], env);
+    entry = { pathEnv, bin, resolvedAt: now };
+    cachedRgFromPath = entry;
+  }
+
+  if (entry.bin === null) return null;
+
+  if (excludeDirs.length > 0) {
+    const excluded = new Set(excludeDirs.map(normalizePathKey));
+    if (excluded.has(normalizePathKey(path.dirname(entry.bin)))) {
+      return resolveExecutableFromPath('rg', excludeDirs, env);
+    }
+  }
+
+  return entry.bin;
+}
+
+export function resolveRgBinary(
   excludeDirs: string[],
   rgBinOverride?: string | null,
+  env: NodeJS.ProcessEnv = process.env,
 ): string | null {
   if (rgBinOverride === null) return null;
   if (typeof rgBinOverride === 'string') {
@@ -360,10 +471,10 @@ function resolveRgBinary(
       const resolved = path.resolve(trimmed);
       return isExecutableFile(resolved) ? resolved : null;
     }
-    return resolveExecutableFromPath(trimmed, excludeDirs);
+    return resolveExecutableFromPath(trimmed, excludeDirs, env);
   }
 
-  const fromPath = resolveExecutableFromPath('rg', excludeDirs);
+  const fromPath = resolveRgFromPathCached(excludeDirs, env);
   if (fromPath) return fromPath;
   return findBundledRgBinary();
 }
@@ -726,6 +837,9 @@ export async function listWorkspaceFilesFast(opts: {
         engine: 'rg',
         durationMs: Math.max(0, Date.now() - startedAt),
       };
+    }
+    if (opts.rgBinOverride === undefined) {
+      cachedRgFromPath = null;
     }
   }
 

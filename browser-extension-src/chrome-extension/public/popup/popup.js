@@ -892,10 +892,10 @@
     try {
       const manifest = extApi?.runtime?.getManifest?.();
       const rawVer = manifest?.version ? String(manifest.version).trim().replace(/^v/i, '') : '';
-      const version = rawVer ? `v${rawVer}` : manifest?.version_name || 'v0.9.0';
+      const version = rawVer ? `v${rawVer}` : manifest?.version_name || 'v0.10.0';
       els.versionLabel.textContent = version;
     } catch {
-      els.versionLabel.textContent = 'v0.9.0';
+      els.versionLabel.textContent = 'v0.10.0';
     }
   }
 

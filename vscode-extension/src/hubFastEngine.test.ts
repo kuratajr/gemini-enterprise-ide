@@ -6,8 +6,10 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   HubFastCache,
+  clearRgBinaryCache,
   listWorkspaceFilesFast,
   readWorkspaceFilesBatch,
+  resolveRgBinary,
 } from './hubFastEngine.ts';
 
 function makeTempDir(prefix: string): string {
@@ -254,6 +256,93 @@ test('HubFastCache enforces TTL expiration, exact mtime/size validation, invalid
   longCache.clear();
   assert.equal(longCache.getStats().entries, 0);
   assert.equal(longCache.getStats().totalBytes, 0);
+});
+
+test('HubFastCache directory listing cache supports hit, mtime check, LRU cap, TTL expiration, and invalidateAllDirs', async () => {
+  const cache = new HubFastCache({ dirListMaxEntries: 2, dirListTtlMs: 45 });
+  const keyA = 'ws-a|depth=2';
+  const keyB = 'ws-b|depth=2';
+  const keyC = 'ws-c|depth=2';
+
+  // Cold miss -> set -> hit
+  assert.equal(cache.getDirList(keyA), null);
+  cache.setDirList(keyA, { files: ['a.ts'], engine: 'rg' }, 1000);
+  assert.deepEqual(cache.getDirList(keyA, 1000), { files: ['a.ts'], engine: 'rg' });
+  // Calling without dirMtimeMs still returns cached entry
+  assert.deepEqual(cache.getDirList(keyA), { files: ['a.ts'], engine: 'rg' });
+
+  // Mismatched dirMtimeMs invalidates entry immediately
+  assert.equal(cache.getDirList(keyA, 1001), null);
+  assert.equal(cache.getDirList(keyA, 1000), null);
+
+  // LRU eviction at dirListMaxEntries = 2
+  cache.setDirList(keyA, { files: ['a.ts'] });
+  cache.setDirList(keyB, { files: ['b.ts'] });
+  // Touch keyA so keyB becomes LRU
+  assert.deepEqual(cache.getDirList(keyA), { files: ['a.ts'] });
+  cache.setDirList(keyC, { files: ['c.ts'] });
+  assert.equal(cache.getDirList(keyB), null);
+  assert.deepEqual(cache.getDirList(keyA), { files: ['a.ts'] });
+  assert.deepEqual(cache.getDirList(keyC), { files: ['c.ts'] });
+
+  // invalidateAllDirs() clears all dir listings without touching file cache
+  const pFile = path.resolve('/virtual/keep-file.ts');
+  cache.setFile(pFile, 10, 4, 'keep');
+  cache.invalidateAllDirs();
+  assert.equal(cache.getDirList(keyA), null);
+  assert.equal(cache.getDirList(keyC), null);
+  assert.equal(cache.getFile(pFile, 10, 4), 'keep');
+
+  // TTL expiration
+  cache.setDirList(keyA, { files: ['ttl.ts'] });
+  assert.deepEqual(cache.getDirList(keyA), { files: ['ttl.ts'] });
+  await sleep(70);
+  assert.equal(cache.getDirList(keyA), null);
+
+  // clear() also clears directory listings
+  const longCache = new HubFastCache({ dirListTtlMs: 5000 });
+  longCache.setDirList(keyA, { files: ['x.ts'] });
+  longCache.clear();
+  assert.equal(longCache.getDirList(keyA), null);
+});
+
+test('resolveRgBinary caches PATH lookup, invalidates on PATH change, respects excludeDirs, and bypasses cache on rgBinOverride', () => {
+  const dir1 = makeTempDir('hub-rg-cache-1-');
+  const dir2 = makeTempDir('hub-rg-cache-2-');
+  const rgName = process.platform === 'win32' ? 'rg.exe' : 'rg';
+  const bin1 = path.join(dir1, rgName);
+  const bin2 = path.join(dir2, rgName);
+  try {
+    clearRgBinaryCache();
+    fs.writeFileSync(bin1, 'fake-rg-1', { mode: 0o755 });
+    fs.writeFileSync(bin2, 'fake-rg-2', { mode: 0o755 });
+
+    // First lookup populates cache for PATH = dir1
+    const first = resolveRgBinary([], undefined, { PATH: dir1 });
+    assert.equal(first, bin1);
+
+    // Delete bin1 on disk while keeping identical PATH -> cached hit avoids statSync
+    fs.unlinkSync(bin1);
+    const cachedHit = resolveRgBinary([], undefined, { PATH: dir1 });
+    assert.equal(cachedHit, bin1);
+
+    // Changing PATH immediately invalidates cache and resolves bin2
+    const afterPathChange = resolveRgBinary([], undefined, { PATH: dir2 });
+    assert.equal(afterPathChange, bin2);
+
+    // excludeDirs never returns a cached rg inside an excluded workspace directory
+    const excludedRes = resolveRgBinary([dir2], undefined, { PATH: dir2 });
+    assert.notEqual(excludedRes, bin2);
+
+    // rgBinOverride always bypasses the PATH cache
+    assert.equal(resolveRgBinary([], null, { PATH: dir2 }), null);
+    assert.equal(resolveRgBinary([], bin1, { PATH: dir2 }), null); // bin1 was deleted
+    assert.equal(resolveRgBinary([], bin2, { PATH: dir1 }), bin2);
+  } finally {
+    clearRgBinaryCache();
+    fs.rmSync(dir1, { recursive: true, force: true });
+    fs.rmSync(dir2, { recursive: true, force: true });
+  }
 });
 
 // ---------------------------------------------------------------------------

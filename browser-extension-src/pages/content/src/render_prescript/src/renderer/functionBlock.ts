@@ -224,6 +224,7 @@ const cancelScheduledAutoExecution = (blockId?: string | null, geminiLogicalKey?
 };
 if (typeof window !== 'undefined') {
   (window as any).__mcpExecPending = 0;
+  (window as any).__mcpReadOnlyExecPending = 0;
   (window as any).__mcpAutoExecScheduled = 0;
 }
 if (typeof document !== 'undefined' && !(document as any).__mcpCancelAutoExecListenerBound) {
@@ -398,7 +399,7 @@ initAutomationProfileSync();
 
 /**
  * Compute auto-execute base delay in milliseconds for the active AutomationProfile.
- * - `hyper` (0s delay): 25ms fast-path
+ * - `hyper` (0s delay): 10ms fast-path
  * - `turbo` (0s delay): 80ms
  * - other / non-zero configured delay: `Math.round(delaySec * 1000) + 80`
  */
@@ -413,7 +414,7 @@ export const computeAutoExecuteDelayMs = (
   const delayMs = Math.round(delaySec * 1000);
   const profile = normalizeAutomationProfileMode(automationProfile);
   if (delayMs === 0) {
-    return profile === 'hyper' ? 25 : 80;
+    return profile === 'hyper' ? 10 : 80;
   }
   return delayMs + 80;
 };
@@ -2350,6 +2351,9 @@ const AutoExecutionUtils = {
             );
             const blockToSettle = currentBlock;
             (window as any).__mcpExecPending = ((window as any).__mcpExecPending || 0) + 1;
+            if (readOnly) {
+              (window as any).__mcpReadOnlyExecPending = ((window as any).__mcpReadOnlyExecPending || 0) + 1;
+            }
             void execScheduler
               .enqueue({
                 readOnly,
@@ -2397,6 +2401,12 @@ const AutoExecutionUtils = {
               })
               .finally(() => {
                 (window as any).__mcpExecPending = Math.max(0, ((window as any).__mcpExecPending || 1) - 1);
+                if (readOnly) {
+                  (window as any).__mcpReadOnlyExecPending = Math.max(
+                    0,
+                    ((window as any).__mcpReadOnlyExecPending || 1) - 1,
+                  );
+                }
               });
             executionTracker.cleanupBlock(blockId);
           } else {
@@ -2416,7 +2426,7 @@ const AutoExecutionUtils = {
             executionTracker.cleanupBlock(blockId);
           }
         },
-        effectiveDelayMs, // Base delay (25ms in Hyper 0s mode, 80ms in Turbo 0s mode, delay+80ms otherwise)
+        effectiveDelayMs, // Base delay (10ms in Hyper 0s mode, 80ms in Turbo 0s mode, delay+80ms otherwise)
       );
     };
 

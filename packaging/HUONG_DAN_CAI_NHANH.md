@@ -1,6 +1,6 @@
-# Hướng Dẫn Cài Nhanh — Gemini Enterprise IDE v0.9.0
+# Hướng Dẫn Cài Nhanh — Gemini Enterprise IDE v0.10.0
 
-Trọn gói **All-in-One đa hệ điều hành (Windows · macOS · Linux)** kết nối **VS Code** hoặc **mọi IDE/Editor (Vim, Neovim, JetBrains, Cursor, Zed, Terminal)** qua **`ge-hub` Daemon độc lập** tới cả **Gemini Enterprise (`https://business.gemini.google`)** lẫn **Gemini Web (`https://gemini.google.com`)** cùng browser extension **`Supper Assistant GE` v0.9.0** hỗ trợ cả **Chromium (Edge / Chrome / Brave / Arc)** và **Firefox MV3** (chỉ chạy đúng phạm vi 2 trang Gemini nêu trên, không ảnh hưởng các trang web khác).
+Trọn gói **All-in-One đa hệ điều hành (Windows · macOS · Linux)** kết nối **VS Code** hoặc **mọi IDE/Editor (Vim, Neovim, JetBrains, Cursor, Zed, Terminal)** qua **`ge-hub` Daemon độc lập** tới cả **Gemini Enterprise (`https://business.gemini.google`)** lẫn **Gemini Web (`https://gemini.google.com`)** cùng browser extension **`Supper Assistant GE` v0.10.0** hỗ trợ cả **Chromium (Edge / Chrome / Brave / Arc)** và **Firefox MV3** (chỉ chạy đúng phạm vi 2 trang Gemini nêu trên, không ảnh hưởng các trang web khác).
 
 ## 1. Cài đặt 1 dòng theo hệ điều hành (SHA256-verified)
 
@@ -17,7 +17,7 @@ $env:GEMINI_IDE_MODE='daemon'; $env:GEMINI_IDE_WORKSPACE='C:\code\my-app'; irm h
 $env:GEMINI_IDE_BROWSER='firefox'; irm https://raw.githubusercontent.com/kuratajr/gemini-enterprise-ide/main/install.ps1 | iex
 ```
 
-*(Hoặc giải nén `GeminiEnterpriseIDE-v0.9.0.zip` và double-click **`Install.bat`** nếu cài offline trong mạng nội bộ.)*
+*(Hoặc giải nén `GeminiEnterpriseIDE-v0.10.0.zip` và double-click **`Install.bat`** nếu cài offline trong mạng nội bộ.)*
 
 ### macOS (Apple Silicon / Intel) & Linux (x64 / arm64)
 
@@ -47,7 +47,7 @@ curl -fsSL https://raw.githubusercontent.com/kuratajr/gemini-enterprise-ide/main
    - **Windows:** `%LOCALAPPDATA%\GeminiEnterpriseIDE\browser-extension-firefox\manifest.json`
    - **macOS:** `~/Library/Application Support/GeminiEnterpriseIDE/browser-extension-firefox/manifest.json`
    - **Linux:** `~/.local/share/gemini-enterprise-ide/browser-extension-firefox/manifest.json`
-3. *(Trên Firefox Developer Edition / Nightly, bạn có thể nạp trực tiếp gói **`SupperAssistantGE-firefox-v0.9.0.xpi`** nằm ngay trong cùng thư mục dữ liệu.)*
+3. *(Trên Firefox Developer Edition / Nightly, bạn có thể nạp trực tiếp gói **`SupperAssistantGE-firefox-v0.10.0.xpi`** nằm ngay trong cùng thư mục dữ liệu.)*
 
 ### Khởi động nhanh sau khi nạp Extension
 - **Với VS Code:** nhấn `Ctrl+Shift+P` (macOS: `Cmd+Shift+P`) → chạy **`Developer: Reload Window`**, sau đó bấm **`Gemini Chat`** ở thanh Status Bar góc dưới (trên Windows tự động **Auto-Snap 65/35** song song). Hoặc mở trực tiếp **`business.gemini.google`** / **`gemini.google.com`** ngay từ Popup của extension.
@@ -64,26 +64,27 @@ curl -fsSL https://raw.githubusercontent.com/kuratajr/gemini-enterprise-ide/main
 > - **Windows:** `$env:GEMINI_IDE_UNINSTALL='1'; irm https://raw.githubusercontent.com/kuratajr/gemini-enterprise-ide/main/install.ps1 | iex` (hoặc `Install.bat -Uninstall`)
 > - **macOS / Linux:** `curl -fsSL https://raw.githubusercontent.com/kuratajr/gemini-enterprise-ide/main/install.sh | bash -s -- --uninstall`
 
-## 3. Tính năng nổi bật trên v0.9.0 (Unthrottled Background Tabs · New-Chat Multi-Agent + Model Picker · Zero-Focus Parallel Browser · Fixed Composer Layout)
+## 3. Tính năng nổi bật trên v0.10.0 (Minimized New-Chat Agent Pool · Exact Tenant/Account URL Preservation · Extreme Speed Pipeline)
 
-- **Sửa tràn khung Composer trên `business.gemini.google` & `gemini.google.com` (v0.9.0):**
-  - **Overflow-Proof Flex Wrapping & Responsive MCP/Telemetry Controls:** Nút **MCP** và **Telemetry Pill** được thu gọn responsive (ẩn chỉ số phụ `t/s` trên màn hình hẹp), kèm quy tắc bọc flex chống tràn khung cho thanh công cụ composer giúp nút **`+`** và **`🎤`** luôn nằm gọn bên trong khung nhập liệu bo tròn (kể cả khi dùng chế độ layout `Native`).
-- **Chạy nền không bị bóp xung (Unthrottled Background Tab Execution — v0.9.0):**
-  - **Service-Worker `bgTimer` + `mcp-tab-bg-keepalive` + Web Locks:** Thay thế bộ hẹn giờ bị trình duyệt bóp xuống 1000ms khi tab ẩn bằng cổng kết nối **`mcp-tab-bg-keepalive`** tới Service Worker và **Web Locks**, kết hợp cơ chế chèn nội dung an toàn nền cho **ProseMirror** (`business.gemini.google`) và **Quill** (`gemini.google.com`). Gemini tiếp tục chạy MCP tool, nhận stream và tự động submit lượt mới mượt mà ngay cả khi bạn chuyển sang tab hoặc ứng dụng khác.
-- **New-Chat Multi-Agent Orchestrator kèm Model Selection (v0.9.0):**
-  - **Background Agent Pool Window & Collapsed Tab Group:** Khởi tạo nhiều tác tử **New Chat** độc lập bên trong một cửa sổ nền chuyên biệt (**Background Agent Pool Window**, mặc định — `mcp_swarm_window_mode: 'background-pool'`) hoặc gom gọn vào **Collapsed Tab Group** (`'collapsed-group'`) mà **không làm rối tab trên cửa sổ làm việc chính** và không cướp focus.
-  - **Automatic Model Picker & `selectedModel` / `chatUrl` Tracking:** Hỗ trợ chọn model tự động trên cả **`business.gemini.google`** và **`gemini.google.com`** (`Auto` / `Gemini 2.5 Pro` / `Gemini 2.5 Flash` / `Thinking` / custom), đồng bộ **`selectedModel`** & **`chatUrl`** về Sidebar và Powertools Dashboard để theo dõi và bấm **Open Chat** mở lại bất kỳ hội thoại tác tử nào.
-- **Zero-Interference Parallel Browser Control & `browser_parallel_run` (v0.9.0 · 12 Browser Tools):**
-  - **Dedicated Background Agent Browser Window (`focused: false`):** Mở và điều khiển trang web trong cửa sổ Agent Browser nền riêng (`mcp_browser_background_mode` mặc định bật) mà không bao giờ cướp focus khỏi cửa sổ người dùng; hỗ trợ chụp ảnh tab nền qua **CDP `Page.captureScreenshot`** không cần chuyển tab.
-  - **Per-Tab Mutex + Cross-Tab Parallel + Keyed Resource Barrier + `browser_parallel_run`:** Tuần tự hoá an toàn trên cùng một tab nhưng chạy song song 100% giữa các tab khác nhau cùng bộ lập lịch **Keyed Resource Barrier**; công cụ mới **`browser_parallel_run`** thực thi đồng thời tối đa **10 tab** trong một lệnh gọi.
-- **Hyper Speed Engine (<200ms overhead) & 40 Built-in Hub Tools (v0.8.0):**
-  - **Tool #40 `repo_read_files` (`READ`):** Đọc song song tối đa **20 tệp** trong một lệnh gọi duy nhất (tối đa 10 luồng đồng thời, hỗ trợ cắt dòng `startLine`/`endLine`, kiểm tra path-jail, chặn tệp nhạy cảm và tự che secret) — rút gọn mạnh số lượt khứ hồi khi AI khảo sát codebase.
-  - **Single-Line Compact Call Format (~65% ít token gọi tool hơn):** Cú pháp gọi tool 1 dòng `{"tool":"repo_read_file","id":1,"args":{"path":"src/a.ts"}}` giữ **tương thích ngược 100%** với chuẩn JSONL 4 dòng cũ (`function_call_start`/`parameter`/`function_call_end`), giảm thời gian sinh token và nhận diện đóng khối chỉ sau **16–25ms**.
-  - **Rust `rg --files` + mtime-Verified LRU Hot File Cache (`HubFastCache`) + HTTP Keep-Alive:** Liệt kê tệp nhanh gấp 5–20 lần nhờ native Rust `ripgrep` (tự động fallback Node BFS), cache tệp nóng kiểm tra `mtimeMs` + `size` (`<1ms` khi đọc lại, tự hủy cache ngay sau mọi lệnh ghi/patch/undo) và HTTP Keep-Alive 60s giảm chi phí bắt tay TCP.
-  - **4 chế độ tốc độ (`Hyper` / `Turbo` / `Balanced` / `Careful`) & `maxReadConcurrency = 10`:** Mặc định **`Hyper`** (`<200ms` overhead, auto-execute ~25ms, coalesced submit ~100ms, settle ~50ms, hỗ trợ **Speculative Early Read Dispatch**), đổi nhanh giữa **`Hyper`**, **`Turbo`**, **`Balanced`** và **`Careful`** trên Sidebar Settings, Popup và Powertools Dashboard.
-- **Đồng bộ phiên bản `v0.9.0` & Giao diện song ngữ EN / VI hoàn chỉnh:**
-  - **Synchronized `v0.9.0` UI:** Phiên bản extension (`manifest.json`), Hub (`mcpHub`), CLI (`ge-hub`), Sidebar, Powertools Dashboard và Popup được đọc động và đồng bộ thống nhất **`v0.9.0`**, hiển thị rõ ràng trạng thái đồng bộ giữa Extension và Hub ngay trên thanh tiêu đề.
-  - **Chuyển ngôn ngữ tức thì `EN | VI` (Live Sync):** Bấm chuyển **`EN | VI`** ngay trên header Sidebar, Settings, Powertools Dashboard hoặc Popup — đồng bộ thời gian thực qua `storage.local['mcp_ui_language']` trên mọi tab mà không cần tải lại trang.
+- **Minimized New-Chat Agent Pool & Bảo toàn nguyên vẹn URL Tenant / Account (v0.10.0):**
+  - **Exact `/home/cid/<cid>` & `/u/<n>/app` URL Preservation:** Mọi tác tử **New Chat** được khởi tạo song song kế thừa chính xác URL tenant **`/home/cid/<cid>`** (trên `business.gemini.google`) và tài khoản **`/u/<n>/app`** (trên `gemini.google.com`) từ phiên hiện tại — hiển thị trực tiếp trong danh sách **`Recent`** của Gemini mà không bị văng về tài khoản mặc định.
+  - **Zero Popup Windows + Optional `autoCloseOnDone`:** Các tác tử chạy gọn trong cửa sổ **Minimized New-Chat Agent Pool** ở chế độ thu nhỏ (hoặc **Collapsed Tab Group**), **không bật cửa sổ popup che màn hình**, hỗ trợ tùy chọn **`autoCloseOnDone`** tự động đóng tab sau khi hoàn tất.
+  - **Crystal-Clear Prompt Routing (`swarm_spawn_workers` vs `browser_parallel_run`):** Tách biệt rạch ròi hướng dẫn định tuyến tool ngay cả khi Hub offline: gọi **`swarm_spawn_workers` + `swarm_wait`** cho mọi tác vụ tạo nhiều tác tử AI **New Chat** độc lập, và chỉ dùng **`browser_parallel_run`** để mở/đọc/tương tác song song các trang web thường.
+- **Extreme Speed Pipeline — Chuỗi tối ưu tốc độ tối đa từ trình duyệt tới `ge-hub` (v0.10.0):**
+  - **Event-Driven `browser_parallel_run`:** Bổ sung tuỳ chọn **`waitUntil: 'none' | 'domcontentloaded'`** và cơ chế **`waitInPage` bằng `MutationObserver`** theo sự kiện thay cho polling mù, giảm tối đa độ trễ chờ tải trang khi chạy đồng thời tới 10 tab.
+  - **Zero-Delay Synchronous ProseMirror Paste Check & MutationObserver Hydration:** Kiểm tra dán nội dung ProseMirror đồng bộ 0ms, kết hợp **`MutationObserver`** nạp tức thì **Model Picker / Editor / Tool hydration** thay cho các vòng chờ cố định.
+  - **Batch Result Insertion & `Hyper` `10ms / 45ms / 25ms` Timings:** Gộp toàn bộ kết quả tool chạy song song vào **1 lần ghi DOM duy nhất (Batch Result Insertion)** và tinh chỉnh preset mặc định **`Hyper`** xuống **`10ms` auto-execute / `45ms` coalesced submit / `25ms` settle**.
+  - **Cached `rg` Lookup + Directory Listing Cache trong `ge-hub`:** Cache đường dẫn binary `rg` theo `PATH` (TTL 5s, tự hủy khi đổi `PATH` và bỏ qua khi có override) cùng **mtime-validated Directory Listing Cache** trong `HubFastCache` (TTL 2000ms, LRU 32 mục, tự hủy ngay trên `repo_write_file` / `repo_patch_file` / `repo_move` / `repo_delete` / `repo_undo_edit` / `vscode_apply_edit` / `stop()`), đưa các lệnh `repo_list_files` lặp lại về **< 0.5ms**.
+- **Chạy nền không bị bóp xung, Composer chống tràn & Parallel Browser (v0.9.0):**
+  - **Overflow-Proof Flex Wrapping & Unthrottled Background Tabs:** Nút **MCP** và **Telemetry Pill** responsive giữ **`+`** và **`🎤`** gọn trong khung composer; Service-Worker `bgTimer` + `mcp-tab-bg-keepalive` + Web Locks + chèn ProseMirror/Quill an toàn nền giúp tab ẩn không bị Chrome/Edge bóp xuống 1000ms.
+  - **Zero-Focus Parallel Browser Control (12 Browser Tools):** Cửa sổ nền `focused: false`, chụp ảnh tab nền qua **CDP `Page.captureScreenshot`**, Per-Tab Mutex + Cross-Tab Parallel + Keyed Resource Barrier và `browser_parallel_run` (tối đa 10 tab).
+- **Hyper Speed Engine & 40 Built-in Hub Tools (v0.8.0 – v0.10.0):**
+  - **Tool #40 `repo_read_files` (`READ`) & Single-Line Compact Call Format (~65% ít token gọi tool hơn):** Đọc song song tới **20 tệp** (10 luồng đồng thời, cắt dòng, path-jail, che secret); cú pháp gọi tool 1 dòng tương thích ngược 100% với JSONL 4 dòng cũ.
+  - **Rust `rg --files` + mtime-Verified LRU `HubFastCache` (File + Dir List) + HTTP Keep-Alive:** Liệt kê tệp siêu nhanh qua cached `rg` (fallback Node BFS), đọc lại file nóng `<1ms` và liệt kê thư mục lặp lại `<0.5ms`.
+  - **4 chế độ tốc độ (`Hyper` / `Turbo` / `Balanced` / `Careful`) & `maxReadConcurrency = 10`:** Mặc định **`Hyper`** (`10ms/45ms/25ms` với **Speculative Early Read Dispatch** & **Batch Result Insertion**), chuyển nhanh trên Sidebar Settings, Popup và Powertools Dashboard.
+- **Đồng bộ phiên bản `v0.10.0` & Giao diện song ngữ EN / VI hoàn chỉnh:**
+  - **Synchronized `v0.10.0` UI:** Phiên bản extension (`manifest.json`), Hub (`mcpHub`), CLI (`ge-hub`), Sidebar, Powertools Dashboard và Popup đồng bộ thống nhất **`v0.10.0`** và đọc động trực tiếp từ manifest.
+  - **Chuyển ngôn ngữ tức thì `EN | VI` (Live Sync):** Bấm chuyển **`EN | VI`** ngay trên header Sidebar, Settings, Powertools Dashboard hoặc Popup — đồng bộ thời gian thực qua `storage.local['mcp_ui_language']` không cần tải lại trang.
 - **Hỗ trợ song song Dual-Site (`gemini.google.com` + `business.gemini.google`) & Pro Chat Layout Optimizer:**
   - **Dual-Site Full Enterprise Parity:** Extension hoạt động mượt mà trên cả **Gemini Web (`gemini.google.com`)** lẫn **Gemini Enterprise (`business.gemini.google`)** với đầy đủ **First-Turn MCP Auto-Inject**, **Telemetry & Layout Pill**, **New-Chat Multi-Agent Runner**, nút mở nhanh 2 trang trong Popup và tuỳ chọn trang đích + model trên **Quick Parallel Fan-out**.
   - **Pro Chat Layout Optimizer (CSS-only an toàn cho Angular & Lit ShadowRoots):** Nới rộng cột hội thoại và thanh nhập liệu từ ~760px lên **`Pro Wide (1120px)`** (mặc định), **`Ultra Wide (1440px)`** hoặc trở về **`Native`** ngay lập tức qua `mcp_chat_layout_mode`, tối ưu hiển thị bảng nhiều cột, khối code và thẻ diff trên cả sáng lẫn tối.
@@ -102,5 +103,5 @@ curl -fsSL https://raw.githubusercontent.com/kuratajr/gemini-enterprise-ide/main
 
 ## 5. Mẹo cho IT / Team Lead (Triển khai đa nền tảng cho cả công ty)
 
-- Đẩy `browser-extension/` lên **Edge Add-ons Store** / **Chrome Web Store** (*Private*) hoặc phân phối `SupperAssistantGE-firefox-v0.9.0.xpi` qua Firefox Enterprise Policy (`ExtensionSettings`) và Chromium `ExtensionInstallForcelist`.
-- Mỗi dev chỉ cần cài 1 file **`gemini-enterprise-ide-0.9.0.vsix`** (nếu dùng VS Code) hoặc 1 file **`ge-hub-v0.9.0.mjs`** (nếu dùng Vim/Neovim/JetBrains/Zed trên Windows/macOS/Linux)!
+- Đẩy `browser-extension/` lên **Edge Add-ons Store** / **Chrome Web Store** (*Private*) hoặc phân phối `SupperAssistantGE-firefox-v0.10.0.xpi` qua Firefox Enterprise Policy (`ExtensionSettings`) và Chromium `ExtensionInstallForcelist`.
+- Mỗi dev chỉ cần cài 1 file **`gemini-enterprise-ide-0.10.0.vsix`** (nếu dùng VS Code) hoặc 1 file **`ge-hub-v0.10.0.mjs`** (nếu dùng Vim/Neovim/JetBrains/Zed trên Windows/macOS/Linux)!

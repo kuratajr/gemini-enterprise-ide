@@ -348,10 +348,16 @@ const ACT_TOOLS: BrowserTool[] = [
   ),
   defineTool(
     'browser_parallel_run',
-    'Execute 1 to 10 browser tasks IN PARALLEL across background tabs without stealing focus from the user\'s active window. Each task opens its URL in the dedicated background Agent Browser window (or targets an existing tabId), runs optional interaction actions concurrently with sibling tasks, optionally extracts readable content (readAfter), optionally captures a zero-focus background screenshot (screenshotAfter), and optionally closes its tab (closeAfter). Operations on different tabs execute concurrently; operations targeting the same tabId serialize safely.',
+    'Execute 1 to 10 browser tasks IN PARALLEL across background tabs without stealing focus from the user\'s active window. Each task opens its URL in the dedicated minimized background Agent Browser window (or targets an existing tabId), runs optional interaction actions concurrently with sibling tasks, optionally extracts readable content (readAfter), optionally captures a zero-focus background screenshot (screenshotAfter), and optionally closes its tab (closeAfter). Optional waitUntil ("none" | "domcontentloaded" | "complete") controls load waiting per task or as a top-level default (smart default: "none" for open-only tasks, "domcontentloaded" for actions/readAfter, "complete" capped at 6000ms for screenshotAfter). Operations on different tabs execute concurrently; operations targeting the same tabId serialize safely.',
     {
       type: 'object',
       properties: {
+        waitUntil: {
+          type: 'string',
+          enum: ['none', 'domcontentloaded', 'complete'],
+          description:
+            "Optional default load readiness policy ('none' | 'domcontentloaded' | 'complete') for tasks that do not specify their own waitUntil.",
+        },
         tasks: {
           type: 'array',
           minItems: 1,
@@ -365,6 +371,12 @@ const ACT_TOOLS: BrowserTool[] = [
               url: {
                 type: 'string',
                 description: 'Optional http(s) URL to open in a background Agent Browser tab (or navigate tabId to).',
+              },
+              waitUntil: {
+                type: 'string',
+                enum: ['none', 'domcontentloaded', 'complete'],
+                description:
+                  "Load readiness policy for this task: 'none' (immediate after tab create/navigate), 'domcontentloaded' (DOM interactive), or 'complete' (full load, capped at 6000ms).",
               },
               actions: {
                 type: 'array',
@@ -638,28 +650,54 @@ async function markTabNonDiscardable(tabId: number | undefined): Promise<void> {
 }
 
 /**
+ * Creates the dedicated non-intrusive Agent Browser window minimized so it never
+ * pops up visibly behind the user. Note: Chrome/Edge reject passing both
+ * `focused: false` AND `state: 'minimized'` in some versions, so we pass
+ * `{ state: 'minimized', type: 'normal' }` first and catch-fallback cleanly to
+ * `{ focused: false, type: 'normal' }`.
+ */
+async function createAgentBrowserWindow(
+  url?: string,
+): Promise<{ id?: number; tabs?: BrowserTabLike[] } | undefined> {
+  const api = getApi();
+  if (typeof api?.windows?.create !== 'function') return undefined;
+
+  const minimizedOpts: Record<string, unknown> = {
+    state: 'minimized',
+    type: 'normal',
+  };
+  if (url) {
+    minimizedOpts.url = url;
+  }
+
+  try {
+    return (await api.windows.create(minimizedOpts)) as { id?: number; tabs?: BrowserTabLike[] } | undefined;
+  } catch (err) {
+    logger.debug(
+      '[BrowserTools] windows.create({ state: "minimized" }) rejected; falling back to unfocused normal window:',
+      err,
+    );
+    const fallbackOpts: Record<string, unknown> = {
+      focused: false,
+      type: 'normal',
+    };
+    if (url) {
+      fallbackOpts.url = url;
+    }
+    return (await api.windows.create(fallbackOpts)) as { id?: number; tabs?: BrowserTabLike[] } | undefined;
+  }
+}
+
+/**
  * Ensures a single dedicated non-intrusive background Agent Browser window exists
- * (`focused: false`, `type: 'normal'`) and returns its `windowId`.
+ * (`state: 'minimized'`, fallback `focused: false`, `type: 'normal'`) and returns its `windowId`.
  */
 export async function ensureAgentBrowserWindowId(initialUrl?: string): Promise<number | null> {
   return withAgentWindowLock(async () => {
     const existing = await getExistingAgentBrowserWindowId();
     if (existing != null) return existing;
 
-    const api = getApi();
-    if (typeof api?.windows?.create !== 'function') return null;
-
-    const createOpts: Record<string, unknown> = {
-      focused: false,
-      type: 'normal',
-    };
-    if (initialUrl) {
-      createOpts.url = initialUrl;
-    }
-
-    const created = (await api.windows.create(createOpts)) as
-      | { id?: number; tabs?: BrowserTabLike[] }
-      | undefined;
+    const created = await createAgentBrowserWindow(initialUrl);
     const winId = typeof created?.id === 'number' ? created.id : null;
     if (winId != null) {
       agentBrowserWindowId = winId;
@@ -673,10 +711,10 @@ export async function ensureAgentBrowserWindowId(initialUrl?: string): Promise<n
 }
 
 /**
- * Opens `url` inside our single dedicated background Agent Browser window
- * (`focused: false`, `active: false`, `autoDiscardable: false`), creating the
- * window on first open so parallel calls never create duplicate windows or
- * steal focus from the user's active browser window.
+ * Opens `url` inside our single dedicated minimized background Agent Browser window
+ * (`state: 'minimized'` with `focused: false` fallback, `active: false`, `autoDiscardable: false`),
+ * creating the window on first open so parallel calls never create duplicate windows,
+ * never pop up visibly on screen, and never steal focus from the user's active browser window.
  */
 async function createAgentBackgroundTab(url: string): Promise<{ tab: BrowserTabLike; inAgentWindow: boolean }> {
   return withAgentWindowLock(async () => {
@@ -700,11 +738,7 @@ async function createAgentBackgroundTab(url: string): Promise<{ tab: BrowserTabL
     }
 
     if (typeof api?.windows?.create === 'function') {
-      const created = (await api.windows.create({
-        url,
-        focused: false,
-        type: 'normal',
-      })) as { id?: number; tabs?: BrowserTabLike[] } | undefined;
+      const created = await createAgentBrowserWindow(url);
       const winId = typeof created?.id === 'number' ? created.id : null;
       if (winId != null) {
         agentBrowserWindowId = winId;
@@ -960,27 +994,520 @@ function resolvePointerTargetInPage(
   return { ok: true, note: 'resolved', beforeUrl, x, y, rect, label };
 }
 
-/** Wait until a tab finishes loading (or timeout). */
-async function waitForComplete(tabId: number, timeoutMs = 10000): Promise<BrowserTabLike> {
-  const api = getApi();
-  const start = Date.now();
-  let tab = (await api.tabs.get(tabId)) as BrowserTabLike;
-  while (
-    Date.now() - start < timeoutMs &&
-    (tab.status !== 'complete' ||
-      tab.discarded ||
-      (Boolean(tab.pendingUrl) && (!tab.url || tab.url === 'about:blank')))
-  ) {
-    await new Promise(r => setTimeout(r, 200));
-    tab = (await api.tabs.get(tabId)) as BrowserTabLike;
+export type TabWaitUntil = 'none' | 'domcontentloaded' | 'complete';
+
+function parseWaitUntil(value: unknown): TabWaitUntil | undefined {
+  if (value === 'none' || value === 'domcontentloaded' || value === 'complete') {
+    return value;
   }
-  return tab;
+  return undefined;
+}
+
+function isTabLoadComplete(tab: BrowserTabLike | undefined): boolean {
+  if (!tab) return false;
+  if (tab.status !== 'complete') return false;
+  if (tab.discarded) return false;
+  if (Boolean(tab.pendingUrl) && (!tab.url || tab.url === 'about:blank')) return false;
+  return true;
+}
+
+function isHttpLikeUrl(url: string | undefined): boolean {
+  return typeof url === 'string' && /^https?:\/\//i.test(url);
+}
+
+/**
+ * Self-contained in-page probe injected via `scripting.executeScript({ func })`.
+ * Resolves immediately when `document.readyState` is `'interactive'` or `'complete'`,
+ * or listens for `DOMContentLoaded` / `readystatechange` up to `maxWaitMs`.
+ * MUST have zero imports, zero module-scope closures, and zero `.innerHTML`.
+ */
+function waitForDomReadyInPage(
+  maxWaitMs: number,
+): Promise<{ ready: boolean; readyState: string; href: string }> {
+  const isReady = () => {
+    const rs = document.readyState;
+    return rs === 'interactive' || rs === 'complete';
+  };
+  if (isReady()) {
+    return Promise.resolve({ ready: true, readyState: document.readyState, href: location.href });
+  }
+  return new Promise(resolve => {
+    let settled = false;
+    const cleanup = () => {
+      document.removeEventListener('DOMContentLoaded', onReady);
+      document.removeEventListener('readystatechange', onReady);
+      clearTimeout(timer);
+    };
+    const finish = (ready: boolean) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve({ ready, readyState: document.readyState || '', href: location.href });
+    };
+    const onReady = () => {
+      if (isReady()) finish(true);
+    };
+    const budget = Math.min(Math.max(maxWaitMs || 3000, 100), 10000);
+    const timer = setTimeout(() => finish(isReady()), budget);
+    document.addEventListener('DOMContentLoaded', onReady, { once: true });
+    document.addEventListener('readystatechange', onReady);
+    if (isReady()) finish(true);
+  });
+}
+
+/**
+ * Wait until a tab finishes loading (or timeout) using an event-driven
+ * `tabs.onUpdated` listener with `tabs.onRemoved` cleanup and a single
+ * post-subscribe fallback check (0ms polling jitter).
+ */
+export async function waitForComplete(tabId: number, timeoutMs = 10000): Promise<BrowserTabLike> {
+  const api = getApi();
+  const initialTab = (await api.tabs.get(tabId)) as BrowserTabLike;
+  if (isTabLoadComplete(initialTab) || timeoutMs <= 0) {
+    return initialTab;
+  }
+
+  if (typeof api?.tabs?.onUpdated?.addListener !== 'function') {
+    const start = Date.now();
+    let tab = initialTab;
+    while (Date.now() - start < timeoutMs && !isTabLoadComplete(tab)) {
+      await sleep(100);
+      tab = (await api.tabs.get(tabId)) as BrowserTabLike;
+    }
+    return tab;
+  }
+
+  return await new Promise<BrowserTabLike>(resolve => {
+    let settled = false;
+    let latestTab: BrowserTabLike = initialTab;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const hasOnRemoved = typeof api?.tabs?.onRemoved?.addListener === 'function';
+
+    const cleanup = () => {
+      if (timer != null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      try {
+        api.tabs.onUpdated.removeListener(onUpdated);
+      } catch {
+        // Ignore listener removal failures.
+      }
+      if (hasOnRemoved) {
+        try {
+          api.tabs.onRemoved.removeListener(onRemoved);
+        } catch {
+          // Ignore listener removal failures.
+        }
+      }
+    };
+
+    const finish = (tab: BrowserTabLike) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(tab);
+    };
+
+    const onUpdated = (
+      updatedTabId: number,
+      changeInfo: { status?: string; url?: string } | undefined,
+      updatedTab: BrowserTabLike | undefined,
+    ) => {
+      if (settled || updatedTabId !== tabId) return;
+      if (updatedTab) {
+        latestTab = updatedTab;
+        if (isTabLoadComplete(updatedTab)) {
+          finish(updatedTab);
+          return;
+        }
+      }
+      if (changeInfo?.status === 'complete') {
+        void Promise.resolve(api.tabs.get(tabId))
+          .then((fresh: BrowserTabLike) => {
+            if (fresh) latestTab = fresh;
+            if (isTabLoadComplete(fresh)) {
+              finish(fresh);
+            }
+          })
+          .catch(() => {
+            finish(latestTab);
+          });
+      }
+    };
+
+    const onRemoved = (removedTabId: number) => {
+      if (settled || removedTabId !== tabId) return;
+      finish(latestTab);
+    };
+
+    api.tabs.onUpdated.addListener(onUpdated);
+    if (hasOnRemoved) {
+      api.tabs.onRemoved.addListener(onRemoved);
+    }
+
+    timer = setTimeout(() => {
+      if (settled) return;
+      void Promise.resolve(api.tabs.get(tabId))
+        .then((fresh: BrowserTabLike) => finish(fresh || latestTab))
+        .catch(() => finish(latestTab));
+    }, timeoutMs);
+
+    // Single post-subscribe fallback check closes the race between initial get() and addListener().
+    void Promise.resolve(api.tabs.get(tabId))
+      .then((fresh: BrowserTabLike) => {
+        if (settled) return;
+        if (fresh) latestTab = fresh;
+        if (isTabLoadComplete(fresh)) {
+          finish(fresh);
+        }
+      })
+      .catch(() => {
+        finish(latestTab);
+      });
+  });
+}
+
+/**
+ * Wait until a tab is either `status === 'complete'` OR (for heavy sites/SPAs like YouTube)
+ * its committed document reaches `document.readyState === 'interactive' || 'complete'` via
+ * a lightweight `scripting.executeScript` probe.
+ */
+export async function waitForDomInteractive(
+  tabId: number,
+  timeoutMs = 4000,
+  opts?: { ignoreHref?: string; denylist?: string[] },
+): Promise<BrowserTabLike> {
+  const api = getApi();
+  const ignoreHref = opts?.ignoreHref;
+  const denylist = opts?.denylist;
+  const startedAt = Date.now();
+  const initialTab = (await api.tabs.get(tabId)) as BrowserTabLike;
+
+  const isTargetComplete = (tab: BrowserTabLike | undefined): boolean =>
+    isTabLoadComplete(tab) && (!ignoreHref || tab?.url !== ignoreHref);
+
+  if (isTargetComplete(initialTab) || timeoutMs <= 0) {
+    return initialTab;
+  }
+
+  const canScript = typeof api?.scripting?.executeScript === 'function';
+  const isDeniedCommitted = (tab: BrowserTabLike | undefined): boolean => {
+    if (!denylist || !tab || tab.pendingUrl || !isHttpLikeUrl(tab.url)) return false;
+    if (ignoreHref && tab.url === ignoreHref) return false;
+    return tabExclusionReason(tab, denylist) !== null;
+  };
+  const canProbeTab = (tab: BrowserTabLike | undefined): boolean => {
+    if (!canScript || !tab || tab.discarded) return false;
+    if (tab.pendingUrl) return false;
+    if (!isHttpLikeUrl(tab.url)) return false;
+    if (ignoreHref && tab.url === ignoreHref) return false;
+    if (denylist && tabExclusionReason(tab, denylist) !== null) return false;
+    return true;
+  };
+
+  if (isDeniedCommitted(initialTab)) {
+    return initialTab;
+  }
+
+  if (typeof api?.tabs?.onUpdated?.addListener !== 'function') {
+    if (canProbeTab(initialTab)) {
+      try {
+        const [inj] = await api.scripting.executeScript({
+          target: { tabId },
+          func: waitForDomReadyInPage,
+          args: [timeoutMs],
+        });
+        const res = inj?.result as { ready?: boolean; href?: string } | undefined;
+        if (res?.ready && isHttpLikeUrl(res.href) && (!ignoreHref || res.href !== ignoreHref)) {
+          return (await api.tabs.get(tabId)) as BrowserTabLike;
+        }
+      } catch {
+        // Fall through to waitForComplete.
+      }
+    }
+    const left = Math.max(0, timeoutMs - (Date.now() - startedAt));
+    return waitForComplete(tabId, left);
+  }
+
+  return await new Promise<BrowserTabLike>(resolve => {
+    let settled = false;
+    let latestTab: BrowserTabLike = initialTab;
+    let probeInFlight = false;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
+    const hasOnRemoved = typeof api?.tabs?.onRemoved?.addListener === 'function';
+
+    const cleanup = () => {
+      if (retryTimer != null) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      if (deadlineTimer != null) {
+        clearTimeout(deadlineTimer);
+        deadlineTimer = null;
+      }
+      try {
+        api.tabs.onUpdated.removeListener(onUpdated);
+      } catch {
+        // Ignore listener removal failures.
+      }
+      if (hasOnRemoved) {
+        try {
+          api.tabs.onRemoved.removeListener(onRemoved);
+        } catch {
+          // Ignore listener removal failures.
+        }
+      }
+    };
+
+    const finish = (tab: BrowserTabLike) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(tab);
+    };
+
+    const triggerProbe = (candidateTab: BrowserTabLike) => {
+      if (settled || probeInFlight) return;
+      if (isDeniedCommitted(candidateTab)) {
+        finish(candidateTab);
+        return;
+      }
+      if (!canProbeTab(candidateTab)) return;
+      const leftMs = timeoutMs - (Date.now() - startedAt);
+      if (leftMs <= 30) return;
+
+      probeInFlight = true;
+      void Promise.resolve(
+        api.scripting.executeScript({
+          target: { tabId },
+          func: waitForDomReadyInPage,
+          args: [leftMs],
+        }),
+      )
+        .then(async (injections: Array<{ result?: unknown }> | undefined) => {
+          probeInFlight = false;
+          if (settled) return;
+          const res = injections?.[0]?.result as { ready?: boolean; readyState?: string; href?: string } | undefined;
+          if (res?.ready && isHttpLikeUrl(res.href) && (!ignoreHref || res.href !== ignoreHref)) {
+            try {
+              const fresh = (await api.tabs.get(tabId)) as BrowserTabLike;
+              finish(fresh || latestTab);
+            } catch {
+              finish(latestTab);
+            }
+          }
+        })
+        .catch(() => {
+          probeInFlight = false;
+          if (settled) return;
+          if (retryTimer == null && timeoutMs - (Date.now() - startedAt) > 150) {
+            retryTimer = setTimeout(() => {
+              retryTimer = null;
+              if (settled) return;
+              void Promise.resolve(api.tabs.get(tabId))
+                .then((fresh: BrowserTabLike) => {
+                  if (settled || !fresh) return;
+                  latestTab = fresh;
+                  if (isTargetComplete(fresh) || isDeniedCommitted(fresh)) {
+                    finish(fresh);
+                    return;
+                  }
+                  triggerProbe(fresh);
+                })
+                .catch(() => {
+                  finish(latestTab);
+                });
+            }, 120);
+          }
+        });
+    };
+
+    const onUpdated = (
+      updatedTabId: number,
+      changeInfo: { status?: string; url?: string } | undefined,
+      updatedTab: BrowserTabLike | undefined,
+    ) => {
+      if (settled || updatedTabId !== tabId) return;
+      if (updatedTab) {
+        latestTab = updatedTab;
+        if (isTargetComplete(updatedTab) || isDeniedCommitted(updatedTab)) {
+          finish(updatedTab);
+          return;
+        }
+        triggerProbe(updatedTab);
+      } else if (changeInfo?.status === 'complete' || changeInfo?.url) {
+        void Promise.resolve(api.tabs.get(tabId))
+          .then((fresh: BrowserTabLike) => {
+            if (settled || !fresh) return;
+            latestTab = fresh;
+            if (isTargetComplete(fresh) || isDeniedCommitted(fresh)) {
+              finish(fresh);
+              return;
+            }
+            triggerProbe(fresh);
+          })
+          .catch(() => {
+            finish(latestTab);
+          });
+      }
+    };
+
+    const onRemoved = (removedTabId: number) => {
+      if (settled || removedTabId !== tabId) return;
+      finish(latestTab);
+    };
+
+    api.tabs.onUpdated.addListener(onUpdated);
+    if (hasOnRemoved) {
+      api.tabs.onRemoved.addListener(onRemoved);
+    }
+
+    deadlineTimer = setTimeout(() => {
+      if (settled) return;
+      void Promise.resolve(api.tabs.get(tabId))
+        .then((fresh: BrowserTabLike) => finish(fresh || latestTab))
+        .catch(() => finish(latestTab));
+    }, timeoutMs);
+
+    // Kick off probe right away if navigation already committed, plus single post-subscribe check.
+    triggerProbe(initialTab);
+    void Promise.resolve(api.tabs.get(tabId))
+      .then((fresh: BrowserTabLike) => {
+        if (settled || !fresh) return;
+        latestTab = fresh;
+        if (isTargetComplete(fresh) || isDeniedCommitted(fresh)) {
+          finish(fresh);
+          return;
+        }
+        triggerProbe(fresh);
+      })
+      .catch(() => {
+        finish(latestTab);
+      });
+  });
+}
+
+/** Unified event-driven tab readiness helper supporting 'none' | 'domcontentloaded' | 'complete'. */
+export async function waitForTabReady(
+  tabId: number,
+  waitUntil: TabWaitUntil,
+  timeoutMs?: number,
+  opts?: { ignoreHref?: string; denylist?: string[] },
+): Promise<BrowserTabLike> {
+  const api = getApi();
+  if (waitUntil === 'none') {
+    return (await api.tabs.get(tabId)) as BrowserTabLike;
+  }
+  if (waitUntil === 'domcontentloaded') {
+    return waitForDomInteractive(tabId, timeoutMs ?? 4000, opts);
+  }
+  return waitForComplete(tabId, timeoutMs ?? 6000);
+}
+
+/** Event-driven wait for a newly initiated `tabs.update({ url })` navigation to start (status='loading' or URL change). */
+async function waitForNavigationStart(
+  tabId: number,
+  prevUrl: string,
+  timeoutMs = 400,
+): Promise<BrowserTabLike> {
+  const api = getApi();
+  const started = (t: BrowserTabLike | undefined) =>
+    Boolean(t && (t.status === 'loading' || t.pendingUrl || (t.url && t.url !== prevUrl)));
+
+  const initialTab = (await api.tabs.get(tabId)) as BrowserTabLike;
+  if (started(initialTab) || timeoutMs <= 0) return initialTab;
+
+  if (typeof api?.tabs?.onUpdated?.addListener !== 'function') {
+    const deadline = Date.now() + timeoutMs;
+    let tab = initialTab;
+    while (Date.now() < deadline && !started(tab)) {
+      await sleep(50);
+      tab = (await api.tabs.get(tabId)) as BrowserTabLike;
+    }
+    return tab;
+  }
+
+  return await new Promise<BrowserTabLike>(resolve => {
+    let settled = false;
+    let latestTab: BrowserTabLike = initialTab;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const hasOnRemoved = typeof api?.tabs?.onRemoved?.addListener === 'function';
+
+    const cleanup = () => {
+      if (timer != null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      try {
+        api.tabs.onUpdated.removeListener(onUpdated);
+      } catch {
+        /* ignore */
+      }
+      if (hasOnRemoved) {
+        try {
+          api.tabs.onRemoved.removeListener(onRemoved);
+        } catch {
+          /* ignore */
+        }
+      }
+    };
+
+    const finish = (tab: BrowserTabLike) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(tab);
+    };
+
+    const onUpdated = (
+      updatedTabId: number,
+      changeInfo: { status?: string; url?: string } | undefined,
+      updatedTab: BrowserTabLike | undefined,
+    ) => {
+      if (settled || updatedTabId !== tabId) return;
+      if (updatedTab) {
+        latestTab = updatedTab;
+        if (started(updatedTab)) {
+          finish(updatedTab);
+          return;
+        }
+      }
+      if (changeInfo?.status === 'loading' || (changeInfo?.url && changeInfo.url !== prevUrl)) {
+        void Promise.resolve(api.tabs.get(tabId))
+          .then((fresh: BrowserTabLike) => finish(fresh || latestTab))
+          .catch(() => finish(latestTab));
+      }
+    };
+
+    const onRemoved = (removedTabId: number) => {
+      if (settled || removedTabId !== tabId) return;
+      finish(latestTab);
+    };
+
+    api.tabs.onUpdated.addListener(onUpdated);
+    if (hasOnRemoved) api.tabs.onRemoved.addListener(onRemoved);
+    timer = setTimeout(() => {
+      void Promise.resolve(api.tabs.get(tabId))
+        .then((fresh: BrowserTabLike) => finish(fresh || latestTab))
+        .catch(() => finish(latestTab));
+    }, timeoutMs);
+
+    void Promise.resolve(api.tabs.get(tabId))
+      .then((fresh: BrowserTabLike) => {
+        if (settled || !fresh) return;
+        latestTab = fresh;
+        if (started(fresh)) finish(fresh);
+      })
+      .catch(() => finish(latestTab));
+  });
 }
 
 /**
  * Wait for a condition on a tab. Shared by browser_wait and the interact_tab
- * batch loop. ms = sleep, load = tab status, url_substring = SW poll of tab.url,
- * selector/text = in-page poll via waitInPage.
+ * batch loop. ms = sleep, load = event-driven tab status, url_substring = event-driven
+ * tabs.onUpdated URL match, selector/text = in-page MutationObserver via waitInPage.
  */
 async function runWait(
   tabId: number,
@@ -998,15 +1525,84 @@ async function runWait(
     return { note: `wait load: status ${t.status}`, matched: true };
   }
   if (kind === 'url_substring') {
+    const matchesUrl = (t: BrowserTabLike | undefined) => Boolean(t?.url && t.url.indexOf(arg) >= 0);
+    const cur = (await api.tabs.get(tabId)) as BrowserTabLike;
+    if (matchesUrl(cur)) {
+      return { note: 'wait url_substring: matched', matched: true };
+    }
+    if (typeof api?.tabs?.onUpdated?.addListener === 'function') {
+      const matched = await new Promise<boolean>(resolve => {
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const hasOnRemoved = typeof api?.tabs?.onRemoved?.addListener === 'function';
+
+        const cleanup = () => {
+          if (timer != null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          try {
+            api.tabs.onUpdated.removeListener(onUpdated);
+          } catch {
+            /* ignore */
+          }
+          if (hasOnRemoved) {
+            try {
+              api.tabs.onRemoved.removeListener(onRemoved);
+            } catch {
+              /* ignore */
+            }
+          }
+        };
+
+        const finish = (ok: boolean) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(ok);
+        };
+
+        const onUpdated = (
+          updatedTabId: number,
+          changeInfo: { url?: string } | undefined,
+          updatedTab: BrowserTabLike | undefined,
+        ) => {
+          if (settled || updatedTabId !== tabId) return;
+          if ((changeInfo?.url && changeInfo.url.indexOf(arg) >= 0) || matchesUrl(updatedTab)) {
+            finish(true);
+          }
+        };
+
+        const onRemoved = (removedTabId: number) => {
+          if (settled || removedTabId !== tabId) return;
+          finish(false);
+        };
+
+        api.tabs.onUpdated.addListener(onUpdated);
+        if (hasOnRemoved) api.tabs.onRemoved.addListener(onRemoved);
+        timer = setTimeout(() => {
+          void Promise.resolve(api.tabs.get(tabId))
+            .then((fresh: BrowserTabLike) => finish(matchesUrl(fresh)))
+            .catch(() => finish(false));
+        }, timeout);
+
+        void Promise.resolve(api.tabs.get(tabId))
+          .then((fresh: BrowserTabLike) => {
+            if (!settled && matchesUrl(fresh)) finish(true);
+          })
+          .catch(() => finish(false));
+      });
+      return { note: `wait url_substring: ${matched ? 'matched' : 'timeout'}`, matched };
+    }
     const deadline = Date.now() + timeout;
     let matched = false;
     while (Date.now() < deadline) {
-      const cur = (await api.tabs.get(tabId)) as BrowserTabLike;
-      if ((cur.url || '').indexOf(arg) >= 0) {
+      const next = (await api.tabs.get(tabId)) as BrowserTabLike;
+      if (matchesUrl(next)) {
         matched = true;
         break;
       }
-      await sleep(150);
+      await sleep(120);
     }
     return { note: `wait url_substring: ${matched ? 'matched' : 'timeout'}`, matched };
   }
@@ -1107,7 +1703,7 @@ export type ReadTabResult =
 
 async function readTabRawUnlocked(
   tabId: number,
-  opts?: { mode?: 'article' | 'full_text'; maxChars?: number; includeLinks?: boolean },
+  opts?: { mode?: 'article' | 'full_text'; maxChars?: number; includeLinks?: boolean; waitUntil?: TabWaitUntil },
 ): Promise<ReadTabResult> {
   if (!Number.isFinite(tabId)) return { ok: false, error: 'A numeric tabId is required.' };
   if (!(await hasAllUrls())) return { ok: false, error: NEED_PERMISSION_MSG, needsPermission: true };
@@ -1118,11 +1714,19 @@ async function readTabRawUnlocked(
   const reason = tabExclusionReason(tab, settings.domainDenylist);
   if (reason) return { ok: false, error: reason };
 
+  const loadWaitMode: TabWaitUntil = opts?.waitUntil ?? 'complete';
   if (tab.discarded) {
     await api.tabs.reload(tabId);
-    tab = await waitForComplete(tabId);
-  } else if (tab.status !== 'complete') {
-    tab = await waitForComplete(tabId);
+    tab = await waitForTabReady(tabId, loadWaitMode === 'none' ? 'domcontentloaded' : loadWaitMode, undefined, {
+      denylist: settings.domainDenylist,
+    });
+  } else if (tab.status !== 'complete' && loadWaitMode !== 'none') {
+    tab = await waitForTabReady(
+      tabId,
+      loadWaitMode,
+      loadWaitMode === 'domcontentloaded' ? 4000 : 10000,
+      { denylist: settings.domainDenylist },
+    );
   }
 
   const mode = opts?.mode === 'full_text' || opts?.mode === 'article' ? opts.mode : settings.captureMode;
@@ -1412,7 +2016,7 @@ async function interactTabUnlocked(
           results.push(
             `step ${i + 1} ${action}: ${action}${targetDesc} (CDP trusted)${urlChanged ? ' (url changed)' : ''}`,
           );
-          if (urlChanged) await waitForComplete(tabId, 4000);
+          if (urlChanged) await waitForDomInteractive(tabId, 4000, { denylist });
           continue;
         }
 
@@ -1438,8 +2042,8 @@ async function interactTabUnlocked(
     }
     const stepLine = `step ${i + 1} ${action}: ${r.note}${r.value != null ? ' => ' + r.value : ''}${r.urlChanged ? ' (url changed)' : ''}`;
     results.push(stepLine);
-    // A click/Enter may navigate — settle before the next step so re-injection hits the new context.
-    if (r.urlChanged) await waitForComplete(tabId, 4000);
+    // A click/Enter may navigate — settle DOM before the next step so re-injection hits the new context.
+    if (r.urlChanged) await waitForDomInteractive(tabId, 4000, { denylist });
     if (!r.ok) {
       allSucceeded = false;
       failureNote = stepLine;
@@ -1709,7 +2313,7 @@ async function screenshotTabUnlocked(
   initialTab: BrowserTabLike | undefined,
   args: Record<string, unknown>,
   denylist: string[],
-  opts?: { forceNonIntrusive?: boolean },
+  opts?: { forceNonIntrusive?: boolean; skipLoadWait?: boolean; loadTimeoutMs?: number },
 ): Promise<ScreenshotOutcome> {
   const api = getApi();
   let tab = initialTab ?? ((await api.tabs.get(tabId)) as BrowserTabLike);
@@ -1720,11 +2324,12 @@ async function screenshotTabUnlocked(
 
   if (tab.windowId == null) return { ok: false, error: 'Unable to determine browser window for that tab.' };
 
+  const loadTimeoutMs = opts?.loadTimeoutMs ?? 5000;
   if (tab.discarded) {
     await api.tabs.reload(tabId);
-    tab = await waitForComplete(tabId);
-  } else if (tab.status !== 'complete') {
-    tab = await waitForComplete(tabId, 5000);
+    tab = await waitForComplete(tabId, loadTimeoutMs);
+  } else if (!opts?.skipLoadWait && tab.status !== 'complete') {
+    tab = await waitForComplete(tabId, loadTimeoutMs);
   }
 
   const includeCursor = args.includeCursor !== false;
@@ -1906,6 +2511,7 @@ interface ParallelTaskInput {
   name?: unknown;
   tabId?: unknown;
   url?: unknown;
+  waitUntil?: unknown;
   actions?: unknown;
   readAfter?: unknown;
   readMode?: unknown;
@@ -1942,6 +2548,7 @@ async function runSingleParallelTask(
   index: number,
   denylist: string[],
   callerTabId?: number,
+  defaultWaitUntil?: TabWaitUntil,
 ): Promise<ParallelTaskResult> {
   const name = typeof rawTask?.name === 'string' && rawTask.name.trim() ? rawTask.name.trim() : `task-${index + 1}`;
   const hasTabId = rawTask?.tabId != null;
@@ -1955,6 +2562,12 @@ async function runSingleParallelTask(
   const maxChars = parsedMaxChars != null && parsedMaxChars > 0 ? parsedMaxChars : PARALLEL_DEFAULT_MAX_CHARS;
   const screenshotAfter = rawTask?.screenshotAfter === true;
   const closeAfter = rawTask?.closeAfter === true;
+  const taskWaitUntil = parseWaitUntil(rawTask?.waitUntil);
+  const effectiveWaitUntil: TabWaitUntil =
+    taskWaitUntil ??
+    (screenshotAfter
+      ? 'complete'
+      : (defaultWaitUntil ?? (actions.length > 0 || readAfter ? 'domcontentloaded' : 'none')));
 
   if (!hasTabId && !hasUrl) {
     return { ok: false, name, tabId: null, url: '', steps: [], error: 'Task requires either tabId or url.' };
@@ -2016,10 +2629,12 @@ async function runSingleParallelTask(
       let screenshot: ParallelTaskResult['screenshot'] | undefined;
       let closed = false;
       let allowClose = openedNewTab;
+      let prevUrlForNone = '';
 
       try {
         let tab = (await api.tabs.get(activeTabId)) as BrowserTabLike;
         let blockedReason: string | null = null;
+        const waitTimeoutMs = effectiveWaitUntil === 'domcontentloaded' ? 4000 : 6000;
 
         if (!openedNewTab) {
           const preReason = tabExclusionReason(tab, denylist);
@@ -2031,34 +2646,50 @@ async function runSingleParallelTask(
             allowClose = true;
             if (hasUrl) {
               const prevUrl = tab?.url || '';
+              prevUrlForNone = prevUrl;
               await api.tabs.update(activeTabId, { url: rawUrl });
-              if (rawUrl !== prevUrl) {
-                const navStartDeadline = Date.now() + 400;
-                while (Date.now() < navStartDeadline) {
-                  tab = (await api.tabs.get(activeTabId)) as BrowserTabLike;
-                  if (tab.status === 'loading' || (tab.url && tab.url !== prevUrl)) break;
-                  await sleep(50);
+              if (effectiveWaitUntil !== 'none') {
+                if (rawUrl !== prevUrl) {
+                  tab = await waitForNavigationStart(activeTabId, prevUrl, 400);
                 }
+                tab = await waitForTabReady(activeTabId, effectiveWaitUntil, waitTimeoutMs, {
+                  ignoreHref: rawUrl !== prevUrl ? prevUrl : undefined,
+                  denylist,
+                });
               }
-              tab = await waitForComplete(activeTabId, 12000);
             } else if (tab.discarded) {
               await api.tabs.reload(activeTabId);
-              tab = await waitForComplete(activeTabId, 12000);
-            } else if (tab.status !== 'complete') {
-              tab = await waitForComplete(activeTabId, 10000);
+              if (effectiveWaitUntil !== 'none') {
+                tab = await waitForTabReady(activeTabId, effectiveWaitUntil, waitTimeoutMs, { denylist });
+              }
+            } else if (tab.status !== 'complete' && effectiveWaitUntil !== 'none') {
+              tab = await waitForTabReady(activeTabId, effectiveWaitUntil, waitTimeoutMs, { denylist });
             }
           }
-        } else {
-          tab = await waitForComplete(activeTabId, 12000);
+        } else if (effectiveWaitUntil !== 'none') {
+          tab = await waitForTabReady(activeTabId, effectiveWaitUntil, waitTimeoutMs, { denylist });
         }
 
         if (!blockedReason) {
-          finalUrl = tab?.url || rawUrl;
+          const currentTabUrl = tab?.url && tab.url !== 'about:blank' ? tab.url : '';
+          finalUrl =
+            effectiveWaitUntil === 'none' && hasUrl
+              ? !openedNewTab && currentTabUrl === prevUrlForNone
+                ? rawUrl
+                : currentTabUrl || tab?.pendingUrl || rawUrl
+              : currentTabUrl || tab?.pendingUrl || rawUrl;
           finalTitle = tab?.title || undefined;
 
-          blockedReason =
-            tabExclusionReason(tab, denylist) ??
-            (tab?.pendingUrl ? tabExclusionReason({ ...tab, url: tab.pendingUrl }, denylist) : null);
+          if (effectiveWaitUntil === 'none' && hasUrl && (!tab?.url || tab.url === 'about:blank')) {
+            // New tab hasn't committed yet; rawUrl was already validated by validateAllowedHttpUrl().
+            blockedReason = tab?.pendingUrl
+              ? tabExclusionReason({ ...tab, url: tab.pendingUrl }, denylist)
+              : null;
+          } else {
+            blockedReason =
+              tabExclusionReason(tab, denylist) ??
+              (tab?.pendingUrl ? tabExclusionReason({ ...tab, url: tab.pendingUrl }, denylist) : null);
+          }
         }
 
         if (blockedReason) {
@@ -2080,6 +2711,7 @@ async function runSingleParallelTask(
               mode: readMode,
               maxChars,
               includeLinks: true,
+              waitUntil: effectiveWaitUntil,
             });
             if (readRes.ok) {
               content = readRes.content;
@@ -2094,12 +2726,13 @@ async function runSingleParallelTask(
 
           if (screenshotAfter) {
             const shotTab = (await api.tabs.get(activeTabId)) as BrowserTabLike;
+            const alreadyWaitedComplete = actions.length === 0 && effectiveWaitUntil === 'complete';
             const shotRes = await screenshotTabUnlocked(
               activeTabId,
               shotTab,
               { quality: 65, includeCursor: true },
               denylist,
-              { forceNonIntrusive: true },
+              { forceNonIntrusive: true, skipLoadWait: alreadyWaitedComplete, loadTimeoutMs: 6000 },
             );
             if (shotRes.ok) {
               screenshot = {
@@ -2122,7 +2755,13 @@ async function runSingleParallelTask(
 
           try {
             const latestTab = (await api.tabs.get(activeTabId)) as BrowserTabLike;
-            if (latestTab?.url) finalUrl = latestTab.url;
+            if (latestTab?.url && latestTab.url !== 'about:blank') {
+              if (!(effectiveWaitUntil === 'none' && hasUrl && !openedNewTab && latestTab.url === prevUrlForNone)) {
+                finalUrl = latestTab.url;
+              }
+            } else if (latestTab?.pendingUrl) {
+              finalUrl = latestTab.pendingUrl;
+            }
             if (latestTab?.title) finalTitle = latestTab.title;
           } catch {
             // Tab may already have navigated or closed.
@@ -2179,6 +2818,8 @@ async function parallelRun(args: Record<string, unknown>, denylist: string[], ca
     return textResult(`browser_parallel_run accepts at most ${PARALLEL_MAX_TASKS} tasks per call.`);
   }
 
+  const defaultWaitUntil = parseWaitUntil(args.waitUntil);
+
   const needsPageAccess = (rawTasks as ParallelTaskInput[]).some(
     t => (Array.isArray(t?.actions) && t.actions.length > 0) || t?.readAfter === true || t?.screenshotAfter === true,
   );
@@ -2188,7 +2829,9 @@ async function parallelRun(args: Record<string, unknown>, denylist: string[], ca
 
   const startedAt = Date.now();
   const results = await Promise.all(
-    (rawTasks as ParallelTaskInput[]).map((task, idx) => runSingleParallelTask(task, idx, denylist, callerTabId)),
+    (rawTasks as ParallelTaskInput[]).map((task, idx) =>
+      runSingleParallelTask(task, idx, denylist, callerTabId, defaultWaitUntil),
+    ),
   );
   const succeeded = results.filter(r => r.ok).length;
   const failed = results.length - succeeded;

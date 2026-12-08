@@ -17,6 +17,7 @@ import {
 } from '../../services/chatLayoutOptimizer';
 import {
   bgDelay,
+  bgSetTimeout,
   ensureTabBackgroundKeepalive,
   isTabHidden,
   releaseTabBackgroundKeepalive,
@@ -40,13 +41,13 @@ const SUBMIT_READY_TIMEOUT_MS = 4000;
 /** Bound for waiting on Gemini's Stop control to clear when a tool finishes before streaming ends. */
 const STOP_CLEAR_TIMEOUT_MS = 15000;
 /** Re-evaluation cadence while waiting for the composer to settle. */
-const SUBMIT_POLL_INTERVAL_MS = 50;
+const SUBMIT_POLL_INTERVAL_MS = 30;
 
 export const AUTO_INJECT_FIRST_TURN_KEY = 'mcp_auto_inject_first_turn';
 const TELEMETRY_PILL_ID = 'mcp-gemini-telemetry-pill';
 const SWARM_WORKER_BADGE_ID = 'mcp-swarm-worker-badge';
-const SWARM_SETTLE_MS = 600;
-const SWARM_POLL_INTERVAL_MS = 150;
+const SWARM_SETTLE_MS = 300;
+const SWARM_POLL_INTERVAL_MS = 60;
 const SWARM_REPORT_MAX_CHARS = 12000;
 const SWARM_KEEPALIVE_PORT_NAME = 'mcp-swarm-worker-keepalive';
 const SWARM_KEEPALIVE_PING_MS = 20_000;
@@ -148,6 +149,7 @@ export class GeminiAdapter extends BaseAdapterPlugin {
   private swarmWorkerBadge: HTMLElement | null = null;
   private swarmTaskQueue: Promise<void> = Promise.resolve();
   private swarmCancelled: boolean = false;
+  private readonly swarmAbortCallbacks = new Set<() => void>();
   private bgKeepaliveAcquired: boolean = false;
   private bgTaskLockDepth: number = 0;
   private swarmKeepalivePort: {
@@ -650,7 +652,16 @@ export class GeminiAdapter extends BaseAdapterPlugin {
           if (!this.findVisibleStopControl(root)) break;
           const remaining = stopDeadline - Date.now();
           if (remaining <= 0) return this.abortSubmit('Gemini is generating (stop control present)');
-          await bgDelay(Math.min(SUBMIT_POLL_INTERVAL_MS, remaining));
+          await this.waitForConditionOnNodes(
+            [root],
+            () => {
+              if (options?.canProceed && !options.canProceed()) return true;
+              if (this.getComposerChange(preSnapshot)) return true;
+              const freshRoot = this.resolveComposerRoot(preSnapshot.input);
+              return !freshRoot.isConnected || !freshRoot.contains(preSnapshot.input) || !this.findVisibleStopControl(freshRoot);
+            },
+            Math.min(SUBMIT_POLL_INTERVAL_MS, remaining),
+          );
         }
       }
 
@@ -753,7 +764,17 @@ export class GeminiAdapter extends BaseAdapterPlugin {
 
         const remaining = deadline - Date.now();
         if (remaining <= 0) break;
-        await bgDelay(Math.min(SUBMIT_POLL_INTERVAL_MS, remaining));
+        await this.waitForConditionOnNodes(
+          [root],
+          () => {
+            if (options?.canProceed && !options.canProceed()) return true;
+            if (this.getComposerChange(snapshot)) return true;
+            const freshRoot = this.resolveComposerRoot(snapshot.input);
+            if (!freshRoot.isConnected || !freshRoot.contains(snapshot.input)) return true;
+            return !this.findVisibleStopControl(freshRoot) && Boolean(this.findUsableSendControl(freshRoot));
+          },
+          Math.min(SUBMIT_POLL_INTERVAL_MS, remaining),
+        );
       }
 
       return this.abortSubmit(
@@ -2866,7 +2887,16 @@ export class GeminiAdapter extends BaseAdapterPlugin {
           sendBtn = this.findUsableSendControl(root);
           if (sendBtn) break;
         }
-        await this.delay(40);
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        await this.waitForConditionOnNodes(
+          [root],
+          () => {
+            const freshRoot = this.resolveComposerRoot(targetEditor);
+            return !this.findVisibleStopControl(freshRoot) && Boolean(this.findUsableSendControl(freshRoot));
+          },
+          Math.min(SUBMIT_POLL_INTERVAL_MS, remaining),
+        );
       }
 
       if (sendBtn && sendBtn.isConnected && !this.isControlDisabled(sendBtn)) {
@@ -3048,6 +3078,14 @@ export class GeminiAdapter extends BaseAdapterPlugin {
 
   private cleanupSwarmWorkerRunner(): void {
     this.swarmCancelled = true;
+    for (const abort of Array.from(this.swarmAbortCallbacks)) {
+      try {
+        abort();
+      } catch {
+        // ignore
+      }
+    }
+    this.swarmAbortCallbacks.clear();
     this.swarmWorker = null;
     this.selectedSwarmModel = null;
     this.closeSwarmKeepalivePort();
@@ -3164,26 +3202,234 @@ export class GeminiAdapter extends BaseAdapterPlugin {
     }
   }
 
-  private async waitForComposerMount(timeoutMs = 20_000): Promise<HTMLElement | null> {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline && !this.swarmCancelled && this.currentStatus === 'active') {
-      const composer = this.resolveComposerContext();
-      if (composer?.input?.isConnected) return composer.input;
-      await this.delay(300);
+  private waitForConditionOnNodes(
+    targets: Array<Node | null | undefined>,
+    predicate: () => boolean,
+    timeoutMs: number,
+    options: MutationObserverInit = {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['class', 'disabled', 'aria-disabled', 'aria-label', 'hidden', 'style'],
+    },
+    registerSwarmAbort = false,
+  ): Promise<boolean> {
+    if (predicate()) return Promise.resolve(true);
+    if (timeoutMs <= 0 || (registerSwarmAbort && this.swarmCancelled)) {
+      return Promise.resolve(predicate());
     }
-    return null;
+
+    return new Promise<boolean>(resolve => {
+      let settled = false;
+      let observer: MutationObserver | null = null;
+      let cancelTimeout: (() => void) | null = null;
+
+      const finish = (result: boolean): void => {
+        if (settled) return;
+        settled = true;
+        if (registerSwarmAbort) {
+          this.swarmAbortCallbacks.delete(abort);
+        }
+        try {
+          observer?.disconnect();
+        } catch {
+          // ignore
+        }
+        try {
+          cancelTimeout?.();
+        } catch {
+          // ignore
+        }
+        resolve(result);
+      };
+
+      const abort = (): void => finish(false);
+      if (registerSwarmAbort) {
+        this.swarmAbortCallbacks.add(abort);
+      }
+
+      if (typeof MutationObserver !== 'undefined') {
+        const uniqueTargets = new Set<Node>();
+        for (const t of targets) {
+          if (t && (t === document || (t as Node).isConnected !== false)) {
+            uniqueTargets.add(t);
+          }
+        }
+        if (uniqueTargets.size > 0) {
+          observer = new MutationObserver(() => {
+            if (predicate()) {
+              finish(true);
+            }
+          });
+          for (const target of uniqueTargets) {
+            try {
+              observer.observe(target, options);
+            } catch {
+              // ignore unobservable node
+            }
+          }
+        }
+      }
+
+      if (predicate()) {
+        finish(true);
+        return;
+      }
+
+      cancelTimeout = bgSetTimeout(() => {
+        finish(predicate());
+      }, timeoutMs);
+    });
+  }
+
+  private async waitForComposerMount(timeoutMs = 20_000): Promise<HTMLElement | null> {
+    if (this.swarmCancelled || this.currentStatus !== 'active') return null;
+
+    const existing = this.resolveComposerContext();
+    if (existing?.input?.isConnected) return existing.input;
+    if (timeoutMs <= 0) return null;
+
+    return await new Promise<HTMLElement | null>(resolve => {
+      let settled = false;
+      let observer: MutationObserver | null = null;
+      let cancelTimeout: (() => void) | null = null;
+      let cancelFallbackPoll: (() => void) | null = null;
+
+      const finish = (editor: HTMLElement | null): void => {
+        if (settled) return;
+        settled = true;
+        this.swarmAbortCallbacks.delete(abort);
+        try {
+          observer?.disconnect();
+        } catch {
+          // ignore
+        }
+        try {
+          cancelTimeout?.();
+        } catch {
+          // ignore
+        }
+        try {
+          cancelFallbackPoll?.();
+        } catch {
+          // ignore
+        }
+        resolve(editor);
+      };
+
+      const abort = (): void => finish(null);
+      this.swarmAbortCallbacks.add(abort);
+
+      const check = (): boolean => {
+        if (settled) return true;
+        if (this.swarmCancelled || this.currentStatus !== 'active') {
+          finish(null);
+          return true;
+        }
+        const composer = this.resolveComposerContext();
+        if (composer?.input?.isConnected) {
+          finish(composer.input);
+          return true;
+        }
+        return false;
+      };
+
+      const observeRoot = document.documentElement ?? document.body;
+      if (observeRoot && typeof MutationObserver !== 'undefined') {
+        observer = new MutationObserver(() => {
+          check();
+        });
+        try {
+          observer.observe(observeRoot, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            attributeFilter: ['contenteditable', 'class'],
+          });
+        } catch {
+          observer = null;
+        }
+      }
+
+      if (check()) return;
+
+      if (!observer) {
+        const schedulePoll = (): void => {
+          if (settled) return;
+          cancelFallbackPoll = bgSetTimeout(() => {
+            cancelFallbackPoll = null;
+            if (!check() && !settled) {
+              schedulePoll();
+            }
+          }, 100);
+        };
+        schedulePoll();
+      }
+
+      cancelTimeout = bgSetTimeout(() => {
+        check();
+        finish(null);
+      }, timeoutMs);
+    });
   }
 
   private async waitForMcpToolsHydration(timeoutMs = 6_000): Promise<void> {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline && !this.swarmCancelled) {
-      if (useConnectionStore.getState().status === 'connected') {
-        const toolState = useToolStore.getState();
-        const enabled = toolState.availableTools.filter(t => toolState.enabledTools.has(t.name));
-        if (enabled.length > 0) return;
+    const isHydrated = (): boolean => {
+      if (useConnectionStore.getState().status !== 'connected') return false;
+      const toolState = useToolStore.getState();
+      return toolState.availableTools.some(t => toolState.enabledTools.has(t.name));
+    };
+
+    if (this.swarmCancelled || isHydrated() || timeoutMs <= 0) return;
+
+    await new Promise<void>(resolve => {
+      let settled = false;
+      let unsubConn: (() => void) | null = null;
+      let unsubTool: (() => void) | null = null;
+      let cancelTimeout: (() => void) | null = null;
+
+      const finish = (): void => {
+        if (settled) return;
+        settled = true;
+        this.swarmAbortCallbacks.delete(finish);
+        try {
+          unsubConn?.();
+        } catch {
+          // ignore
+        }
+        try {
+          unsubTool?.();
+        } catch {
+          // ignore
+        }
+        try {
+          cancelTimeout?.();
+        } catch {
+          // ignore
+        }
+        resolve();
+      };
+
+      this.swarmAbortCallbacks.add(finish);
+
+      const check = (): void => {
+        if (this.swarmCancelled || isHydrated()) {
+          finish();
+        }
+      };
+
+      try {
+        unsubConn = useConnectionStore.subscribe(check);
+        unsubTool = useToolStore.subscribe(check);
+      } catch {
+        // fall through to timeout fallback if store subscription fails
       }
-      await this.delay(250);
-    }
+
+      check();
+      if (settled) return;
+
+      cancelTimeout = bgSetTimeout(finish, timeoutMs);
+    });
   }
 
   private extractCleanElementLabel(el: HTMLElement | null): string {
@@ -3349,54 +3595,182 @@ export class GeminiAdapter extends BaseAdapterPlugin {
     }
 
     try {
-      trigger.click();
-      await bgDelay(260);
+      const menuItemSelector =
+        '[role="menuitem"], [role="option"], [role="menuitemradio"], button.bard-mode-list-button, .mat-mdc-menu-item';
+      const collectMenuItems = (): HTMLElement[] =>
+        Array.from(document.querySelectorAll<HTMLElement>(menuItemSelector)).filter(
+          el =>
+            el.isConnected &&
+            !el.closest('[data-mcp-extension-root], #mcp-popover-container, #mcp-gemini-telemetry-pill'),
+        );
 
-      const rawItems = Array.from(
-        document.querySelectorAll<HTMLElement>(
-          '[role="menuitem"], [role="option"], [role="menuitemradio"], button.bard-mode-list-button, .mat-mdc-menu-item',
-        ),
-      ).filter(
-        el =>
-          el.isConnected &&
-          !el.closest('[data-mcp-extension-root], #mcp-popover-container, #mcp-gemini-telemetry-pill'),
+      const preClickItems = new Set<HTMLElement>(collectMenuItems());
+      const clickAt = Date.now();
+      trigger.click();
+
+      const findBestCandidate = (
+        allowPreExisting: boolean,
+      ): { item: HTMLElement | null; score: number; primaryTitle: string } => {
+        const rawItems = collectMenuItems();
+        const visibleItems = rawItems.filter(el => this.isElementVisible(el));
+        const candidates = visibleItems.length > 0 ? visibleItems : rawItems;
+
+        let bestItem: HTMLElement | null = null;
+        let bestScore = 0;
+        let bestPrimaryTitle = '';
+
+        for (const item of candidates) {
+          if (!allowPreExisting && preClickItems.has(item) && !this.isElementVisible(item)) continue;
+          const titleEl = item.querySelector<HTMLElement>(
+            '.mode-title, .gds-label-l, .title, .mdc-list-item__primary-text, [data-test-id*="title"]',
+          );
+          const primaryTitle = titleEl ? this.extractCleanElementLabel(titleEl) : this.extractCleanElementLabel(item);
+          const fullText = [this.extractCleanElementLabel(item), item.getAttribute('aria-label') ?? '']
+            .filter(Boolean)
+            .join(' ');
+          let score = this.scoreGeminiModelMatch(requested, fullText, primaryTitle);
+          if (score <= 0) continue;
+
+          const isDisabled =
+            item.getAttribute('aria-disabled') === 'true' ||
+            item.hasAttribute('disabled') ||
+            item.classList.contains('disabled') ||
+            item.classList.contains('mat-mdc-menu-item-disabled');
+          if (isDisabled) score = Math.max(1, Math.floor(score / 4));
+
+          if (score > bestScore) {
+            bestScore = score;
+            bestItem = item;
+            bestPrimaryTitle = primaryTitle;
+          }
+        }
+
+        return { item: bestItem, score: bestScore, primaryTitle: bestPrimaryTitle };
+      };
+
+      const menuDeadline = clickAt + 500;
+      const resolved = await new Promise<{ item: HTMLElement | null; score: number; primaryTitle: string }>(
+        resolve => {
+          let settled = false;
+          let observer: MutationObserver | null = null;
+          let cancelPoll: (() => void) | null = null;
+          let cancelTimeout: (() => void) | null = null;
+
+          const finish = (match: { item: HTMLElement | null; score: number; primaryTitle: string }): void => {
+            if (settled) return;
+            settled = true;
+            this.swarmAbortCallbacks.delete(abort);
+            try {
+              observer?.disconnect();
+            } catch {
+              // ignore
+            }
+            try {
+              cancelPoll?.();
+            } catch {
+              // ignore
+            }
+            try {
+              cancelTimeout?.();
+            } catch {
+              // ignore
+            }
+            resolve(match);
+          };
+
+          const abort = (): void => finish({ item: null, score: 0, primaryTitle: '' });
+          this.swarmAbortCallbacks.add(abort);
+
+          const tryResolve = (): boolean => {
+            if (settled) return true;
+            if (this.swarmCancelled) {
+              finish({ item: null, score: 0, primaryTitle: '' });
+              return true;
+            }
+            const allowPreExisting = Date.now() - clickAt >= 30;
+            const match = findBestCandidate(allowPreExisting);
+            if (match.item && match.score > 0) {
+              finish(match);
+              return true;
+            }
+            return false;
+          };
+
+          const observeRoot = document.body ?? document.documentElement;
+          if (observeRoot && typeof MutationObserver !== 'undefined') {
+            observer = new MutationObserver(() => {
+              tryResolve();
+            });
+            try {
+              observer.observe(observeRoot, {
+                childList: true,
+                subtree: true,
+                attributes: true,
+                attributeFilter: ['aria-expanded', 'aria-hidden', 'class', 'hidden', 'style'],
+              });
+            } catch {
+              observer = null;
+            }
+          }
+
+          if (tryResolve()) return;
+
+          const schedulePoll = (): void => {
+            if (settled) return;
+            const remaining = menuDeadline - Date.now();
+            if (remaining <= 0) {
+              finish(findBestCandidate(true));
+              return;
+            }
+            cancelPoll = bgSetTimeout(() => {
+              cancelPoll = null;
+              if (!tryResolve() && !settled) {
+                schedulePoll();
+              }
+            }, Math.min(30, remaining));
+          };
+          schedulePoll();
+
+          cancelTimeout = bgSetTimeout(() => {
+            finish(findBestCandidate(true));
+          }, 500);
+        },
       );
 
-      const visibleItems = rawItems.filter(el => this.isElementVisible(el));
-      const candidates = visibleItems.length > 0 ? visibleItems : rawItems;
-
-      let bestItem: HTMLElement | null = null;
-      let bestScore = 0;
-      let bestPrimaryTitle = '';
-
-      for (const item of candidates) {
-        const titleEl = item.querySelector<HTMLElement>(
-          '.mode-title, .gds-label-l, .title, .mdc-list-item__primary-text, [data-test-id*="title"]',
-        );
-        const primaryTitle = titleEl ? this.extractCleanElementLabel(titleEl) : this.extractCleanElementLabel(item);
-        const fullText = [this.extractCleanElementLabel(item), item.getAttribute('aria-label') ?? '']
-          .filter(Boolean)
-          .join(' ');
-        let score = this.scoreGeminiModelMatch(requested, fullText, primaryTitle);
-        if (score <= 0) continue;
-
-        const isDisabled =
-          item.getAttribute('aria-disabled') === 'true' ||
-          item.hasAttribute('disabled') ||
-          item.classList.contains('disabled') ||
-          item.classList.contains('mat-mdc-menu-item-disabled');
-        if (isDisabled) score = Math.max(1, Math.floor(score / 4));
-
-        if (score > bestScore) {
-          bestScore = score;
-          bestItem = item;
-          bestPrimaryTitle = primaryTitle;
-        }
-      }
+      const bestItem = resolved.item;
+      const bestPrimaryTitle = resolved.primaryTitle;
 
       if (bestItem) {
         bestItem.click();
-        await bgDelay(200);
+
+        // Wait via MutationObserver + 30ms micro-poll (up to 200ms) for the trigger label to reflect selection
+        const settleDeadline = Date.now() + 200;
+        const triggerObserveRoot =
+          trigger.closest('bard-mode-switcher') ?? trigger.parentElement ?? document.body ?? document.documentElement;
+        const hasLabelUpdated = (): boolean => {
+          const freshTrigger = this.findGeminiModelPickerTrigger() ?? trigger;
+          const label = this.extractCleanElementLabel(freshTrigger);
+          if (!label) return false;
+          if (currentLabel && label !== currentLabel) return true;
+          return this.scoreGeminiModelMatch(requested, label, label) >= 450;
+        };
+        while (!hasLabelUpdated() && Date.now() < settleDeadline && !this.swarmCancelled) {
+          const remaining = settleDeadline - Date.now();
+          if (remaining <= 0) break;
+          await this.waitForConditionOnNodes(
+            [triggerObserveRoot],
+            hasLabelUpdated,
+            Math.min(30, remaining),
+            {
+              childList: true,
+              subtree: true,
+              characterData: true,
+              attributes: true,
+              attributeFilter: ['aria-label', 'aria-expanded', 'class'],
+            },
+            true,
+          );
+        }
 
         const updatedTrigger = this.findGeminiModelPickerTrigger() ?? trigger;
         const actualLabel = this.extractCleanElementLabel(updatedTrigger) || bestPrimaryTitle || requested;
@@ -3406,7 +3780,7 @@ export class GeminiAdapter extends BaseAdapterPlugin {
       }
 
       document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-      await bgDelay(100);
+      await bgDelay(30);
       return null;
     } catch (error) {
       this.context.logger.debug('Gemini model picker interaction failed:', error);
@@ -3484,13 +3858,25 @@ export class GeminiAdapter extends BaseAdapterPlugin {
 
         const deadline = Date.now() + 2000;
         let sendBtn: HTMLButtonElement | null = null;
-        while (Date.now() < deadline) {
+        while (Date.now() < deadline && !this.swarmCancelled) {
           const root = this.resolveComposerRoot(editor);
           if (!this.findVisibleStopControl(root)) {
             sendBtn = this.findUsableSendControl(root);
             if (sendBtn) break;
           }
-          await bgDelay(SUBMIT_POLL_INTERVAL_MS);
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) break;
+          await this.waitForConditionOnNodes(
+            [root],
+            () => {
+              if (this.swarmCancelled) return true;
+              const freshRoot = this.resolveComposerRoot(editor);
+              return !this.findVisibleStopControl(freshRoot) && Boolean(this.findUsableSendControl(freshRoot));
+            },
+            Math.min(SUBMIT_POLL_INTERVAL_MS, remaining),
+            undefined,
+            true,
+          );
         }
 
         notifyGeminiSubmission();
@@ -3518,7 +3904,24 @@ export class GeminiAdapter extends BaseAdapterPlugin {
     let settledSince: number | null = null;
 
     while (!this.swarmCancelled && this.currentStatus === 'active' && Date.now() - startAt < maxWaitMs) {
-      await bgDelay(SWARM_POLL_INTERVAL_MS);
+      const waitMs =
+        settledSince !== null
+          ? Math.min(SWARM_POLL_INTERVAL_MS, Math.max(1, SWARM_SETTLE_MS - (Date.now() - settledSince)))
+          : SWARM_POLL_INTERVAL_MS;
+      const composerRoot = this.resolveComposerContext()?.root ?? null;
+      const wasGenerating = this.isGenerating();
+      await this.waitForConditionOnNodes(
+        [composerRoot],
+        () => {
+          if (this.swarmCancelled || this.currentStatus !== 'active') return true;
+          const nowGenerating = this.isGenerating();
+          return wasGenerating ? !nowGenerating : nowGenerating;
+        },
+        waitMs,
+        undefined,
+        true,
+      );
+      if (this.swarmCancelled || this.currentStatus !== 'active') break;
       const generating = this.isGenerating();
       const pendingTools = this.getPendingAutomationCount();
       const responseCount = this.getAssistantResponseCount();
@@ -3627,7 +4030,16 @@ export class GeminiAdapter extends BaseAdapterPlugin {
         !this.swarmCancelled &&
         (this.isGenerating() || this.getPendingAutomationCount() > 0)
       ) {
-        await this.delay(300);
+        const remaining = idleDeadline - Date.now();
+        if (remaining <= 0) break;
+        const composerRoot = this.resolveComposerContext()?.root ?? null;
+        await this.waitForConditionOnNodes(
+          [composerRoot],
+          () => this.swarmCancelled || (!this.isGenerating() && this.getPendingAutomationCount() === 0),
+          Math.min(SWARM_POLL_INTERVAL_MS, remaining),
+          undefined,
+          true,
+        );
       }
       if (this.swarmCancelled) return;
 

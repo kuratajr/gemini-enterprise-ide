@@ -35,6 +35,7 @@ import {
   ensureTabBackgroundKeepalive,
   releaseTabBackgroundKeepalive,
   bgDelay,
+  bgSetTimeout,
   isTabHidden,
   withBackgroundTaskLock,
 } from '../../utils/bgTimer';
@@ -80,8 +81,8 @@ const SWARM_WORKER_BADGE_ID = 'mcp-swarm-worker-badge';
 const TELEMETRY_RING_RADIUS = 7;
 const TELEMETRY_RING_CIRCUMFERENCE = 2 * Math.PI * TELEMETRY_RING_RADIUS;
 const INTERNAL_ADAPTER_TOOL_NAMES = new Set(['insertText', 'submitForm', 'attachFile']);
-const SWARM_SETTLE_MS = 800;
-const SWARM_POLL_INTERVAL_MS = 150;
+const SWARM_SETTLE_MS = 300;
+const SWARM_POLL_INTERVAL_MS = 60;
 const SWARM_REPORT_MAX_CHARS = 12000;
 const SWARM_KEEPALIVE_PORT_NAME = 'mcp-swarm-worker-keepalive';
 const SWARM_KEEPALIVE_PING_MS = 20_000;
@@ -95,11 +96,11 @@ const SUBMIT_BUTTON_MATCH_SELECTOR =
   'md-filled-tonal-icon-button.send-button.submit, .send-button.submit, md-filled-tonal-icon-button[aria-label="Submit"]';
 const NON_SEND_ARIA_RE = /stop|pause|mic|voice/i;
 const SUBMIT_WAIT_TIMEOUT_MS = 4000;
-const SUBMIT_POLL_INTERVAL_MS = 100;
-const PASTE_VERIFY_DELAY_MS = 60;
-const EXEC_COMMAND_VERIFY_DELAY_MS = 50;
+const SUBMIT_POLL_INTERVAL_MS = 35;
+const PASTE_VERIFY_DELAY_MS = 18;
+const EXEC_COMMAND_VERIFY_DELAY_MS = 18;
 const AUTO_INJECT_SELECTION_SYNC_MS = 20;
-const AUTO_INJECT_RECONCILE_DELAY_MS = 80;
+const AUTO_INJECT_RECONCILE_DELAY_MS = 25;
 const AUTO_INJECT_SUBMIT_WAIT_MS = 600;
 const PERIODIC_POPOVER_CHECK_MS = 4000;
 const OBSERVER_REINJECT_DEBOUNCE_MS = 150;
@@ -152,6 +153,7 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
   private swarmWorkerBadge: HTMLElement | null = null;
   private swarmTaskQueue: Promise<void> = Promise.resolve();
   private swarmCancelled: boolean = false;
+  private readonly swarmAbortCallbacks = new Set<() => void>();
   private swarmKeepalivePort: {
     postMessage?: (msg: unknown) => void;
     disconnect?: () => void;
@@ -465,7 +467,17 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
 
           const remaining = deadline - Date.now();
           if (remaining <= 0) break;
-          await this.delay(Math.min(SUBMIT_POLL_INTERVAL_MS, remaining));
+          await this.waitForConditionOnNodes(
+            [searchBar?.shadowRoot, searchBar],
+            () => {
+              if (options?.canProceed && !options.canProceed()) return true;
+              const bar = searchBar?.isConnected ? searchBar : this.findSearchBar();
+              const stopNow = this.hasStopButton(bar);
+              const btnNow = this.findSendButton(bar);
+              return Boolean(!stopNow && btnNow && !this.isSendButtonDisabled(btnNow, this.getInnerMdButton(btnNow)));
+            },
+            Math.min(SUBMIT_POLL_INTERVAL_MS, remaining),
+          );
         }
 
         // Re-resolve after wait to ensure fresh connected references
@@ -792,9 +804,21 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
 
   private async insertTextIntoProseMirror(element: HTMLElement, text: string): Promise<boolean> {
     const before = this.getElementContent(element);
+    const isEditable = this.isContentEditableElement(element);
+    const beforeLiveText = isEditable ? element.innerText || element.textContent || '' : before;
+    const beforeLen = before.length;
+    const beforeLiveTrimmedLen = beforeLiveText.trim().length;
     const hasExisting = before.trim().length > 0;
     const toInsert = hasExisting ? '\n\n' + text : text;
-    const grew = () => this.getElementContent(element).length > before.length;
+    const grew = (): boolean => {
+      if (this.getElementContent(element).length > beforeLen) return true;
+      if (isEditable) {
+        const liveText = element.innerText || element.textContent || '';
+        if (liveText.trim().length > beforeLiveTrimmedLen) return true;
+        if (beforeLiveTrimmedLen > 0 && liveText.length > beforeLiveText.length) return true;
+      }
+      return false;
+    };
     const succeed = (method: string): boolean => {
       const totalLength = this.getElementContent(element).length;
       this.emitExecutionCompleted(
@@ -802,14 +826,14 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
         { text },
         {
           success: true,
-          originalLength: before.length,
+          originalLength: beforeLen,
           newLength: text.length,
           totalLength,
           method,
         },
       );
       this.context.logger.debug(
-        `Text inserted via ${method}. Before: ${before.length}, Added: ${text.length}, After: ${totalLength}`,
+        `Text inserted via ${method}. Before: ${beforeLen}, Added: ${text.length}, After: ${totalLength}`,
       );
       return true;
     };
@@ -817,8 +841,8 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
     const hidden = isTabHidden();
 
     // 1. ProseMirror-native paste: ClipboardEvent('paste') carrying a DataTransfer text/plain payload.
-    //    Works in both visible and background tabs on modern ProseMirror; re-check once after 60ms
-    //    for Lit editors that reconcile asynchronously.
+    //    ProseMirror handles paste synchronously in both visible and background tabs — verify immediately
+    //    at 0ms and only wait PASTE_VERIFY_DELAY_MS (18ms) if Lit reconciles asynchronously.
     this.moveCaretToEnd(element);
     try {
       const dataTransfer = new DataTransfer();
@@ -882,12 +906,23 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
     this.moveCaretToEnd(element);
     this.dispatchBackgroundInsertSignals(element, toInsert);
 
+    if (grew() && this.isComposerReadyAfterInsert(this.findSearchBar())) {
+      return succeed('prosemirror-bg-dom');
+    }
+
     const verifyDeadline = Date.now() + 400;
     let nudged = false;
     while (Date.now() < verifyDeadline) {
-      await this.delay(EXEC_COMMAND_VERIFY_DELAY_MS);
       const searchBar = this.findSearchBar();
-      if (grew() && this.isComposerReadyAfterInsert(searchBar)) {
+      const remaining = verifyDeadline - Date.now();
+      if (remaining <= 0) break;
+      await this.waitForConditionOnNodes(
+        [searchBar?.shadowRoot, searchBar],
+        () => grew() && this.isComposerReadyAfterInsert(searchBar?.isConnected ? searchBar : this.findSearchBar()),
+        Math.min(EXEC_COMMAND_VERIFY_DELAY_MS, remaining),
+      );
+      const freshSearchBar = this.findSearchBar();
+      if (grew() && this.isComposerReadyAfterInsert(freshSearchBar)) {
         return succeed('prosemirror-bg-dom');
       }
       if (!nudged && Date.now() >= verifyDeadline - 250 && grew()) {
@@ -1234,8 +1269,12 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
       }),
     );
 
-    await this.delay(AUTO_INJECT_RECONCILE_DELAY_MS);
     let after = this.getComposerText(editor);
+    if (this.hasInstructionsAtStart(after)) {
+      return true;
+    }
+    await this.delay(AUTO_INJECT_RECONCILE_DELAY_MS);
+    after = this.getComposerText(editor);
     if (this.hasInstructionsAtStart(after)) {
       return true;
     }
@@ -1253,6 +1292,10 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
       }
       this.dispatchBackgroundInsertSignals(editor, combinedText);
 
+      after = this.getComposerText(editor);
+      if (this.hasExistingMcpInstructions(after)) {
+        return true;
+      }
       await this.delay(AUTO_INJECT_RECONCILE_DELAY_MS);
       after = this.getComposerText(editor);
       if (this.hasExistingMcpInstructions(after)) {
@@ -1274,6 +1317,10 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
       );
     } catch {
       // ignore
+    }
+    after = this.getComposerText(editor);
+    if (this.hasExistingMcpInstructions(after)) {
+      return true;
     }
     await this.delay(AUTO_INJECT_RECONCILE_DELAY_MS);
     after = this.getComposerText(editor);
@@ -1318,7 +1365,22 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
           sendBtn.classList.contains('stop') ||
           this.isSendButtonDisabled(sendBtn, this.getInnerMdButton(sendBtn)))
       ) {
-        await this.delay(40);
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        await this.waitForConditionOnNodes(
+          [searchBar?.shadowRoot, searchBar],
+          () => {
+            const bar = searchBar?.isConnected ? searchBar : this.findSearchBar();
+            const btn = this.findSendButton(bar);
+            return Boolean(
+              btn &&
+                !btn.classList.contains('microphone') &&
+                !btn.classList.contains('stop') &&
+                !this.isSendButtonDisabled(btn, this.getInnerMdButton(btn)),
+            );
+          },
+          Math.min(SUBMIT_POLL_INTERVAL_MS, remaining),
+        );
         searchBar = this.findSearchBar();
         sendBtn = this.findSendButton(searchBar);
       }
@@ -2500,6 +2562,14 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
 
   private cleanupSwarmWorkerRunner(): void {
     this.swarmCancelled = true;
+    for (const abort of Array.from(this.swarmAbortCallbacks)) {
+      try {
+        abort();
+      } catch {
+        // ignore
+      }
+    }
+    this.swarmAbortCallbacks.clear();
     this.swarmWorker = null;
     this.selectedSwarmModel = null;
     this.closeSwarmKeepalivePort();
@@ -2616,26 +2686,254 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
     }
   }
 
-  private async waitForProseMirrorMount(timeoutMs = 20_000): Promise<HTMLElement | null> {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline && !this.swarmCancelled && this.currentStatus === 'active') {
-      const editor = this.findChatInput();
-      if (editor && editor.isConnected) return editor;
-      await this.delay(300);
+  private waitForConditionOnNodes(
+    targets: Array<Node | null | undefined>,
+    predicate: () => boolean,
+    timeoutMs: number,
+    options: MutationObserverInit = {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['class', 'disabled', 'aria-disabled', 'aria-label', 'hidden'],
+    },
+    registerSwarmAbort = false,
+  ): Promise<boolean> {
+    if (predicate()) return Promise.resolve(true);
+    if (timeoutMs <= 0 || (registerSwarmAbort && this.swarmCancelled)) {
+      return Promise.resolve(predicate());
     }
-    return null;
+
+    return new Promise<boolean>(resolve => {
+      let settled = false;
+      let observer: MutationObserver | null = null;
+      let cancelTimeout: (() => void) | null = null;
+
+      const finish = (result: boolean): void => {
+        if (settled) return;
+        settled = true;
+        if (registerSwarmAbort) {
+          this.swarmAbortCallbacks.delete(abort);
+        }
+        try {
+          observer?.disconnect();
+        } catch {
+          // ignore
+        }
+        try {
+          cancelTimeout?.();
+        } catch {
+          // ignore
+        }
+        resolve(result);
+      };
+
+      const abort = (): void => finish(false);
+      if (registerSwarmAbort) {
+        this.swarmAbortCallbacks.add(abort);
+      }
+
+      if (typeof MutationObserver !== 'undefined') {
+        const uniqueTargets = new Set<Node>();
+        for (const t of targets) {
+          if (t && (t === document || (t as Node).isConnected !== false)) {
+            uniqueTargets.add(t);
+          }
+        }
+        if (uniqueTargets.size > 0) {
+          observer = new MutationObserver(() => {
+            if (predicate()) {
+              finish(true);
+            }
+          });
+          for (const target of uniqueTargets) {
+            try {
+              observer.observe(target, options);
+            } catch {
+              // ignore unobservable node
+            }
+          }
+        }
+      }
+
+      if (predicate()) {
+        finish(true);
+        return;
+      }
+
+      cancelTimeout = bgSetTimeout(() => {
+        finish(predicate());
+      }, timeoutMs);
+    });
+  }
+
+  private async waitForProseMirrorMount(timeoutMs = 20_000): Promise<HTMLElement | null> {
+    if (this.swarmCancelled || this.currentStatus !== 'active') return null;
+
+    const existing = this.findChatInput();
+    if (existing && existing.isConnected) return existing;
+    if (timeoutMs <= 0) return null;
+
+    return await new Promise<HTMLElement | null>(resolve => {
+      let settled = false;
+      let deepObs: DeepShadowObserverHandle | null = null;
+      let cancelTimeout: (() => void) | null = null;
+      let cancelSafetyPoll: (() => void) | null = null;
+
+      const finish = (editor: HTMLElement | null): void => {
+        if (settled) return;
+        settled = true;
+        this.swarmAbortCallbacks.delete(abort);
+        try {
+          deepObs?.disconnect();
+        } catch {
+          // ignore
+        }
+        try {
+          cancelTimeout?.();
+        } catch {
+          // ignore
+        }
+        try {
+          cancelSafetyPoll?.();
+        } catch {
+          // ignore
+        }
+        resolve(editor);
+      };
+
+      const abort = (): void => finish(null);
+      this.swarmAbortCallbacks.add(abort);
+
+      const check = (invalidateCache = false): boolean => {
+        if (settled) return true;
+        if (this.swarmCancelled || this.currentStatus !== 'active') {
+          finish(null);
+          return true;
+        }
+        if (invalidateCache) {
+          invalidateShadowRootCache();
+        }
+        const editor = this.findChatInput();
+        if (editor && editor.isConnected) {
+          finish(editor);
+          return true;
+        }
+        return false;
+      };
+
+      const attachObserver = (): void => {
+        if (settled) return;
+        const observeRoot = document.documentElement ?? document.body;
+        if (!observeRoot || typeof MutationObserver === 'undefined') return;
+        try {
+          deepObs?.disconnect();
+        } catch {
+          // ignore
+        }
+        deepObs = createDeepShadowObserver(
+          () => {
+            check(false);
+          },
+          observeRoot,
+          { childList: true, subtree: true },
+        );
+      };
+
+      attachObserver();
+
+      // Catch delayed Lit custom-element upgrades on pre-existing light-DOM shells at 0ms
+      if (typeof customElements !== 'undefined' && typeof customElements.whenDefined === 'function') {
+        for (const tag of ['ucs-standalone-app', 'ucs-search-bar', 'ucs-prosemirror-editor']) {
+          customElements
+            .whenDefined(tag)
+            .then(() => {
+              if (settled) return;
+              if (!check(true)) {
+                attachObserver();
+              }
+            })
+            .catch(() => undefined);
+        }
+      }
+
+      if (check(true)) return;
+
+      // Sparse safety fallback if an already-connected host attaches its ShadowRoot without a light-DOM mutation
+      const scheduleSafetyPoll = (): void => {
+        if (settled) return;
+        cancelSafetyPoll = bgSetTimeout(() => {
+          cancelSafetyPoll = null;
+          if (!check(true) && !settled) {
+            scheduleSafetyPoll();
+          }
+        }, 120);
+      };
+      scheduleSafetyPoll();
+
+      cancelTimeout = bgSetTimeout(() => {
+        check(true);
+        finish(null);
+      }, timeoutMs);
+    });
   }
 
   private async waitForMcpToolsHydration(timeoutMs = 6_000): Promise<void> {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline && !this.swarmCancelled) {
-      if (useConnectionStore.getState().status === 'connected') {
-        const toolState = useToolStore.getState();
-        const enabled = toolState.availableTools.filter(t => toolState.enabledTools.has(t.name));
-        if (enabled.length > 0) return;
+    const isHydrated = (): boolean => {
+      if (useConnectionStore.getState().status !== 'connected') return false;
+      const toolState = useToolStore.getState();
+      return toolState.availableTools.some(t => toolState.enabledTools.has(t.name));
+    };
+
+    if (this.swarmCancelled || isHydrated() || timeoutMs <= 0) return;
+
+    await new Promise<void>(resolve => {
+      let settled = false;
+      let unsubConn: (() => void) | null = null;
+      let unsubTool: (() => void) | null = null;
+      let cancelTimeout: (() => void) | null = null;
+
+      const finish = (): void => {
+        if (settled) return;
+        settled = true;
+        this.swarmAbortCallbacks.delete(finish);
+        try {
+          unsubConn?.();
+        } catch {
+          // ignore
+        }
+        try {
+          unsubTool?.();
+        } catch {
+          // ignore
+        }
+        try {
+          cancelTimeout?.();
+        } catch {
+          // ignore
+        }
+        resolve();
+      };
+
+      this.swarmAbortCallbacks.add(finish);
+
+      const check = (): void => {
+        if (this.swarmCancelled || isHydrated()) {
+          finish();
+        }
+      };
+
+      try {
+        unsubConn = useConnectionStore.subscribe(check);
+        unsubTool = useToolStore.subscribe(check);
+      } catch {
+        // fall through to timeout fallback if store subscription fails
       }
-      await this.delay(250);
-    }
+
+      check();
+      if (settled) return;
+
+      cancelTimeout = bgSetTimeout(finish, timeoutMs);
+    });
   }
 
   private extractCleanElementText(el: HTMLElement): string {
@@ -2913,36 +3211,171 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
     }
 
     try {
-      const inner = this.getInnerMdButton(anchor);
-      (inner ?? anchor).click();
-      await bgDelay(250);
-
       const menuItemSelector = 'md-menu-item, [role="menuitem"], [role="option"], button[role="menuitemradio"]';
       const searchBar = this.findSearchBar();
-      const seen = new Set<HTMLElement>();
-      const items: HTMLElement[] = [];
-      const candidates = [
-        ...(searchBar?.shadowRoot ? querySelectorAllDeep<HTMLElement>(menuItemSelector, searchBar.shadowRoot) : []),
-        ...querySelectorAllDeep<HTMLElement>(menuItemSelector, document),
+
+      const collectMenuItems = (): HTMLElement[] => {
+        const seen = new Set<HTMLElement>();
+        const found: HTMLElement[] = [];
+        const bar = searchBar?.isConnected ? searchBar : this.findSearchBar();
+        const candidates = [
+          ...(bar?.shadowRoot ? querySelectorAllDeep<HTMLElement>(menuItemSelector, bar.shadowRoot) : []),
+          ...querySelectorAllDeep<HTMLElement>(menuItemSelector, document),
+        ];
+        for (const el of candidates) {
+          if (!el.isConnected || seen.has(el) || this.isOwnMcpControl(el)) continue;
+          seen.add(el);
+          found.push(el);
+        }
+        return found;
+      };
+
+      const preClickItems = new Set<HTMLElement>(collectMenuItems());
+      const inner = this.getInnerMdButton(anchor);
+      const clickAt = Date.now();
+      (inner ?? anchor).click();
+
+      const findBestItem = (allowPreExisting: boolean): { item: HTMLElement | null; score: number } => {
+        const items = collectMenuItems();
+        let bestItem: HTMLElement | null = null;
+        let bestScore = 0;
+        for (const item of items) {
+          if (!allowPreExisting && preClickItems.has(item) && !this.isElementVisible(item)) continue;
+          const itemText = this.extractCleanElementText(item);
+          const ariaText = this.getControlAriaLabel(item as MdIconButtonElement);
+          const combinedText = [itemText, ariaText].filter(Boolean).join('\n');
+          const score = this.scoreModelMatch(requested, combinedText);
+          if (score > bestScore) {
+            bestScore = score;
+            bestItem = item;
+          }
+        }
+        return { item: bestItem, score: bestScore };
+      };
+
+      const menuDeadline = clickAt + 500;
+      const anchorRoot = anchor.getRootNode();
+      const shadowObserveTargets: Array<Node | null | undefined> = [
+        searchBar?.shadowRoot,
+        anchorRoot !== searchBar?.shadowRoot && anchorRoot !== document ? anchorRoot : null,
       ];
-      for (const el of candidates) {
-        if (!el.isConnected || seen.has(el) || this.isOwnMcpControl(el)) continue;
-        seen.add(el);
-        items.push(el);
-      }
 
       let bestItem: HTMLElement | null = null;
       let bestScore = 0;
-      for (const item of items) {
-        const itemText = this.extractCleanElementText(item);
-        const ariaText = this.getControlAriaLabel(item as MdIconButtonElement);
-        const combinedText = [itemText, ariaText].filter(Boolean).join('\n');
-        const score = this.scoreModelMatch(requested, combinedText);
-        if (score > bestScore) {
-          bestScore = score;
-          bestItem = item;
+
+      const resolved = await new Promise<{ item: HTMLElement | null; score: number }>(resolve => {
+        let settled = false;
+        let shadowObserver: MutationObserver | null = null;
+        let bodyObserver: MutationObserver | null = null;
+        let cancelPoll: (() => void) | null = null;
+        let cancelTimeout: (() => void) | null = null;
+
+        const finish = (match: { item: HTMLElement | null; score: number }): void => {
+          if (settled) return;
+          settled = true;
+          this.swarmAbortCallbacks.delete(abort);
+          try {
+            shadowObserver?.disconnect();
+          } catch {
+            // ignore
+          }
+          try {
+            bodyObserver?.disconnect();
+          } catch {
+            // ignore
+          }
+          try {
+            cancelPoll?.();
+          } catch {
+            // ignore
+          }
+          try {
+            cancelTimeout?.();
+          } catch {
+            // ignore
+          }
+          resolve(match);
+        };
+
+        const abort = (): void => finish({ item: null, score: 0 });
+        this.swarmAbortCallbacks.add(abort);
+
+        const tryResolve = (invalidateCache: boolean): boolean => {
+          if (settled) return true;
+          if (this.swarmCancelled) {
+            finish({ item: null, score: 0 });
+            return true;
+          }
+          if (invalidateCache) invalidateShadowRootCache();
+          const allowPreExisting = Date.now() - clickAt >= 30;
+          const match = findBestItem(allowPreExisting);
+          if (match.item && match.score > 0) {
+            finish(match);
+            return true;
+          }
+          return false;
+        };
+
+        if (typeof MutationObserver !== 'undefined') {
+          const validShadowTargets = shadowObserveTargets.filter(
+            (n): n is Node => Boolean(n && (n as Node).isConnected !== false),
+          );
+          if (validShadowTargets.length > 0) {
+            shadowObserver = new MutationObserver(() => {
+              tryResolve(false);
+            });
+            for (const target of validShadowTargets) {
+              try {
+                shadowObserver.observe(target, {
+                  childList: true,
+                  subtree: true,
+                  attributes: true,
+                  attributeFilter: ['open', 'hidden', 'aria-hidden', 'aria-expanded', 'class', 'style'],
+                });
+              } catch {
+                // ignore
+              }
+            }
+          }
+          if (document.body) {
+            bodyObserver = new MutationObserver(() => {
+              tryResolve(true);
+            });
+            try {
+              bodyObserver.observe(document.body, { childList: true, subtree: false });
+            } catch {
+              // ignore
+            }
+          }
         }
-      }
+
+        if (tryResolve(false)) return;
+
+        const schedulePoll = (): void => {
+          if (settled) return;
+          const remaining = menuDeadline - Date.now();
+          if (remaining <= 0) {
+            tryResolve(true);
+            finish(findBestItem(true));
+            return;
+          }
+          cancelPoll = bgSetTimeout(() => {
+            cancelPoll = null;
+            if (!tryResolve(true) && !settled) {
+              schedulePoll();
+            }
+          }, Math.min(30, remaining));
+        };
+        schedulePoll();
+
+        cancelTimeout = bgSetTimeout(() => {
+          invalidateShadowRootCache();
+          finish(findBestItem(true));
+        }, 500);
+      });
+
+      bestItem = resolved.item;
+      bestScore = resolved.score;
 
       if (bestItem && bestScore > 0) {
         const innerClickable =
@@ -2950,7 +3383,33 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
             'button, [role="menuitem"], [role="option"], [role="menuitemradio"], li#item',
           ) ?? bestItem.querySelector<HTMLElement>('button');
         (innerClickable ?? bestItem).click();
-        await bgDelay(200);
+
+        // Wait via MutationObserver + 30ms micro-poll (up to 200ms) for the anchor label to reflect selection
+        const settleDeadline = Date.now() + 200;
+        const hasLabelUpdated = (): boolean => {
+          const freshAnchor = this.findModelSelectorAnchor() ?? anchor;
+          const label = this.readModelAnchorLabel(freshAnchor);
+          if (!label) return false;
+          if (currentLabel && label !== currentLabel) return true;
+          return this.isModelLabelAlreadySelected(requested, label);
+        };
+        while (!hasLabelUpdated() && Date.now() < settleDeadline && !this.swarmCancelled) {
+          const remaining = settleDeadline - Date.now();
+          if (remaining <= 0) break;
+          await this.waitForConditionOnNodes(
+            [anchor.getRootNode(), searchBar?.shadowRoot],
+            hasLabelUpdated,
+            Math.min(30, remaining),
+            {
+              childList: true,
+              subtree: true,
+              characterData: true,
+              attributes: true,
+              attributeFilter: ['aria-label', 'title', 'open', 'class'],
+            },
+            true,
+          );
+        }
 
         const updatedAnchor = this.findModelSelectorAnchor() ?? anchor;
         const updatedLabel =
@@ -2960,7 +3419,7 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
       }
 
       document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, composed: true }));
-      await bgDelay(100);
+      await bgDelay(30);
       return null;
     } catch {
       // keep default model if menu interaction fails
@@ -3058,7 +3517,9 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
         } catch {
           // fall through to next insertion strategy
         }
-        await this.delay(AUTO_INJECT_RECONCILE_DELAY_MS);
+        if (this.getComposerText(editor).length < minExpectedLen) {
+          await this.delay(AUTO_INJECT_RECONCILE_DELAY_MS);
+        }
 
         if (!hidden && this.getComposerText(editor).length < minExpectedLen) {
           this.selectAllContent(editor);
@@ -3068,7 +3529,9 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
             // ignore
           }
           this.dispatchBackgroundInsertSignals(editor, promptText);
-          await this.delay(AUTO_INJECT_RECONCILE_DELAY_MS);
+          if (this.getComposerText(editor).length < minExpectedLen) {
+            await this.delay(AUTO_INJECT_RECONCILE_DELAY_MS);
+          }
         }
 
         if (this.getComposerText(editor).length < minExpectedLen) {
@@ -3086,7 +3549,9 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
           } catch {
             // ignore
           }
-          await this.delay(AUTO_INJECT_RECONCILE_DELAY_MS);
+          if (this.getComposerText(editor).length < minExpectedLen) {
+            await this.delay(AUTO_INJECT_RECONCILE_DELAY_MS);
+          }
         }
 
         if (this.getComposerText(editor).length < minExpectedLen) {
@@ -3106,7 +3571,24 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
             sendBtn.classList.contains('stop') ||
             this.isSendButtonDisabled(sendBtn, this.getInnerMdButton(sendBtn)))
         ) {
-          await this.delay(50);
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) break;
+          await this.waitForConditionOnNodes(
+            [searchBar?.shadowRoot, searchBar],
+            () => {
+              const bar = searchBar?.isConnected ? searchBar : this.findSearchBar();
+              const btn = this.findSendButton(bar);
+              return Boolean(
+                btn &&
+                  !btn.classList.contains('microphone') &&
+                  !btn.classList.contains('stop') &&
+                  !this.isSendButtonDisabled(btn, this.getInnerMdButton(btn)),
+              );
+            },
+            Math.min(SUBMIT_POLL_INTERVAL_MS, remaining),
+            undefined,
+            true,
+          );
           searchBar = this.findSearchBar();
           sendBtn = this.findSendButton(searchBar);
         }
@@ -3145,7 +3627,24 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
     let settledSince: number | null = null;
 
     while (!this.swarmCancelled && this.currentStatus === 'active' && Date.now() - startAt < maxWaitMs) {
-      await this.delay(SWARM_POLL_INTERVAL_MS);
+      const waitMs =
+        settledSince !== null
+          ? Math.min(SWARM_POLL_INTERVAL_MS, Math.max(1, SWARM_SETTLE_MS - (Date.now() - settledSince)))
+          : SWARM_POLL_INTERVAL_MS;
+      const bar = this.findSearchBar();
+      const wasStopVisible = this.hasStopButton(bar);
+      await this.waitForConditionOnNodes(
+        [bar?.shadowRoot, bar],
+        () => {
+          if (this.swarmCancelled || this.currentStatus !== 'active') return true;
+          const nowStop = this.hasStopButton(bar?.isConnected ? bar : this.findSearchBar());
+          return wasStopVisible ? !nowStop : nowStop;
+        },
+        waitMs,
+        undefined,
+        true,
+      );
+      if (this.swarmCancelled || this.currentStatus !== 'active') break;
       const stopVisible = this.hasStopButton();
       const pendingTools = this.getPendingAutomationCount();
       const summaryCount = querySelectorAllDeep('ucs-summary').length;
@@ -3256,7 +3755,16 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
         !this.swarmCancelled &&
         (this.hasStopButton() || this.getPendingAutomationCount() > 0)
       ) {
-        await this.delay(300);
+        const remaining = idleDeadline - Date.now();
+        if (remaining <= 0) break;
+        const bar = this.findSearchBar();
+        await this.waitForConditionOnNodes(
+          [bar?.shadowRoot, bar],
+          () => this.swarmCancelled || (!this.hasStopButton(bar?.isConnected ? bar : this.findSearchBar()) && this.getPendingAutomationCount() === 0),
+          Math.min(SWARM_POLL_INTERVAL_MS, remaining),
+          undefined,
+          true,
+        );
       }
       if (this.swarmCancelled) return;
 

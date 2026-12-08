@@ -82,7 +82,7 @@
   const LOG_PAGE_SIZE = 100;
 
   const state = {
-    extVersion: '0.9.0',
+    extVersion: '0.10.0',
     activeTab: 'overview',
     usage: {
       version: 1,
@@ -3793,14 +3793,14 @@
   }
 
   function initVersion() {
-    let ver = '0.9.0';
+    let ver = '0.10.0';
     try {
       const manifest = api?.runtime?.getManifest?.();
       if (manifest?.version) {
-        ver = String(manifest.version).trim().replace(/^v/i, '') || '0.9.0';
+        ver = String(manifest.version).trim().replace(/^v/i, '') || '0.10.0';
       }
     } catch {
-      ver = '0.9.0';
+      ver = '0.10.0';
     }
     state.extVersion = ver;
     if (els.extVersionBadge) {

@@ -154,7 +154,7 @@ export const computeCoalescedBaseDelayMs = (
       : 0;
   const profile = normalizeAutomationProfile(automationProfile);
   if (delay <= 0) {
-    return profile === 'hyper' ? 100 : 250;
+    return profile === 'hyper' ? 45 : 250;
   }
   return Math.round(delay * 1000) + 250;
 };
@@ -168,7 +168,7 @@ export const computeRescheduleCheckDelayMs = (
       ? autoSubmitDelaySec
       : 0;
   const profile = normalizeAutomationProfile(automationProfile);
-  return delay <= 0 && profile === 'hyper' ? 60 : 150;
+  return delay <= 0 && profile === 'hyper' ? 30 : 150;
 };
 
 export const computeAutoSubmitSettleDelayMs = (
@@ -181,11 +181,70 @@ export const computeAutoSubmitSettleDelayMs = (
       : 0;
   const profile = normalizeAutomationProfile(automationProfile);
   if (delay <= 0) {
-    if (profile === 'hyper') return 50;
+    if (profile === 'hyper') return 25;
     if (profile === 'turbo') return 120;
     return 350;
   }
   return 350;
+};
+
+export const TEXT_INSERT_COALESCE_WINDOW_MS = 20;
+export const TEXT_INSERT_WAVE_MAX_WAIT_MS = 35;
+export const TEXT_INSERT_PENDING_MICROTICK_MS = 10;
+
+export interface TextInsertCoalesceInput {
+  execPending: number;
+  autoExecScheduled: number;
+  readOnlyExecPending?: number;
+  otherPendingTextInserts?: number;
+  elapsedMs: number;
+  fromTimerFire?: boolean;
+}
+
+/**
+ * Compute how long (ms) the text-result micro-batch coalescer should wait before flushing
+ * buffered `<function_result>` payloads in one `insertText(..., { source: 'tool-result' })` write.
+ *
+ * - No sibling tool execution or queued same-tick text insert: `0` (immediate zero-wait flush).
+ * - Same-tick sibling completions already mid-dispatch: bounded micro-wait (`<= 10ms`) that flushes
+ *   immediately as soon as the siblings enter the queue.
+ * - Active/scheduled sibling calls: `20ms` coalesce window, capped at `35ms` from the first
+ *   buffered item (extending up to `35ms` while parallel `readOnly` wave calls are still finishing).
+ */
+export const computeTextInsertCoalesceDelayMs = ({
+  execPending,
+  autoExecScheduled,
+  readOnlyExecPending = 0,
+  otherPendingTextInserts = 0,
+  elapsedMs,
+  fromTimerFire = false,
+}: TextInsertCoalesceInput): number => {
+  const safeElapsed = Number.isFinite(elapsedMs) && elapsedMs > 0 ? elapsedMs : 0;
+  const remainingWaveMs = Math.max(0, TEXT_INSERT_WAVE_MAX_WAIT_MS - safeElapsed);
+  if (remainingWaveMs < 1) {
+    return 0;
+  }
+
+  const hasExecPending = (execPending || 0) > 0;
+  const hasAutoExecScheduled = (autoExecScheduled || 0) > 0;
+  const hasReadOnlyPending = (readOnlyExecPending || 0) > 0;
+  const hasOtherPendingText = (otherPendingTextInserts || 0) > 0;
+
+  if (!hasExecPending && !hasAutoExecScheduled) {
+    if (!hasOtherPendingText || fromTimerFire) {
+      return 0;
+    }
+    return Math.min(TEXT_INSERT_PENDING_MICROTICK_MS, Math.ceil(remainingWaveMs));
+  }
+
+  if (fromTimerFire) {
+    if (hasReadOnlyPending) {
+      return Math.ceil(remainingWaveMs);
+    }
+    return 0;
+  }
+
+  return Math.ceil(Math.min(TEXT_INSERT_COALESCE_WINDOW_MS, remainingWaveMs));
 };
 
 export interface AutomationState {
@@ -219,6 +278,14 @@ interface DeferredSubmit {
   cancelled: boolean;
 }
 
+interface BufferedTextInsertItem {
+  detail: ToolExecutionCompleteDetail;
+  originHref: string;
+  originSessionId: number | null;
+  insertStartedAt: number;
+  resolve: (success: boolean) => void;
+}
+
 /**
  * Automation Service Class
  * Handles all automation logic for MCP tool execution results
@@ -235,6 +302,13 @@ export class AutomationService {
   private submitDeferStart = 0;
   private submitBatchGeneration = 0;
   private pendingInserts = new Set<ToolExecutionCompleteDetail>();
+  // Micro-batch coalescer for immediate (autoInsertDelay <= 0) text tool-result writes.
+  // Combines concurrent results into a single ProseMirror/Quill insertText() call.
+  private pendingTextInserts = new Set<ToolExecutionCompleteDetail>();
+  private textInsertBatch: BufferedTextInsertItem[] = [];
+  private textInsertBatchTimer: (() => void) | null = null;
+  private textInsertBatchStartedAt = 0;
+  private activeTextInsertFlush: Promise<void> = Promise.resolve();
   private activeSubmitPromise: Promise<unknown> | null = null;
   private submitBatchComposerSnapshot: ComposerSnapshot | null = null;
   private submitBatchOriginHref: string | null = null;
@@ -349,6 +423,7 @@ export class AutomationService {
 
     // Drop any delayed submit so a torn-down page cannot submit into a later conversation.
     this.resetCoalescedSubmitState(true);
+    this.clearTextInsertBatch();
     this.pendingInserts.clear();
     this.activeSubmitPromise = null;
     this.abortedEditedComposer = null;
@@ -844,6 +919,9 @@ export class AutomationService {
     }
 
     this.pendingInserts.add(detail);
+    if (this.isCoalescableTextDetail(detail)) {
+      this.pendingTextInserts.add(detail);
+    }
     try {
       // Get current automation state from user preferences
       const automationState = await this.getAutomationState();
@@ -944,6 +1022,9 @@ export class AutomationService {
       logger.error('[AutomationService] Error handling tool execution complete:', error);
     } finally {
       this.pendingInserts.delete(detail);
+      if (this.pendingTextInserts.delete(detail) && this.textInsertBatch.length > 0) {
+        this.scheduleTextInsertBatchFlush(false);
+      }
       // Never leave an orphaned composer snapshot behind when no auto-submit batch is active
       // (e.g. insert failed, autoSubmit was turned off during delay, or context invalidated).
       if (
@@ -999,6 +1080,9 @@ export class AutomationService {
       if (!effect || activeEffect === effect) affected.add(detail);
     }
     for (const detail of affected) this.markContextCancelled(detail);
+    if (!effect || effect === 'insert') {
+      this.pruneCancelledTextInsertBatch();
+    }
     if (!effect || effect === 'submit') {
       this.resetCoalescedSubmitState(true);
     }
@@ -1179,6 +1263,317 @@ export class AutomationService {
     // });
   }
 
+  private isCoalescableTextDetail(detail: ToolExecutionCompleteDetail): boolean {
+    return (
+      !detail.skipAutoInsertCheck &&
+      !detail.isFileAttachment &&
+      typeof detail.result === 'string' &&
+      detail.result.length > 0
+    );
+  }
+
+  private getSiblingExecutionCounts(): {
+    execPending: number;
+    autoExecScheduled: number;
+    readOnlyExecPending: number;
+  } {
+    if (typeof window === 'undefined') {
+      return { execPending: 0, autoExecScheduled: 0, readOnlyExecPending: 0 };
+    }
+    const win = window as any;
+    return {
+      execPending: Number(win.__mcpExecPending || 0),
+      autoExecScheduled: Number(win.__mcpAutoExecScheduled || 0),
+      readOnlyExecPending: Number(win.__mcpReadOnlyExecPending || 0),
+    };
+  }
+
+  private cancelTextInsertBatchTimer(): void {
+    if (this.textInsertBatchTimer !== null) {
+      this.textInsertBatchTimer();
+      this.textInsertBatchTimer = null;
+    }
+  }
+
+  private clearTextInsertBatch(): void {
+    this.cancelTextInsertBatchTimer();
+    this.textInsertBatchStartedAt = 0;
+    const pending = this.textInsertBatch;
+    this.textInsertBatch = [];
+    for (const item of pending) {
+      item.resolve(false);
+    }
+    this.pendingTextInserts.clear();
+  }
+
+  private pruneCancelledTextInsertBatch(): void {
+    if (this.textInsertBatch.length === 0) return;
+    const remaining: BufferedTextInsertItem[] = [];
+    for (const item of this.textInsertBatch) {
+      if (this.cancelledContexts.has(item.detail)) {
+        item.resolve(false);
+      } else {
+        remaining.push(item);
+      }
+    }
+    this.textInsertBatch = remaining;
+    if (this.textInsertBatch.length === 0) {
+      this.cancelTextInsertBatchTimer();
+      this.textInsertBatchStartedAt = 0;
+    }
+  }
+
+  private scheduleTextInsertBatchFlush(fromTimerFire = false): void {
+    if (this.textInsertBatch.length === 0) {
+      this.cancelTextInsertBatchTimer();
+      this.textInsertBatchStartedAt = 0;
+      return;
+    }
+
+    const { execPending, autoExecScheduled, readOnlyExecPending } = this.getSiblingExecutionCounts();
+    const elapsedMs = this.textInsertBatchStartedAt > 0 ? nowMs() - this.textInsertBatchStartedAt : 0;
+    const waitMs = computeTextInsertCoalesceDelayMs({
+      execPending,
+      autoExecScheduled,
+      readOnlyExecPending,
+      otherPendingTextInserts: this.pendingTextInserts.size,
+      elapsedMs,
+      fromTimerFire,
+    });
+
+    this.cancelTextInsertBatchTimer();
+    if (waitMs <= 0) {
+      void this.flushTextInsertBatch();
+      return;
+    }
+
+    this.textInsertBatchTimer = bgSetTimeout(() => {
+      this.textInsertBatchTimer = null;
+      this.scheduleTextInsertBatchFlush(true);
+    }, waitMs);
+  }
+
+  private enqueueTextInsertBatch(
+    detail: ToolExecutionCompleteDetail,
+    originHref: string,
+    originSessionId: number | null,
+    insertStartedAt: number,
+  ): Promise<boolean> {
+    this.pendingTextInserts.delete(detail);
+    return new Promise<boolean>(resolve => {
+      if (this.textInsertBatch.length === 0) {
+        this.textInsertBatchStartedAt = nowMs();
+      }
+      this.textInsertBatch.push({
+        detail,
+        originHref,
+        originSessionId,
+        insertStartedAt,
+        resolve,
+      });
+      this.scheduleTextInsertBatchFlush(false);
+    });
+  }
+
+  private flushTextInsertBatch(): Promise<void> {
+    this.cancelTextInsertBatchTimer();
+    const next = this.activeTextInsertFlush
+      .catch(() => undefined)
+      .then(() => this.drainTextInsertBatch());
+    this.activeTextInsertFlush = next;
+    return next;
+  }
+
+  private async drainTextInsertBatch(): Promise<void> {
+    this.cancelTextInsertBatchTimer();
+    const batch = this.textInsertBatch;
+    if (batch.length === 0) {
+      this.textInsertBatchStartedAt = 0;
+      return;
+    }
+    this.textInsertBatch = [];
+    this.textInsertBatchStartedAt = 0;
+
+    const resolveAll = (items: BufferedTextInsertItem[], value: boolean): void => {
+      for (const item of items) {
+        item.resolve(value);
+      }
+    };
+
+    try {
+      await withBackgroundTaskLock('mcp-auto-submit', async () => {
+        const currentPreferences = await this.getAutomationState();
+        if (!currentPreferences?.autoInsert) {
+          logger.debug('[AutomationService] Auto insert batch cancelled: setting was turned off');
+          resolveAll(batch, false);
+          return;
+        }
+
+        // Revalidate every buffered item individually while preserving exact arrival order.
+        const validItems: BufferedTextInsertItem[] = [];
+        for (const item of batch) {
+          const { detail, originHref, originSessionId } = item;
+          if (detail.skipAutoInsertCheck || !detail.result) {
+            item.resolve(false);
+            continue;
+          }
+          if (!(await this.isEffectContextValid(detail, 'insert'))) {
+            const leftHref = typeof window !== 'undefined' ? window.location.href : '';
+            if (
+              detail.originHref &&
+              leftHref &&
+              !isSameConversationContext(detail.originHref, leftHref, originSessionId)
+            ) {
+              inputChips.pruneChipsNotForHref(leftHref, ['tool-result']);
+            }
+            logger.debug('[AutomationService] Auto insert item cancelled: context is no longer current');
+            item.resolve(false);
+            continue;
+          }
+          const nowHref = typeof window !== 'undefined' ? window.location.href : '';
+          if (detail.provenance?.host === 'aistudio' && !isAistudioHost()) {
+            logger.debug('[AutomationService] Auto insert item cancelled: left AI Studio Playground');
+            item.resolve(false);
+            continue;
+          }
+          if (
+            !detail.provenance &&
+            originHref &&
+            nowHref &&
+            !isSameConversationContext(originHref, nowHref, originSessionId)
+          ) {
+            logger.debug('[AutomationService] Auto insert item cancelled: conversation changed before insertion');
+            item.resolve(false);
+            continue;
+          }
+          if (nowHref) {
+            this.migrateBatchForFirstTurnId(nowHref);
+          }
+          validItems.push(item);
+        }
+
+        if (validItems.length === 0) {
+          return;
+        }
+
+        if (!storeRefs.getCurrentAdapterState) {
+          logger.error('[AutomationService] Adapter store access not initialized');
+          resolveAll(validItems, false);
+          return;
+        }
+
+        const { plugin: activePlugin, insertText, isReady } = await storeRefs.getCurrentAdapterState();
+        if (!isReady || !activePlugin || !insertText) {
+          logger.warn('[AutomationService] No active adapter available for auto insert');
+          resolveAll(validItems, false);
+          return;
+        }
+
+        const combinedResults = validItems.map(item => item.detail.result!).join('\n\n');
+        logger.debug('[AutomationService] Auto inserting text result batch', {
+          adapter: activePlugin.name,
+          itemCount: validItems.length,
+          totalLength: combinedResults.length,
+        });
+
+        try {
+          const beforeWrite =
+            typeof activePlugin.captureComposerSnapshot === 'function'
+              ? activePlugin.captureComposerSnapshot()
+              : null;
+          const cleanBeforeWrite =
+            !this.submitBatchComposerSnapshot ||
+            typeof activePlugin.getComposerChange !== 'function' ||
+            activePlugin.getComposerChange(this.submitBatchComposerSnapshot) === null;
+
+          const success = await insertText(combinedResults, { source: 'tool-result' });
+
+          if (success) {
+            const afterWrite =
+              typeof activePlugin.captureComposerSnapshot === 'function'
+                ? activePlugin.captureComposerSnapshot()
+                : null;
+            if (
+              currentPreferences.autoSubmit &&
+              !this.submitBatchComposerSnapshot &&
+              !this.isComposerHeldByUserEdit()
+            ) {
+              this.submitBatchComposerSnapshot = afterWrite;
+            } else if (
+              currentPreferences.autoSubmit &&
+              cleanBeforeWrite &&
+              beforeWrite &&
+              afterWrite &&
+              afterWrite.input === beforeWrite.input &&
+              afterWrite.href === beforeWrite.href &&
+              afterWrite.draft !== beforeWrite.draft
+            ) {
+              // Raw insert fallback wrote directly into the editor; adopt only our own write.
+              this.submitBatchComposerSnapshot = afterWrite;
+            }
+
+            // AI Studio chip capture emits one event for the combined payload; expand it into
+            // per-invocation entries so each item's captureInsertedComposer() adopts cleanly.
+            if (isAistudioHost() && validItems.length > 1) {
+              const normalizedCombined = this.normalizeDraft(combinedResults);
+              const combinedChipIdx = this.pendingChipCaptures.findIndex(
+                entry => this.normalizeDraft(entry.text) === normalizedCombined,
+              );
+              if (combinedChipIdx >= 0) {
+                const combinedChip = this.pendingChipCaptures.splice(combinedChipIdx, 1)[0];
+                for (const item of validItems) {
+                  if (item.detail.result) {
+                    this.pendingChipCaptures.push({
+                      element: combinedChip.element,
+                      text: item.detail.result,
+                    });
+                  }
+                }
+                const maxPendingChips = Math.max(20, validItems.length);
+                while (this.pendingChipCaptures.length > maxPendingChips) {
+                  this.pendingChipCaptures.shift();
+                }
+              }
+            }
+
+            const finishedAt = nowMs();
+            for (const item of validItems) {
+              try {
+                void recordMcpLatencyMetric({
+                  ts: Date.now(),
+                  toolName: item.detail.functionName || 'unknown',
+                  insertMs: Math.max(0, Math.round(finishedAt - item.insertStartedAt)),
+                });
+              } catch {
+                // best-effort latency telemetry
+              }
+            }
+
+            logger.debug('[AutomationService] Text inserted successfully via auto insert', {
+              itemCount: validItems.length,
+            });
+            resolveAll(validItems, true);
+          } else {
+            logger.warn('[AutomationService] Text insertion failed');
+            resolveAll(validItems, false);
+          }
+        } catch (insertError) {
+          logger.error('[AutomationService] Error calling insertText method:', insertError);
+          logger.error('[AutomationService] insertText context info:', {
+            hasInsertText: !!insertText,
+            insertTextType: typeof insertText,
+            activePluginName: activePlugin?.name,
+            batchSize: validItems.length,
+          });
+          resolveAll(validItems, false);
+        }
+      });
+    } catch (error) {
+      logger.error('[AutomationService] Error during batched auto insert:', error);
+      resolveAll(batch, false);
+    }
+  }
+
   /**
    * Handle Auto Insert functionality
    * Inserts text or attaches files based on the execution result
@@ -1194,6 +1589,16 @@ export class AutomationService {
       return await withBackgroundTaskLock('mcp-auto-submit', async () => {
     const preferences = await storeRefs.getUserPreferences?.();
     const delay = preferences?.autoInsertDelay || 0;
+
+    if (delay <= 0 && this.isCoalescableTextDetail(detail)) {
+      return await this.enqueueTextInsertBatch(detail, originHref, originSessionId, insertStartedAt);
+    }
+    if (this.pendingTextInserts.delete(detail) && this.textInsertBatch.length > 0) {
+      this.scheduleTextInsertBatchFlush(false);
+    }
+    if (delay <= 0 && this.textInsertBatch.length > 0) {
+      await this.flushTextInsertBatch();
+    }
 
     if (delay > 0) {
       logger.debug(`Auto Insert: Waiting ${delay} seconds before insertion`);

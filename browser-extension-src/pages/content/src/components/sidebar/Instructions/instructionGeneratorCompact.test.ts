@@ -917,21 +917,30 @@ test('generateInstructionsCompact gives zero-lookup signatures for IDE/Browser/S
   assert.ok(out.includes('More browser_* (5):'));
   assert.ok(out.includes('More swarm_* (9):'));
 
-  // Batch-first parallel + v0.9.0 parallel browser + New-Chat multi-agent model guidance on both Gemini and Claude hosts.
+  // Batch-first parallel + v0.10.0 Multi-agent / New Chat vs Parallel web pages routing on both Gemini and Claude hosts.
   assert.ok(out.includes('Batch-first parallel:'));
   assert.ok(out.includes('independent read-only calls'));
   assert.ok(out.includes('incrementing call_id'));
   assert.ok(out.includes('concurrently'));
-  assert.ok(out.includes('Parallel browser: use `browser_parallel_run`'));
+  assert.ok(out.includes('Multi-agent / New Chat: ALWAYS use `swarm_spawn_workers`'));
+  assert.ok(out.includes('minimized background pool'));
+  assert.ok(out.includes('per-agent `model` selection'));
+  assert.ok(out.includes('visible in Recent'));
+  assert.ok(out.includes('+ `swarm_wait`'));
+  assert.ok(out.includes('Parallel web pages: use `browser_parallel_run`'));
+  assert.ok(out.includes('ONLY to open/read/interact with web pages in parallel'));
   assert.ok(out.includes('without stealing focus'));
-  assert.ok(out.includes('New-Chat agents: `swarm_spawn_workers`'));
-  assert.ok(out.includes('per-worker `model`'));
-  assert.ok(out.includes('`background-pool` | `collapsed-group`'));
+  assert.ok(out.includes('NOT to spawn AI agents'));
+  assert.ok(
+    out.indexOf('Multi-agent / New Chat:') < out.indexOf('Parallel web pages:'),
+    'Multi-agent / New Chat routing line must appear before Parallel web pages',
+  );
 
   const claudeOut = withHost('claude.ai', () => generateInstructionsCompact(allTools, '', false, false));
   assert.ok(claudeOut.includes('Batch-first parallel:'));
-  assert.ok(claudeOut.includes('Parallel browser: use `browser_parallel_run`'));
-  assert.ok(claudeOut.includes('New-Chat agents: `swarm_spawn_workers`'));
+  assert.ok(claudeOut.includes('Multi-agent / New Chat: ALWAYS use `swarm_spawn_workers`'));
+  assert.ok(claudeOut.includes('Parallel web pages: use `browser_parallel_run`'));
+  assert.ok(claudeOut.includes('NOT to spawn AI agents'));
   assert.ok(claudeOut.includes('- browser_parallel_run(tasks: object[]) —'));
   assert.ok(claudeOut.includes('- repo_read_file(path) —'));
 
@@ -942,8 +951,63 @@ test('generateInstructionsCompact gives zero-lookup signatures for IDE/Browser/S
   const gatedOut = withHost('business.gemini.google', () =>
     generateInstructionsCompact(withoutParallelAndSwarm, '', false, false),
   );
-  assert.ok(!gatedOut.includes('Parallel browser:'), 'disabled browser_parallel_run must not emit guidance');
-  assert.ok(!gatedOut.includes('New-Chat agents:'), 'disabled swarm_spawn_workers must not emit guidance');
+  assert.ok(!gatedOut.includes('Parallel web pages:'), 'disabled browser_parallel_run must not emit guidance');
+  assert.ok(!gatedOut.includes('Multi-agent / New Chat:'), 'disabled swarm_spawn_workers must not emit guidance');
+
+  // Conditional gating: disabled swarm_wait must not be referenced in Multi-agent line.
+  const withoutSwarmWait = allTools.filter(t => t.name !== 'swarm_wait');
+  const gatedWaitOut = withHost('business.gemini.google', () =>
+    generateInstructionsCompact(withoutSwarmWait, '', false, false),
+  );
+  assert.ok(gatedWaitOut.includes('Multi-agent / New Chat: ALWAYS use `swarm_spawn_workers`'));
+  assert.ok(!gatedWaitOut.includes('+ `swarm_wait`'), 'disabled swarm_wait must not be referenced');
+});
+
+test('Hub-offline Browser + Swarm-only toolset promotes swarm_spawn_workers and swarm_wait to core with disambiguation hint', () => {
+  // Exact 7 browser-side virtual Swarm tools (no Hub IDE repo_* or swarm_cli_* tools),
+  // with swarm_spawn_workers and swarm_wait placed LAST to verify IDE_CORE_ORDER promotion.
+  const browserOnlySwarmTools = makeSwarmTools().filter(
+    t =>
+      !t.name.startsWith('swarm_cli_') &&
+      t.name !== 'swarm_worktree_merge',
+  );
+  assert.equal(browserOnlySwarmTools.length, 7);
+
+  const hubOfflineTools = [...make12BrowserTools(), ...browserOnlySwarmTools];
+  assert.equal(hubOfflineTools.length, 19);
+  assert.ok(!hubOfflineTools.some(t => t.name.startsWith('repo_')));
+
+  const { core, deferredGroups } = partitionToolsForCompactIndex(hubOfflineTools);
+  assert.deepEqual(
+    core.map(t => t.name),
+    [...BROWSER_CORE_ORDER, 'swarm_spawn_workers', 'swarm_wait'],
+  );
+  const byPrefix = new Map(deferredGroups.map(g => [g.prefix, g.names]));
+  assert.deepEqual(byPrefix.get('browser_'), ['get_selection', 'wait', 'open_tab', 'focus_tab', 'close_tab']);
+  assert.deepEqual(byPrefix.get('swarm_'), ['status', 'read_board', 'post', 'focus_worker', 'close_worker']);
+
+  for (const host of ['business.gemini.google', 'gemini.google.com', 'claude.ai']) {
+    const out = withHost(host, () => generateInstructionsCompact(hubOfflineTools, '', false, false));
+    assert.ok(out.includes('- swarm_spawn_workers(workers: {name, role, brief}[]) —'), `${host}: swarm_spawn_workers must be in core`);
+    assert.ok(out.includes('- swarm_wait() —'), `${host}: swarm_wait must be in core`);
+    assert.ok(out.includes('- browser_parallel_run(tasks: object[]) —'), `${host}: browser_parallel_run must be in core`);
+    assert.ok(out.includes('More swarm_* (5): status, read_board, post, focus_worker, close_worker'));
+    assert.ok(out.includes('Multi-agent / New Chat: ALWAYS use `swarm_spawn_workers`'));
+    assert.ok(out.includes('minimized background pool'));
+    assert.ok(out.includes('visible in Recent'));
+    assert.ok(out.includes('+ `swarm_wait`'));
+    assert.ok(out.includes('Parallel web pages: use `browser_parallel_run`'));
+    assert.ok(out.includes('ONLY to open/read/interact with web pages in parallel'));
+    assert.ok(out.includes('NOT to spawn AI agents'));
+    assert.ok(out.indexOf('Multi-agent / New Chat:') < out.indexOf('Parallel web pages:'));
+  }
+
+  const reminder = generateInstructionReminder(hubOfflineTools, false);
+  assert.ok(reminder.length < 760, `expected Hub-offline reminder < 760 chars, got ${reminder.length}`);
+  assert.ok(reminder.includes('swarm_spawn_workers'));
+  assert.ok(reminder.includes('swarm_wait'));
+  assert.ok(reminder.includes('browser_parallel_run'));
+  assert.ok(reminder.includes('Routing: New-Chat agents -> swarm_spawn_workers+swarm_wait; web pages only -> browser_parallel_run.'));
 });
 
 test('generateInstructionReminder respects REMINDER_BUDGET_* with 33 IDE + 12 Browser + Swarm tools', () => {

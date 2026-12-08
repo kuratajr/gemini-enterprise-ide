@@ -237,7 +237,7 @@ class PathPolicyError extends Error {
 }
 
 const HUB_SERVER_NAME = 'gemini-enterprise-ide';
-const HUB_SERVER_VERSION = '0.9.0';
+const HUB_SERVER_VERSION = '0.10.0';
 const MAX_MCP_BODY_BYTES = 8 * 1024 * 1024;
 const MAX_JSONRPC_BATCH = 64;
 const MAX_BATCH_READ_FILES = 20;
@@ -2651,6 +2651,7 @@ export class McpHubLeader {
     this.cachedAutoScan = null;
     this.cachedWorkspaceCtx = null;
     this.cachedSharedConfig = null;
+    this.fastCache.invalidateAllDirs();
     this.fastCache.clear();
     await this.audit.flush();
     this.emitState();
@@ -4403,6 +4404,7 @@ export class McpHubLeader {
 
     const result = await callBridge(inst, 'POST', '/apply-edit', body);
     this.fastCache.invalidatePath(safePath);
+    this.fastCache.invalidateAllDirs();
     return okResult({ workspaceId: inst.id, path: safePath, ...result });
   }
 
@@ -4433,6 +4435,26 @@ export class McpHubLeader {
     }
     if (!stat.isDirectory()) {
       return errorResult(`Path is not a directory: "${targetDir}"`);
+    }
+
+    interface CachedDirListResult {
+      root: string;
+      maxDepth: number;
+      maxEntries: number;
+      truncated: boolean;
+      engine: 'rg' | 'node';
+      count: number;
+      entries: Array<{ path: string; type: 'file' | 'dir' }>;
+    }
+
+    const dirCacheKey = `${normalizePathForCompare(targetDir)}\0${normalizePathForCompare(matchedRoot)}\0${maxDepth}\0${maxEntries}\0${allowSensitive ? '1' : '0'}`;
+    const cachedDir = this.fastCache.getDirList<CachedDirListResult>(dirCacheKey, stat.mtimeMs);
+    if (cachedDir) {
+      return okResult({
+        ...cachedDir,
+        durationMs: 0,
+        cached: true,
+      });
     }
 
     const fastLimit = Math.min(Math.max(maxEntries * 4, 400), 2000);
@@ -4493,15 +4515,21 @@ export class McpHubLeader {
     const truncated = fastList.truncated || allEntries.length > maxEntries;
     const entries = allEntries.slice(0, maxEntries);
 
-    return okResult({
+    const payload: CachedDirListResult = {
       root: targetDir,
       maxDepth,
       maxEntries,
       truncated,
       engine: fastList.engine,
-      durationMs: fastList.durationMs,
       count: entries.length,
       entries,
+    };
+    this.fastCache.setDirList(dirCacheKey, payload, stat.mtimeMs);
+
+    return okResult({
+      ...payload,
+      durationMs: fastList.durationMs,
+      cached: false,
     });
   }
 
@@ -5120,6 +5148,7 @@ export class McpHubLeader {
     if (safePath !== verifiedPath) {
       this.fastCache.invalidatePath(safePath);
     }
+    this.fastCache.invalidateAllDirs();
     this.emitState();
     const lineCount = args.content.length === 0 ? 0 : args.content.split(/\r?\n/).length;
 
@@ -5385,6 +5414,7 @@ export class McpHubLeader {
     const snapshot = await this.undo.captureBeforeMutation(safePath);
     await atomicWriteFile(safePath, updated);
     this.fastCache.invalidatePath(safePath);
+    this.fastCache.invalidateAllDirs();
     this.emitState();
 
     return okResult({
@@ -5558,6 +5588,7 @@ export class McpHubLeader {
       if (dstPath !== verifiedDst) {
         this.fastCache.invalidatePath(dstPath);
       }
+      this.fastCache.invalidateAllDirs();
     }
 
     return okResult({
@@ -5617,6 +5648,7 @@ export class McpHubLeader {
         );
       }
       await fs.promises.rmdir(safePath);
+      this.fastCache.invalidateAllDirs();
       return okResult({
         ok: true,
         path: safePath,
@@ -5636,6 +5668,7 @@ export class McpHubLeader {
     const snapshot = await this.undo.captureBeforeMutation(safePath);
     await fs.promises.unlink(safePath);
     this.fastCache.invalidatePath(safePath);
+    this.fastCache.invalidateAllDirs();
     this.emitState();
 
     return okResult({
@@ -5654,6 +5687,7 @@ export class McpHubLeader {
     if (result.path) {
       this.fastCache.invalidatePath(result.path);
     }
+    this.fastCache.invalidateAllDirs();
     this.emitState();
     return okResult(result);
   }

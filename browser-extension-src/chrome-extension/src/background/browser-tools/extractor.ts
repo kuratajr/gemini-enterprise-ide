@@ -1397,35 +1397,124 @@ export async function doInteract(
 }
 
 /**
- * Poll the page for a selector/text/url_substring match up to a deadline.
- * Runs in the page — self-contained, no imports/closures. ms/load waits are
- * handled service-worker-side and never reach this func.
+ * Event-driven wait for a selector/text/url_substring match up to a deadline
+ * using MutationObserver on document.documentElement plus a 120ms safety
+ * fallback interval. Runs in the page — 100% self-contained, no imports,
+ * no module-scope closures, no `.innerHTML`. ms/load waits are handled
+ * service-worker-side and never reach this func.
  */
 export async function waitInPage(
   kind: string,
   arg: string,
   timeoutMs: number,
 ): Promise<{ ok: boolean; matched: boolean; note: string; url: string; title: string }> {
-  const deadline = Date.now() + Math.min(Math.max(timeoutMs || 6000, 100), 20000);
+  const budgetMs = Math.min(Math.max(timeoutMs || 6000, 100), 20000);
+  const needle = (arg || '').toLowerCase();
   const test = (): boolean => {
     try {
       if (kind === 'selector') return !!document.querySelector(arg);
-      if (kind === 'text') return (document.body.innerText || '').toLowerCase().indexOf((arg || '').toLowerCase()) >= 0;
+      if (kind === 'text') {
+        const txt = document.body ? document.body.innerText || document.body.textContent || '' : '';
+        return txt.toLowerCase().indexOf(needle) >= 0;
+      }
       if (kind === 'url_substring') return location.href.indexOf(arg || '') >= 0;
-    } catch (e) {
+    } catch {
       return false;
     }
     return false;
   };
-  while (Date.now() < deadline) {
-    if (test()) return { ok: true, matched: true, note: 'matched ' + kind, url: location.href, title: document.title };
-    await new Promise(r => setTimeout(r, 150));
+
+  if (test()) {
+    return { ok: true, matched: true, note: 'matched ' + kind, url: location.href, title: document.title };
   }
-  return {
-    ok: false,
-    matched: false,
-    note: 'timeout waiting for ' + kind + ' "' + arg + '"',
-    url: location.href,
-    title: document.title,
-  };
+
+  return await new Promise<{ ok: boolean; matched: boolean; note: string; url: string; title: string }>(resolve => {
+    let settled = false;
+    let observer: MutationObserver | null = null;
+    let pollInterval: ReturnType<typeof setInterval> | null = null;
+    let pollTimeout: ReturnType<typeof setTimeout> | null = null;
+    let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (observer) {
+        try {
+          observer.disconnect();
+        } catch {
+          /* ignore */
+        }
+        observer = null;
+      }
+      if (pollInterval != null && typeof clearInterval === 'function') {
+        clearInterval(pollInterval);
+        pollInterval = null;
+      }
+      if (pollTimeout != null) {
+        clearTimeout(pollTimeout);
+        pollTimeout = null;
+      }
+      if (deadlineTimer != null) {
+        clearTimeout(deadlineTimer);
+        deadlineTimer = null;
+      }
+    };
+
+    const finish = (matched: boolean) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (matched) {
+        resolve({ ok: true, matched: true, note: 'matched ' + kind, url: location.href, title: document.title });
+      } else {
+        resolve({
+          ok: false,
+          matched: false,
+          note: 'timeout waiting for ' + kind + ' "' + arg + '"',
+          url: location.href,
+          title: document.title,
+        });
+      }
+    };
+
+    const check = () => {
+      if (settled) return;
+      if (test()) finish(true);
+    };
+
+    const root = document.documentElement || document.body;
+    if (root && typeof MutationObserver === 'function') {
+      try {
+        observer = new MutationObserver(() => {
+          check();
+        });
+        observer.observe(
+          root,
+          kind === 'text'
+            ? { childList: true, subtree: true, characterData: true }
+            : { childList: true, subtree: true, attributes: true },
+        );
+      } catch {
+        observer = null;
+      }
+    }
+
+    if (typeof setInterval === 'function') {
+      pollInterval = setInterval(check, 120);
+    } else {
+      const scheduleFallback = () => {
+        if (settled) return;
+        pollTimeout = setTimeout(() => {
+          check();
+          scheduleFallback();
+        }, 120);
+      };
+      scheduleFallback();
+    }
+
+    deadlineTimer = setTimeout(() => {
+      finish(test());
+    }, budgetMs);
+
+    // Re-check once after attaching observer to close any synchronous race window.
+    check();
+  });
 }

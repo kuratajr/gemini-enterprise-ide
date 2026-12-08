@@ -454,7 +454,13 @@ ${index}
 const REMINDER_BUDGET_NO_RTK = 760;
 const REMINDER_BUDGET_WITH_RTK = 850;
 
-const formatReminderBody = (coreList: string[], deferredCount: number, wcHint: string, rtkHint: string): string => {
+const formatReminderBody = (
+  coreList: string[],
+  deferredCount: number,
+  wcHint: string,
+  rtkHint: string,
+  routingHint = '',
+): string => {
   const coreNames = coreList.join(', ');
   const moreHint = deferredCount > 0 ? ` (+${deferredCount} more via tool_lookup)` : '';
   const summaryLine =
@@ -466,7 +472,7 @@ Emit raw \`\`\`jsonl (1 line/call, no Python/tool_code), incrementing id, then S
 \`\`\`jsonl
 {"tool":"TOOL_NAME","id":1,"args":{"PARAM":"VALUE"}}
 \`\`\`
-${summaryLine}${wcHint}${rtkHint}`;
+${summaryLine}${wcHint}${rtkHint}${routingHint}`;
 };
 
 /**
@@ -517,11 +523,19 @@ export const generateInstructionReminder = (tools: CompactToolInput[], useRtkWit
     rtkHintCompact = `\nRTK: ${wcRtk.runProcess} long reads: executable "rtk" + args (skip slow builds/scripts).`;
   }
 
+  const hasSwarmSpawn = hasToolNamed(tools, 'swarm_spawn_workers');
+  const hasSwarmWait = hasToolNamed(tools, 'swarm_wait');
+  const hasBrowserParallel = hasToolNamed(tools, 'browser_parallel_run');
+  const routingHint =
+    hasSwarmSpawn && hasBrowserParallel
+      ? `\nRouting: New-Chat agents -> swarm_spawn_workers${hasSwarmWait ? '+swarm_wait' : ''}; web pages only -> browser_parallel_run.`
+      : '';
+
   const maxChars = rtkHintFull ? REMINDER_BUDGET_WITH_RTK : REMINDER_BUDGET_NO_RTK;
-  const full = formatReminderBody(coreList, deferredCount, wcHintFull, rtkHintFull);
+  const full = formatReminderBody(coreList, deferredCount, wcHintFull, rtkHintFull, routingHint);
   if (full.length < maxChars) return full;
 
-  const compact = formatReminderBody(coreList, deferredCount, wcHintCompact, rtkHintCompact);
+  const compact = formatReminderBody(coreList, deferredCount, wcHintCompact, rtkHintCompact, routingHint);
   if (compact.length < maxChars) return compact;
 
   // Enforce hard budget for long namespaces or unusually long tool names by folding core
@@ -532,14 +546,25 @@ export const generateInstructionReminder = (tools: CompactToolInput[], useRtkWit
   while (trimmedCore.length > 0) {
     trimmedCore.pop();
     foldedCount++;
-    const candidate = formatReminderBody(trimmedCore, foldedCount, wcHintCompact, rtkHintCompact);
+    const candidate = formatReminderBody(trimmedCore, foldedCount, wcHintCompact, rtkHintCompact, routingHint);
     if (candidate.length < maxChars) return candidate;
   }
 
-  const withoutWc = formatReminderBody([], foldedCount, '', rtkHintCompact);
+  if (routingHint) {
+    const trimmedNoRouting = [...coreList];
+    let foldedNoRouting = deferredCount;
+    while (trimmedNoRouting.length > 0) {
+      trimmedNoRouting.pop();
+      foldedNoRouting++;
+      const candidate = formatReminderBody(trimmedNoRouting, foldedNoRouting, wcHintCompact, rtkHintCompact, '');
+      if (candidate.length < maxChars) return candidate;
+    }
+  }
+
+  const withoutWc = formatReminderBody([], foldedCount, '', rtkHintCompact, '');
   if (withoutWc.length < maxChars) return withoutWc;
 
-  return formatReminderBody([], foldedCount, '', '');
+  return formatReminderBody([], foldedCount, '', '', '');
 };
 
 const hasToolNamed = (tools: CompactToolInput[], target: string): boolean =>
@@ -579,16 +604,17 @@ export const generateInstructionsCompact = (
   const schemaExample =
     core.find(t => /(?:^|\.|__)run_shell$/.test(t.name))?.name ?? core[0]?.name ?? tools[0]?.name ?? 'TOOL_NAME';
 
-  const parallelBrowserLine = hasToolNamed(tools, 'browser_parallel_run')
-    ? '\n- Parallel browser: use `browser_parallel_run` (1-10 tasks) for concurrent background tab actions, reads, or screenshots without stealing focus.'
-    : '';
+  const hasSwarmWait = hasToolNamed(tools, 'swarm_wait');
   const newChatAgentLine = hasToolNamed(tools, 'swarm_spawn_workers')
-    ? '\n- New-Chat agents: `swarm_spawn_workers` spawns isolated background chats with optional per-worker `model` (e.g. `Gemini 2.5 Pro`, `Flash`, `Thinking`) and `windowMode` (`background-pool` | `collapsed-group`).'
+    ? `\n- Multi-agent / New Chat: ALWAYS use \`swarm_spawn_workers\` (spawns isolated Gemini New-Chat agents in a minimized background pool with per-agent \`model\` selection, visible in Recent)${hasSwarmWait ? ' + `swarm_wait`' : ''}.`
+    : '';
+  const parallelBrowserLine = hasToolNamed(tools, 'browser_parallel_run')
+    ? '\n- Parallel web pages: use `browser_parallel_run` (1-10 tasks) ONLY to open/read/interact with web pages in parallel without stealing focus (NOT to spawn AI agents).'
     : '';
 
   const mechanics = `HOW TO CALL
 - Emit raw \`\`\`jsonl, then STOP for <function_result> (never fabricate or use Python/tool_code).
-- Batch-first parallel: emit multiple independent read-only calls (e.g. reading multiple files or running searches) in one reply with incrementing call_id so the extension executes them concurrently.${parallelBrowserLine}${newChatAgentLine}
+- Batch-first parallel: emit multiple independent read-only calls (e.g. reading multiple files or running searches) in one reply with incrementing call_id so the extension executes them concurrently.${newChatAgentLine}${parallelBrowserLine}
 - Dependent calls wait for next reply. Call only listed or tool_lookup tools (+ bare get_tool_schema/tool_lookup); pass required params verbatim; ask if missing.
 
 ${CALL_FORMAT}
