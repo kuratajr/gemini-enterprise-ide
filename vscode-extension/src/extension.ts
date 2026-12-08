@@ -63,6 +63,7 @@ interface ExtensionSettings {
   extraMcpConfigPath: string;
   enableShellTool: boolean;
   enableCliWorkers: boolean;
+  maxCliSwarmWorkers: number;
   allowSensitiveRead: boolean;
   requireHubAuth: boolean;
   enableTerminalControl: boolean;
@@ -121,6 +122,7 @@ class BridgeController {
       getExtraMcpConfigPath: () => this.getSettings().extraMcpConfigPath,
       isShellToolEnabled: () => this.getSettings().enableShellTool,
       isCliWorkersEnabled: () => this.getSettings().enableCliWorkers,
+      getMaxCliSwarmWorkers: () => this.getSettings().maxCliSwarmWorkers,
       isSensitiveReadAllowed: () => this.getSettings().allowSensitiveRead,
       isTerminalControlEnabled: () => this.getSettings().enableTerminalControl,
       isTerminalReadOnly: () => this.getSettings().terminalReadOnly,
@@ -303,6 +305,11 @@ class BridgeController {
     const extraMcpConfigPath = typeof rawExtraConfigPath === 'string' ? rawExtraConfigPath.trim() : '';
     const enableShellTool = cfg.get<boolean>('enableShellTool', false);
     const enableCliWorkers = cfg.get<boolean>('enableCliWorkers', false);
+    const rawMaxCliSwarmWorkers = cfg.get<number>('maxCliSwarmWorkers', 6);
+    const maxCliSwarmWorkers =
+      typeof rawMaxCliSwarmWorkers === 'number' && Number.isFinite(rawMaxCliSwarmWorkers)
+        ? Math.max(1, Math.min(10, Math.floor(rawMaxCliSwarmWorkers)))
+        : 6;
     const allowSensitiveRead = cfg.get<boolean>('allowSensitiveRead', false);
     const requireHubAuth = cfg.get<boolean>('requireHubAuth', true);
     const enableTerminalControl = cfg.get<boolean>('enableTerminalControl', true);
@@ -319,6 +326,7 @@ class BridgeController {
       extraMcpConfigPath,
       enableShellTool,
       enableCliWorkers,
+      maxCliSwarmWorkers,
       allowSensitiveRead,
       requireHubAuth,
       enableTerminalControl,
@@ -389,6 +397,7 @@ class BridgeController {
       event.affectsConfiguration('geminiIde.chatSplitRatio') ||
       event.affectsConfiguration('geminiIde.enableShellTool') ||
       event.affectsConfiguration('geminiIde.enableCliWorkers') ||
+      event.affectsConfiguration('geminiIde.maxCliSwarmWorkers') ||
       event.affectsConfiguration('geminiIde.allowSensitiveRead') ||
       event.affectsConfiguration('geminiIde.enableTerminalControl') ||
       event.affectsConfiguration('geminiIde.terminalReadOnly')

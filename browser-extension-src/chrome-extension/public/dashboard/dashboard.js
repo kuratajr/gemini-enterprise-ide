@@ -1,12 +1,13 @@
 'use strict';
 
 (function initPowertoolsDashboard() {
-  const extApi =
+  const api =
     typeof globalThis.browser !== 'undefined' && globalThis.browser?.runtime
       ? globalThis.browser
       : globalThis.chrome;
+  const extApi = api;
   const usesPromiseApi =
-    typeof globalThis.browser !== 'undefined' && globalThis.browser?.runtime === extApi?.runtime;
+    typeof globalThis.browser !== 'undefined' && globalThis.browser?.runtime === api?.runtime;
 
   function callExtApi(fn, ...args) {
     return new Promise((resolve, reject) => {
@@ -50,7 +51,16 @@
   const USAGE_STORAGE_KEY = 'mcp_ge_usage_v1';
   const SWARM_STORAGE_KEY = 'mcp_ge_swarm_v1';
   const DASHBOARD_INITIAL_TAB_KEY = 'mcp_dashboard_initial_tab';
+  const AUTOMATION_PROFILE_KEY = 'mcp_automation_profile';
+  const AI_CURSOR_MODE_KEY = 'mcp_ai_cursor_mode';
+  const BROWSER_CDP_ENABLED_KEY = 'mcp_browser_cdp_enabled';
+  const SWARM_MAX_WORKERS_KEY = 'mcp_swarm_max_workers';
+  const LATENCY_METRICS_KEY = 'mcp_latency_metrics_v1';
   const VALID_TABS = new Set(['overview', 'logs', 'servers', 'swarm']);
+  const VALID_SPEED_PROFILES = new Set(['turbo', 'balanced', 'careful']);
+  const VALID_CURSOR_MODES = new Set(['fast', 'normal', 'off']);
+  const VALID_SWARM_FILTERS = new Set(['all', 'browser', 'cli', 'active']);
+  const CLI_ENGINES = ['claude', 'codex', 'gemini', 'agy'];
   const LEGACY_ACCOUNT_ID = 'legacy';
   const LEGACY_ACCOUNT_LABEL = 'Lịch sử trước v0.3.1';
   const FIVE_HOURS_MS = 5 * 60 * 60 * 1000;
@@ -79,12 +89,48 @@
       error: null,
     },
     screenshot: null,
+    controls: {
+      automationProfile: 'turbo',
+      aiCursorMode: 'fast',
+      cdpEnabled: false,
+      cdpSupported: false,
+      cdpPermissionGranted: false,
+      swarmMaxWorkers: 8,
+      latencyMetrics: [],
+    },
     swarm: {
       seq: 0,
       activeCount: 0,
-      maxWorkers: 4,
+      maxWorkers: 8,
       workers: [],
       messages: [],
+    },
+    hubSwarm: {
+      available: false,
+      error: null,
+      maxConcurrent: 6,
+      queued: 0,
+      running: 0,
+      completed: 0,
+      total: 0,
+      runs: [],
+      installedEngines: [],
+    },
+    swarmFilter: 'all',
+    fanoutBusy: false,
+    drawer: {
+      open: false,
+      mode: 'logs',
+      runId: null,
+      name: '',
+      engine: '',
+      branch: '',
+      loading: false,
+      meta: '',
+      content: '',
+      canMerge: false,
+      merging: false,
+      strategy: 'merge',
     },
     logFilter: {
       model: '',
@@ -127,6 +173,24 @@
     kpiTtftSub: document.getElementById('kpi-ttft-sub'),
     kpiToolRate: document.getElementById('kpi-tool-rate'),
     kpiToolSub: document.getElementById('kpi-tool-sub'),
+
+    speedLatencyPill: document.getElementById('speed-latency-pill'),
+    speedLatencyText: document.getElementById('speed-latency-text'),
+    speedProfileHint: document.getElementById('speed-profile-hint'),
+    speedProfileButtons: Array.from(document.querySelectorAll('[data-speed-profile]')),
+    aiCursorHint: document.getElementById('ai-cursor-hint'),
+    cursorModeButtons: Array.from(document.querySelectorAll('[data-cursor-mode]')),
+    cdpControlTile: document.getElementById('cdp-control-tile'),
+    cdpInputBadge: document.getElementById('cdp-input-badge'),
+    cdpInputToggle: document.getElementById('cdp-input-toggle'),
+    cdpInputStatus: document.getElementById('cdp-input-status'),
+    swarmMaxHint: document.getElementById('swarm-max-hint'),
+    swarmMaxWorkersSelect: document.getElementById('swarm-max-workers-select'),
+    latencyExecAvg: document.getElementById('latency-exec-avg'),
+    latencyInsertAvg: document.getElementById('latency-insert-avg'),
+    latencySubmitAvg: document.getElementById('latency-submit-avg'),
+    latencySampleCount: document.getElementById('latency-sample-count'),
+    latencyLastTool: document.getElementById('latency-last-tool'),
 
     heatmapMonths: document.getElementById('heatmap-months'),
     heatmapGrid: document.getElementById('heatmap-grid'),
@@ -188,7 +252,31 @@
     swarmSummaryMeta: document.getElementById('swarm-summary-meta'),
     refreshSwarmBtn: document.getElementById('refresh-swarm-btn'),
     stopAllSwarmBtn: document.getElementById('stop-all-swarm-btn'),
-    swarmWorkersGrid: document.getElementById('swarm-workers-grid'),
+    swarmKpiTabs: document.getElementById('swarm-kpi-tabs'),
+    swarmKpiCli: document.getElementById('swarm-kpi-cli'),
+    swarmInstalledEngines: document.getElementById('swarm-installed-engines'),
+    swarmKpiSeq: document.getElementById('swarm-kpi-seq'),
+    swarmFanoutForm: document.getElementById('swarm-fanout-form'),
+    swarmFanoutHint: document.getElementById('swarm-fanout-hint'),
+    swarmFanoutMode: document.getElementById('swarm-fanout-mode'),
+    swarmFanoutCount: document.getElementById('swarm-fanout-count'),
+    swarmFanoutWorktree: document.getElementById('swarm-fanout-worktree'),
+    swarmFanoutPrompt: document.getElementById('swarm-fanout-prompt'),
+    swarmFanoutSubmit: document.getElementById('swarm-fanout-submit'),
+    swarmUnifiedCount: document.getElementById('swarm-unified-count'),
+    swarmFilterButtons: Array.from(document.querySelectorAll('[data-swarm-filter]')),
+    swarmUnifiedTbody: document.getElementById('swarm-unified-tbody'),
+    swarmInspectorDrawer: document.getElementById('swarm-inspector-drawer'),
+    swarmDrawerModePill: document.getElementById('swarm-drawer-mode-pill'),
+    swarmDrawerTitle: document.getElementById('swarm-drawer-title'),
+    swarmDrawerBranchChip: document.getElementById('swarm-drawer-branch-chip'),
+    swarmDrawerStrategy: document.getElementById('swarm-drawer-strategy'),
+    swarmDrawerMergeBtn: document.getElementById('swarm-drawer-merge-btn'),
+    swarmDrawerRefreshBtn: document.getElementById('swarm-drawer-refresh-btn'),
+    swarmDrawerCopyBtn: document.getElementById('swarm-drawer-copy-btn'),
+    swarmDrawerCloseBtn: document.getElementById('swarm-drawer-close-btn'),
+    swarmDrawerMeta: document.getElementById('swarm-drawer-meta'),
+    swarmDrawerPre: document.getElementById('swarm-drawer-pre'),
     swarmBoardCount: document.getElementById('swarm-board-count'),
     swarmBoardFeed: document.getElementById('swarm-board-feed'),
 
@@ -626,6 +714,296 @@
     renderServersTab();
   }
 
+  function normalizeAutomationProfile(value) {
+    const raw = typeof value === 'string' ? value.trim().toLowerCase() : '';
+    return VALID_SPEED_PROFILES.has(raw) ? raw : 'turbo';
+  }
+
+  function normalizeAiCursorMode(value) {
+    const raw = typeof value === 'string' ? value.trim().toLowerCase() : '';
+    return VALID_CURSOR_MODES.has(raw) ? raw : 'fast';
+  }
+
+  function normalizeSwarmMaxWorkers(value) {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return 8;
+    return Math.min(12, Math.max(4, Math.round(n)));
+  }
+
+  function isCdpPlatformSupported() {
+    if (detectClientBrowserFamily() === 'Firefox') return false;
+    return Boolean(api?.debugger);
+  }
+
+  function computeLatencyStats(samples) {
+    const list = Array.isArray(samples) ? samples : [];
+    let totalSum = 0;
+    let totalCount = 0;
+    let execSum = 0;
+    let execCount = 0;
+    let insertSum = 0;
+    let insertCount = 0;
+    let submitSum = 0;
+    let submitCount = 0;
+    let lastSample = null;
+
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue;
+      const execMs = Number(item.execMs);
+      const insertMs = Number(item.insertMs);
+      const submitMs = Number(item.submitMs);
+      let sampleTotal = 0;
+      let hasAny = false;
+
+      if (item.execMs !== undefined && item.execMs !== null && Number.isFinite(execMs) && execMs >= 0) {
+        execSum += execMs;
+        execCount += 1;
+        sampleTotal += execMs;
+        hasAny = true;
+      }
+      if (item.insertMs !== undefined && item.insertMs !== null && Number.isFinite(insertMs) && insertMs >= 0) {
+        insertSum += insertMs;
+        insertCount += 1;
+        sampleTotal += insertMs;
+        hasAny = true;
+      }
+      if (item.submitMs !== undefined && item.submitMs !== null && Number.isFinite(submitMs) && submitMs >= 0) {
+        submitSum += submitMs;
+        submitCount += 1;
+        sampleTotal += submitMs;
+        hasAny = true;
+      }
+      if (hasAny) {
+        totalSum += sampleTotal;
+        totalCount += 1;
+        lastSample = item;
+      }
+    }
+
+    return {
+      count: totalCount,
+      avgTotalMs: totalCount > 0 ? totalSum / totalCount : null,
+      avgExecMs: execCount > 0 ? execSum / execCount : null,
+      avgInsertMs: insertCount > 0 ? insertSum / insertCount : null,
+      avgSubmitMs: submitCount > 0 ? submitSum / submitCount : null,
+      lastSample,
+    };
+  }
+
+  function formatElapsedDuration(startTs, endTs) {
+    const start = Number(startTs);
+    if (!Number.isFinite(start) || start <= 0) return '--';
+    const end = Number.isFinite(Number(endTs)) && Number(endTs) > 0 ? Number(endTs) : Date.now();
+    const diffMs = Math.max(0, end - start);
+    if (diffMs < 1000) return `${Math.round(diffMs)}ms`;
+    const totalSec = diffMs / 1000;
+    if (totalSec < 60) return `${totalSec.toFixed(1)}s`;
+    const mins = Math.floor(totalSec / 60);
+    const secs = Math.floor(totalSec % 60);
+    if (mins < 60) return `${mins}m ${secs}s`;
+    const hrs = Math.floor(mins / 60);
+    return `${hrs}h ${mins % 60}m`;
+  }
+
+  function speedProfileHintText(profile) {
+    switch (profile) {
+      case 'balanced':
+        return 'Balanced · 0.3s / 0.2s / 0.5s';
+      case 'careful':
+        return 'Careful · 2s / 2s / 2s';
+      default:
+        return 'Turbo · 0s delay (<0.8s)';
+    }
+  }
+
+  function cursorModeHintText(mode) {
+    switch (mode) {
+      case 'normal':
+        return 'Normal · 260ms glide';
+      case 'off':
+        return 'Off · Ẩn con trỏ AI';
+      default:
+        return 'Fast · 130ms glide';
+    }
+  }
+
+  async function saveLocalStorageKeys(patch) {
+    if (!api?.storage?.local?.set) return false;
+    try {
+      await callExtApi(api.storage.local.set.bind(api.storage.local), patch);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function loadControlPreferences() {
+    const cdpSupported = isCdpPlatformSupported();
+    state.controls.cdpSupported = cdpSupported;
+
+    try {
+      if (api?.storage?.local?.get) {
+        const stored = await callExtApi(api.storage.local.get.bind(api.storage.local), [
+          AUTOMATION_PROFILE_KEY,
+          AI_CURSOR_MODE_KEY,
+          BROWSER_CDP_ENABLED_KEY,
+          SWARM_MAX_WORKERS_KEY,
+          LATENCY_METRICS_KEY,
+        ]);
+        state.controls.automationProfile = normalizeAutomationProfile(stored?.[AUTOMATION_PROFILE_KEY]);
+        state.controls.aiCursorMode = normalizeAiCursorMode(stored?.[AI_CURSOR_MODE_KEY]);
+        state.controls.cdpEnabled = cdpSupported ? Boolean(stored?.[BROWSER_CDP_ENABLED_KEY]) : false;
+        state.controls.swarmMaxWorkers = normalizeSwarmMaxWorkers(stored?.[SWARM_MAX_WORKERS_KEY]);
+        state.controls.latencyMetrics = Array.isArray(stored?.[LATENCY_METRICS_KEY])
+          ? stored[LATENCY_METRICS_KEY]
+          : [];
+        if (!state.swarm.workers.length) {
+          state.swarm.maxWorkers = state.controls.swarmMaxWorkers;
+        }
+      }
+    } catch {
+      // Keep safe defaults.
+    }
+
+    state.controls.cdpPermissionGranted = cdpSupported;
+
+    renderSpeedAndCursorCard();
+    renderGlobalBadges();
+  }
+
+  async function handleSetAutomationProfile(profile) {
+    const next = normalizeAutomationProfile(profile);
+    state.controls.automationProfile = next;
+    renderSpeedAndCursorCard();
+    const ok = await saveLocalStorageKeys({ [AUTOMATION_PROFILE_KEY]: next });
+    showToast(ok ? `Đã chuyển MCP Speed sang ${next.toUpperCase()}` : 'Không thể lưu MCP Speed', !ok);
+  }
+
+  async function handleSetAiCursorMode(mode) {
+    const next = normalizeAiCursorMode(mode);
+    state.controls.aiCursorMode = next;
+    renderSpeedAndCursorCard();
+    const ok = await saveLocalStorageKeys({ [AI_CURSOR_MODE_KEY]: next });
+    showToast(ok ? `Đã đặt AI Visual Cursor: ${next.toUpperCase()}` : 'Không thể lưu AI Cursor', !ok);
+  }
+
+  async function handleToggleCdpInput() {
+    if (!state.controls.cdpSupported) {
+      showToast('Trusted CDP Input không hỗ trợ trên Firefox (tự dùng W3C DOM Events)', true);
+      return;
+    }
+
+    const nextEnabled = !state.controls.cdpEnabled;
+    state.controls.cdpEnabled = nextEnabled;
+    state.controls.cdpPermissionGranted = true;
+    renderSpeedAndCursorCard();
+    const ok = await saveLocalStorageKeys({ [BROWSER_CDP_ENABLED_KEY]: nextEnabled });
+    showToast(
+      ok
+        ? nextEnabled
+          ? 'Đã bật Trusted CDP Input (isTrusted: true)'
+          : 'Đã tắt Trusted CDP Input (dùng W3C DOM Events)'
+        : 'Không thể lưu trạng thái Trusted CDP Input',
+      !ok,
+    );
+  }
+
+  async function handleSetSwarmMaxWorkers(rawVal) {
+    const nextMax = normalizeSwarmMaxWorkers(rawVal);
+    state.controls.swarmMaxWorkers = nextMax;
+    state.swarm.maxWorkers = nextMax;
+    renderSpeedAndCursorCard();
+    renderGlobalBadges();
+    renderSwarmTab();
+    const ok = await saveLocalStorageKeys({ [SWARM_MAX_WORKERS_KEY]: nextMax });
+    showToast(ok ? `Đã đặt giới hạn Max Swarm Tabs: ${nextMax}` : 'Không thể lưu Max Swarm Tabs', !ok);
+  }
+
+  function renderSpeedAndCursorCard() {
+    const ctrl = state.controls;
+
+    if (els.speedProfileHint) {
+      els.speedProfileHint.textContent = speedProfileHintText(ctrl.automationProfile);
+    }
+    for (const btn of els.speedProfileButtons) {
+      const isSelected = btn.dataset.speedProfile === ctrl.automationProfile;
+      btn.classList.toggle('is-active', isSelected);
+      btn.setAttribute('aria-pressed', String(isSelected));
+    }
+
+    if (els.aiCursorHint) {
+      els.aiCursorHint.textContent = cursorModeHintText(ctrl.aiCursorMode);
+    }
+    for (const btn of els.cursorModeButtons) {
+      const isSelected = btn.dataset.cursorMode === ctrl.aiCursorMode;
+      btn.classList.toggle('is-active', isSelected);
+      btn.setAttribute('aria-pressed', String(isSelected));
+    }
+
+    if (els.cdpControlTile && els.cdpInputToggle && els.cdpInputStatus && els.cdpInputBadge) {
+      if (!ctrl.cdpSupported) {
+        els.cdpControlTile.classList.add('is-unsupported');
+        els.cdpInputToggle.disabled = true;
+        els.cdpInputToggle.setAttribute('aria-checked', 'false');
+        els.cdpInputToggle.classList.add('is-hidden');
+        els.cdpInputBadge.textContent = 'Firefox · N/A';
+        els.cdpInputStatus.textContent = 'Không hỗ trợ trên Firefox (api.debugger vắng mặt — tự dùng W3C Events)';
+      } else {
+        els.cdpControlTile.classList.remove('is-unsupported');
+        els.cdpInputToggle.disabled = false;
+        els.cdpInputToggle.classList.remove('is-hidden');
+        els.cdpInputToggle.setAttribute('aria-checked', String(ctrl.cdpEnabled));
+        if (ctrl.cdpEnabled) {
+          els.cdpInputBadge.textContent = 'CDP Active';
+          els.cdpInputStatus.textContent = 'Đang bật · isTrusted: true';
+        } else {
+          els.cdpInputBadge.textContent = 'Chromium opt-in';
+          els.cdpInputStatus.textContent = 'Tắt · Dùng W3C DOM Events';
+        }
+      }
+    }
+
+    if (els.swarmMaxWorkersSelect) {
+      const allowedValues = ['4', '6', '8', '10', '12'];
+      const nearest = allowedValues.reduce((best, curr) =>
+        Math.abs(Number(curr) - ctrl.swarmMaxWorkers) < Math.abs(Number(best) - ctrl.swarmMaxWorkers) ? curr : best,
+      );
+      els.swarmMaxWorkersSelect.value = nearest;
+    }
+    if (els.swarmMaxHint) {
+      els.swarmMaxHint.textContent = `Hiện tại: ${ctrl.swarmMaxWorkers} tabs`;
+    }
+
+    const stats = computeLatencyStats(ctrl.latencyMetrics);
+    if (els.speedLatencyPill && els.speedLatencyText) {
+      els.speedLatencyPill.classList.remove('status-ok', 'status-warn', 'status-danger', 'status-neutral');
+      if (stats.avgTotalMs === null) {
+        els.speedLatencyPill.classList.add('status-neutral');
+        els.speedLatencyText.textContent = 'Độ trễ TB: --';
+        els.speedLatencyPill.title = 'Chưa có dữ liệu từ mcp_latency_metrics_v1';
+      } else {
+        const cls =
+          stats.avgTotalMs <= 1000 ? 'status-ok' : stats.avgTotalMs <= 3000 ? 'status-warn' : 'status-danger';
+        els.speedLatencyPill.classList.add(cls);
+        els.speedLatencyText.textContent = `Độ trễ TB: ${formatDurationMs(stats.avgTotalMs)} (${stats.count} mẫu)`;
+        els.speedLatencyPill.title = `Exec TB: ${formatDurationMs(stats.avgExecMs)} · Insert TB: ${formatDurationMs(stats.avgInsertMs)} · Submit TB: ${formatDurationMs(stats.avgSubmitMs)}`;
+      }
+    }
+
+    if (els.latencyExecAvg) els.latencyExecAvg.textContent = formatDurationMs(stats.avgExecMs);
+    if (els.latencyInsertAvg) els.latencyInsertAvg.textContent = formatDurationMs(stats.avgInsertMs);
+    if (els.latencySubmitAvg) els.latencySubmitAvg.textContent = formatDurationMs(stats.avgSubmitMs);
+    if (els.latencySampleCount) els.latencySampleCount.textContent = String(stats.count);
+    if (els.latencyLastTool) {
+      if (stats.lastSample) {
+        const toolName = stats.lastSample.toolName || 'tool';
+        els.latencyLastTool.textContent = `Gần nhất: ${toolName} (${formatRelativeTime(stats.lastSample.ts)})`;
+      } else {
+        els.latencyLastTool.textContent = 'Chưa có mẫu đo mcp_latency_metrics_v1';
+      }
+    }
+  }
+
   async function loadLastScreenshot() {
     const res = await sendRuntimeMessage({ type: 'mcp:browser-get-last-screenshot' });
     if (res && res.ok) {
@@ -634,19 +1012,71 @@
     renderScreenshotPreview();
   }
 
-  async function loadSwarmState() {
-    const res = await sendRuntimeMessage({ type: 'mcp:swarm-get-state' });
+  async function fetchBrowserSwarmState() {
+    let res = await sendRuntimeMessage({ type: 'mcp:get-swarm-dashboard-state' });
+    if (!res || !res.ok) {
+      const fallback = await sendRuntimeMessage({ type: 'mcp:swarm-get-state' });
+      if (fallback && fallback.ok) res = fallback;
+    }
     if (res && res.ok) {
       state.swarm = {
         seq: Number(res.seq) || 0,
         activeCount: Number(res.activeCount) || 0,
-        maxWorkers: Number(res.maxWorkers) || 4,
+        maxWorkers: Number(res.maxWorkers) || state.controls.swarmMaxWorkers || 8,
         workers: Array.isArray(res.workers) ? res.workers : [],
         messages: Array.isArray(res.messages) ? res.messages : [],
       };
     }
+  }
+
+  async function fetchHubSwarmAgents() {
+    const res = await sendRuntimeMessage({ type: 'mcp:swarm-hub-agents' });
+    const data = res && res.data && typeof res.data === 'object' && Array.isArray(res.data.runs) ? res.data : res;
+    if (res && res.ok && data) {
+      const runs = Array.isArray(data.runs) ? data.runs : [];
+      const running = Number.isFinite(Number(data.running))
+        ? Number(data.running)
+        : runs.filter(r => r && r.status === 'running').length;
+      const queued = Number.isFinite(Number(data.queued))
+        ? Number(data.queued)
+        : runs.filter(r => r && r.status === 'queued').length;
+      state.hubSwarm = {
+        available: true,
+        error: null,
+        maxConcurrent: Number(data.maxConcurrent) || 6,
+        queued,
+        running,
+        completed: Number(data.completed) || 0,
+        total: Number(data.total) || runs.length,
+        runs,
+        installedEngines: Array.isArray(data.installedEngines) ? data.installedEngines : [],
+      };
+    } else {
+      state.hubSwarm = {
+        ...state.hubSwarm,
+        available: false,
+        error: res?.error || 'Hub CLI Swarm chưa kết nối',
+        queued: 0,
+        running: 0,
+        runs: Array.isArray(state.hubSwarm.runs) ? state.hubSwarm.runs : [],
+      };
+    }
+  }
+
+  async function loadSwarmState() {
+    await Promise.all([fetchBrowserSwarmState(), fetchHubSwarmAgents()]);
     renderGlobalBadges();
     renderSwarmTab();
+    if (state.drawer.open && state.drawer.mode === 'logs' && state.drawer.runId && !state.drawer.loading) {
+      const activeRun = (state.hubSwarm.runs || []).find(r => r && r.runId === state.drawer.runId);
+      if (activeRun && (activeRun.status === 'running' || activeRun.status === 'queued')) {
+        void refreshActiveDrawer(true);
+      }
+    }
+  }
+
+  function getActiveCliSwarmCount() {
+    return (Number(state.hubSwarm.running) || 0) + (Number(state.hubSwarm.queued) || 0);
   }
 
   function renderGlobalBadges() {
@@ -672,16 +1102,20 @@
       }
     }
 
+    const browserActive = Number(state.swarm.activeCount) || 0;
+    const browserMax = Number(state.swarm.maxWorkers) || state.controls.swarmMaxWorkers || 8;
+    const cliActive = getActiveCliSwarmCount();
+    const totalActive = browserActive + cliActive;
+
     if (els.globalSwarmPill && els.globalSwarmText) {
       els.globalSwarmPill.classList.remove('status-ok', 'status-warn', 'status-neutral');
-      const active = state.swarm.activeCount;
-      const max = state.swarm.maxWorkers;
-      els.globalSwarmPill.classList.add(active > 0 ? 'status-ok' : 'status-neutral');
-      els.globalSwarmText.textContent = `Swarm: ${active} / ${max}`;
+      els.globalSwarmPill.classList.add(totalActive > 0 ? 'status-ok' : 'status-neutral');
+      els.globalSwarmText.textContent =
+        cliActive > 0 ? `Swarm: ${browserActive}/${browserMax}T · ${cliActive}C` : `Swarm: ${browserActive} / ${browserMax}`;
     }
 
     if (els.tabBadgeSwarm) {
-      els.tabBadgeSwarm.textContent = String(state.swarm.activeCount);
+      els.tabBadgeSwarm.textContent = String(totalActive);
     }
   }
 
@@ -1593,7 +2027,7 @@
 
     if (!state.hub.online || !state.hub.data) {
       els.hubOfflineBanner.classList.remove('is-hidden');
-      els.hubOfflineBanner.textContent = `Không thể kết nối tới MCP Hub (${state.hub.endpoint}). ${state.hub.error ? `Chi tiết: ${state.hub.error}. ` : ''}Hãy mở VS Code (Gemini Enterprise IDE Bridge v0.6.0) hoặc khởi chạy ge-hub Daemon để kích hoạt Hub.`;
+      els.hubOfflineBanner.textContent = `Không thể kết nối tới MCP Hub (${state.hub.endpoint}). ${state.hub.error ? `Chi tiết: ${state.hub.error}. ` : ''}Hãy mở VS Code (Gemini Enterprise IDE Bridge v0.7.0) hoặc khởi chạy ge-hub Daemon để kích hoạt Hub.`;
       if (els.extraServersCount) els.extraServersCount.textContent = 'Hub offline';
       renderHubSecurityAndJobs(null);
       renderTerminalsCard(null);
@@ -1609,7 +2043,7 @@
 
     const tiles = [
       { label: 'Trạng thái Hub', value: 'Connected' },
-      { label: 'Phiên bản', value: h.version ? `v${h.version}` : 'v0.6.0' },
+      { label: 'Phiên bản', value: h.version ? `v${h.version}` : 'v0.7.0' },
       { label: 'Vai trò (Leader)', value: String(roleLabel) },
       { label: 'Cổng (Port)', value: String(h.port ?? 3006) },
       { label: 'Tổng Tools', value: `${totalTools} (${builtInTools} core + ${aggregatedTools} extra)` },
@@ -1719,90 +2153,652 @@
   }
 
   function statusMetaForWorker(status) {
-    switch (status) {
+    switch (String(status || '').toLowerCase()) {
       case 'working':
-        return { cls: 'status-ok', label: 'Working' };
+        return { cls: 'status-ok', label: 'Working', active: true };
+      case 'running':
+        return { cls: 'status-ok', label: 'Running', active: true };
       case 'spawning':
-        return { cls: 'status-warn', label: 'Spawning' };
+        return { cls: 'status-warn', label: 'Spawning', active: true };
+      case 'queued':
+        return { cls: 'status-warn', label: 'Queued', active: true };
       case 'waiting':
-        return { cls: 'status-info', label: 'Waiting' };
+        return { cls: 'status-info', label: 'Waiting', active: true };
       case 'done':
-        return { cls: 'status-gold', label: 'Done' };
+        return { cls: 'status-gold', label: 'Done', active: false };
+      case 'succeeded':
+        return { cls: 'status-gold', label: 'Succeeded', active: false };
       case 'error':
-        return { cls: 'status-danger', label: 'Error' };
+        return { cls: 'status-danger', label: 'Error', active: false };
+      case 'failed':
+        return { cls: 'status-danger', label: 'Failed', active: false };
+      case 'timed_out':
+        return { cls: 'status-danger', label: 'Timed Out', active: false };
+      case 'cancelled':
+        return { cls: 'status-neutral', label: 'Cancelled', active: false };
       default:
-        return { cls: 'status-neutral', label: 'Closed' };
+        return { cls: 'status-neutral', label: 'Closed', active: false };
+    }
+  }
+
+  function enginePillMeta(kind, engine) {
+    if (kind === 'browser') {
+      return { cls: 'engine-pill engine-ge-tab', label: 'GE Tab' };
+    }
+    switch (String(engine || '').toLowerCase()) {
+      case 'claude':
+        return { cls: 'engine-pill engine-cli-claude', label: 'claude' };
+      case 'codex':
+        return { cls: 'engine-pill engine-cli-codex', label: 'codex' };
+      case 'gemini':
+        return { cls: 'engine-pill engine-cli-gemini', label: 'gemini' };
+      case 'agy':
+        return { cls: 'engine-pill engine-cli-agy', label: 'agy' };
+      default:
+        return { cls: 'engine-pill engine-cli-claude', label: String(engine || 'cli') };
+    }
+  }
+
+  function buildFanoutWorkers({ mode, count, worktree, prompt, installedEngines }) {
+    const safeCount = Math.min(10, Math.max(2, Math.round(Number(count) || 4)));
+    const trimmed = String(prompt || '').trim();
+    const rawLines = trimmed
+      .split(/\r?\n+/)
+      .map(line => line.trim().replace(/^([-*•]|\d+[.)])\s+/, '').trim())
+      .filter(Boolean);
+
+    const taskPrompts = [];
+    if (rawLines.length >= 2) {
+      const buckets = Array.from({ length: safeCount }, () => []);
+      for (let i = 0; i < rawLines.length; i += 1) {
+        buckets[i % safeCount].push(rawLines[i]);
+      }
+      for (let i = 0; i < safeCount; i += 1) {
+        if (buckets[i].length > 0) {
+          taskPrompts.push(buckets[i].join('\n'));
+        } else {
+          taskPrompts.push(
+            `[Parallel Shard ${i + 1}/${safeCount}] Assist with review, edge cases, and verification for:\n${trimmed}`,
+          );
+        }
+      }
+    } else {
+      for (let i = 0; i < safeCount; i += 1) {
+        taskPrompts.push(
+          `[Parallel Shard ${i + 1}/${safeCount}] Focus on slice ${i + 1} of ${safeCount} without duplicating other workers:\n\n${trimmed}`,
+        );
+      }
+    }
+
+    const stamp = Date.now().toString(36).slice(-4);
+    if (mode === 'ge-tabs') {
+      return {
+        kind: 'browser',
+        workers: taskPrompts.map((slicePrompt, idx) => ({
+          name: `ge-fan-${stamp}-${idx + 1}`,
+          role: `shard-${idx + 1}/${safeCount}`,
+          brief: slicePrompt,
+        })),
+      };
+    }
+
+    const availableEngines = Array.isArray(installedEngines)
+      ? installedEngines.filter(item => item && item.installed && item.engine).map(item => item.engine)
+      : [];
+    const mixPool = availableEngines.length > 0 ? availableEngines : CLI_ENGINES;
+    const explicitEngine = mode.startsWith('cli-') ? mode.slice(4) : 'claude';
+
+    return {
+      kind: 'cli',
+      workers: taskPrompts.map((slicePrompt, idx) => {
+        const engine = explicitEngine === 'mix' ? mixPool[idx % mixPool.length] : explicitEngine;
+        return {
+          name: `${engine}-${stamp}-${idx + 1}`,
+          role: `shard-${idx + 1}/${safeCount}`,
+          engine,
+          prompt: slicePrompt,
+          worktree: Boolean(worktree),
+        };
+      }),
+    };
+  }
+
+  function updateFanoutHint() {
+    if (!els.swarmFanoutHint || !els.swarmFanoutMode || !els.swarmFanoutCount) return;
+    const mode = els.swarmFanoutMode.value || 'ge-tabs';
+    const count = Math.min(10, Math.max(2, Number(els.swarmFanoutCount.value) || 4));
+    const useWorktree = Boolean(els.swarmFanoutWorktree?.checked);
+    if (mode === 'ge-tabs') {
+      els.swarmFanoutHint.textContent = `Sẽ mở ${count} GE Tabs trong cửa sổ Swarm riêng${useWorktree ? ' + Auto-Worktree' : ''}`;
+    } else {
+      const target = mode === 'cli-mix' ? 'CLI Mix (auto)' : mode.replace(/^cli-/, 'CLI ');
+      els.swarmFanoutHint.textContent = `Sẽ spawn ${count} ${target} agents song song trên Hub${useWorktree ? ' + Auto Git Worktree' : ''}`;
+    }
+  }
+
+  function closeSwarmDrawer() {
+    state.drawer.open = false;
+    state.drawer.runId = null;
+    state.drawer.loading = false;
+    state.drawer.merging = false;
+    renderSwarmDrawer();
+    renderSwarmTab();
+  }
+
+  function renderSwarmDrawer() {
+    if (!els.swarmInspectorDrawer) return;
+    const d = state.drawer;
+    els.swarmInspectorDrawer.classList.toggle('is-hidden', !d.open);
+    if (!d.open) return;
+
+    const isDiff = d.mode === 'diff';
+    if (els.swarmDrawerModePill) {
+      els.swarmDrawerModePill.className = isDiff ? 'engine-pill engine-ge-tab' : enginePillMeta('cli', d.engine).cls;
+      els.swarmDrawerModePill.textContent = isDiff ? 'WORKTREE DIFF' : 'CLI LOGS';
+    }
+    if (els.swarmDrawerTitle) {
+      els.swarmDrawerTitle.textContent = d.name ? `${d.name} (${d.engine || 'cli'})` : d.runId || '--';
+    }
+    if (els.swarmDrawerBranchChip) {
+      if (d.branch) {
+        els.swarmDrawerBranchChip.textContent = d.branch;
+        els.swarmDrawerBranchChip.title = d.branch;
+        els.swarmDrawerBranchChip.classList.remove('is-hidden');
+      } else {
+        els.swarmDrawerBranchChip.textContent = '';
+        els.swarmDrawerBranchChip.classList.add('is-hidden');
+      }
+    }
+    if (els.swarmDrawerStrategy) {
+      els.swarmDrawerStrategy.classList.toggle('is-hidden', !isDiff || !d.canMerge);
+      els.swarmDrawerStrategy.value = d.strategy === 'squash' ? 'squash' : 'merge';
+      els.swarmDrawerStrategy.disabled = d.merging || d.loading;
+    }
+    if (els.swarmDrawerMergeBtn) {
+      els.swarmDrawerMergeBtn.classList.toggle('is-hidden', !isDiff || !d.canMerge);
+      els.swarmDrawerMergeBtn.disabled = d.merging || d.loading;
+      els.swarmDrawerMergeBtn.textContent = d.merging ? 'Đang Merge…' : 'Merge Worktree';
+    }
+    if (els.swarmDrawerRefreshBtn) {
+      els.swarmDrawerRefreshBtn.disabled = d.loading || d.merging;
+    }
+    if (els.swarmDrawerMeta) {
+      els.swarmDrawerMeta.textContent = d.meta || '';
+    }
+    if (els.swarmDrawerPre) {
+      els.swarmDrawerPre.textContent = d.loading ? 'Đang tải dữ liệu…' : d.content || '(Trống)';
+    }
+  }
+
+  async function openCliLogsDrawer(run, silent) {
+    if (!run || !run.runId) return;
+    state.drawer = {
+      ...state.drawer,
+      open: true,
+      mode: 'logs',
+      runId: run.runId,
+      name: run.name || run.runId,
+      engine: run.engine || 'cli',
+      branch: run.worktreeBranch || run.worktreePath || '',
+      loading: !silent,
+      canMerge: false,
+      merging: false,
+    };
+    renderSwarmDrawer();
+    if (!silent) renderSwarmTab();
+
+    const res = await sendRuntimeMessage({ type: 'mcp:swarm-hub-logs', runId: run.runId, lastLines: 80 });
+    if (!state.drawer.open || state.drawer.runId !== run.runId || state.drawer.mode !== 'logs') return;
+
+    const data = res && res.data && typeof res.data === 'object' ? res.data : res;
+    state.drawer.loading = false;
+    if (res && res.ok && data) {
+      const output = typeof data.output === 'string' && data.output.length > 0 ? data.output : '(Chưa có log output)';
+      const statusLabel = data.status || run.status || 'unknown';
+      const offsetRange = `${Number(data.startOffset) || 0}..${Number(data.nextOffset) || 0} bytes`;
+      state.drawer.meta = `runId: ${run.runId} · status: ${statusLabel} · ${offsetRange}${data.truncated ? ' · truncated (80 dòng cuối)' : ''}`;
+      state.drawer.content = output;
+    } else {
+      state.drawer.meta = `runId: ${run.runId} · Không thể đọc logs`;
+      state.drawer.content = res?.error || 'Lỗi đọc CLI logs từ Hub.';
+    }
+    renderSwarmDrawer();
+  }
+
+  async function openCliDiffDrawer(run, opts) {
+    if (!run || !run.runId) return;
+    const hasWorktree = Boolean(run.worktreeBranch || run.worktreePath);
+    state.drawer = {
+      ...state.drawer,
+      open: true,
+      mode: 'diff',
+      runId: run.runId,
+      name: run.name || run.runId,
+      engine: run.engine || 'cli',
+      branch: run.worktreeBranch || run.worktreePath || '',
+      loading: true,
+      canMerge: hasWorktree,
+      merging: false,
+      meta: opts?.highlightMergeHint
+        ? 'Đang tải git diff để duyệt trước khi bấm "Merge Worktree"…'
+        : `Đang tải git diff cho ${run.worktreeBranch || run.runId}…`,
+    };
+    renderSwarmDrawer();
+    renderSwarmTab();
+
+    const res = await sendRuntimeMessage({
+      type: 'mcp:swarm-hub-merge',
+      runId: run.runId,
+      action: 'review',
+      strategy: state.drawer.strategy || 'merge',
+      cleanup: true,
+    });
+    if (!state.drawer.open || state.drawer.runId !== run.runId || state.drawer.mode !== 'diff') return;
+
+    const data = res && res.data && typeof res.data === 'object' ? res.data : res;
+    state.drawer.loading = false;
+    if (res && res.ok && data) {
+      const branch = data.worktreeBranch || run.worktreeBranch || '';
+      state.drawer.branch = branch || run.worktreePath || '';
+      const isActiveRun = run.status === 'running' || run.status === 'queued';
+      state.drawer.canMerge = Boolean(branch || run.worktreePath) && !isActiveRun;
+      const metaParts = [
+        branch ? `branch: ${branch}` : null,
+        data.baseRepoDir ? `repo: ${data.baseRepoDir}` : null,
+        data.truncated ? 'diff bị cắt gọn (64 KiB max)' : null,
+        opts?.highlightMergeHint ? 'Kiểm tra diff bên dưới rồi bấm "Merge Worktree" để gộp nhánh.' : null,
+      ].filter(Boolean);
+      state.drawer.meta = metaParts.join(' · ');
+
+      const sections = [];
+      if (typeof data.statusShort === 'string' && data.statusShort.trim()) {
+        sections.push(`=== git status --short ===\n${data.statusShort.trim()}`);
+      }
+      if (typeof data.diffStat === 'string' && data.diffStat.trim()) {
+        sections.push(`=== git diff --stat ===\n${data.diffStat.trim()}`);
+      }
+      if (typeof data.diff === 'string' && data.diff.trim()) {
+        sections.push(`=== git diff ===\n${data.diff}`);
+      }
+      state.drawer.content =
+        sections.length > 0 ? sections.join('\n\n') : '(Worktree sạch — chưa có thay đổi nào so với base branch)';
+    } else {
+      state.drawer.canMerge = false;
+      state.drawer.meta = `runId: ${run.runId} · Review thất bại`;
+      state.drawer.content = res?.error || data?.message || 'Không thể lấy git diff cho worktree này.';
+    }
+    renderSwarmDrawer();
+    if (opts?.highlightMergeHint && els.swarmDrawerMergeBtn && !els.swarmDrawerMergeBtn.classList.contains('is-hidden')) {
+      els.swarmDrawerMergeBtn.focus();
+    }
+  }
+
+  async function executeCliWorktreeMerge(runId) {
+    if (!runId || state.drawer.merging) return;
+    state.drawer.merging = true;
+    renderSwarmDrawer();
+
+    const strategy = state.drawer.strategy === 'squash' ? 'squash' : 'merge';
+    const res = await sendRuntimeMessage({
+      type: 'mcp:swarm-hub-merge',
+      runId,
+      action: 'merge',
+      strategy,
+      cleanup: true,
+    });
+    const data = res && res.data && typeof res.data === 'object' ? res.data : res;
+    state.drawer.merging = false;
+
+    if (res && res.ok && data?.merged) {
+      state.drawer.canMerge = false;
+      state.drawer.meta = `Merged (${data.strategy || strategy}) · cleanup: ${data.cleanedUp ? 'đã dọn worktree' : 'giữ nguyên'}`;
+      state.drawer.content = [
+        `Merge thành công cho ${data.name || runId}`,
+        `Strategy: ${data.strategy || strategy}`,
+        `Cleaned up: ${Boolean(data.cleanedUp)}`,
+        data.message ? `Message: ${data.message}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+      showToast(`Đã merge worktree ${data.name || runId} thành công`, false);
+    } else if (data && data.conflict) {
+      const files = Array.isArray(data.conflictFiles) ? data.conflictFiles : [];
+      state.drawer.meta = `Merge CONFLICT (${files.length} file) — đã tự abort, worktree vẫn được giữ nguyên`;
+      state.drawer.content = [
+        data.message || 'Phát hiện xung đột merge; đã chạy git merge --abort an toàn.',
+        files.length > 0 ? `\nConflict files:\n${files.map(f => `- ${f}`).join('\n')}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+      showToast('Merge conflict — đã tự abort và giữ nguyên worktree', true);
+    } else {
+      const errMsg = res?.error || data?.message || 'Merge worktree thất bại';
+      state.drawer.meta = `Merge lỗi · ${runId}`;
+      state.drawer.content = errMsg;
+      showToast(errMsg, true);
+    }
+
+    renderSwarmDrawer();
+    await loadSwarmState();
+  }
+
+  async function refreshActiveDrawer(silent) {
+    if (!state.drawer.open || !state.drawer.runId) return;
+    const run = (state.hubSwarm.runs || []).find(r => r && r.runId === state.drawer.runId) || {
+      runId: state.drawer.runId,
+      name: state.drawer.name,
+      engine: state.drawer.engine,
+      worktreeBranch: state.drawer.branch,
+    };
+    if (state.drawer.mode === 'diff') {
+      await openCliDiffDrawer(run, {});
+    } else {
+      await openCliLogsDrawer(run, Boolean(silent));
+    }
+  }
+
+  async function handleStopAllSwarm() {
+    if (els.stopAllSwarmBtn) els.stopAllSwarmBtn.disabled = true;
+    const [tabOutcome, cliOutcome] = await Promise.allSettled([
+      sendRuntimeMessage({ type: 'mcp:swarm-stop-all' }),
+      sendRuntimeMessage({ type: 'mcp:swarm-hub-cancel', all: true }),
+    ]);
+
+    const tabRes = tabOutcome.status === 'fulfilled' ? tabOutcome.value : null;
+    const cliRes = cliOutcome.status === 'fulfilled' ? cliOutcome.value : null;
+    const closedTabs = Number(tabRes?.closedCount) || 0;
+    const cliCancelledList = Array.isArray(cliRes?.cancelled)
+      ? cliRes.cancelled
+      : Array.isArray(cliRes?.data?.cancelled)
+        ? cliRes.data.cancelled
+        : [];
+
+    if (tabRes?.ok || cliRes?.ok) {
+      showToast(`Đã dừng Swarm: ${closedTabs} GE tabs · ${cliCancelledList.length} CLI agents`, false);
+    } else {
+      showToast(tabRes?.error || cliRes?.error || 'Không thể dừng Swarm', true);
+    }
+    await loadSwarmState();
+  }
+
+  async function handleFanoutSubmit(event) {
+    event.preventDefault();
+    if (state.fanoutBusy) return;
+
+    const prompt = els.swarmFanoutPrompt ? els.swarmFanoutPrompt.value.trim() : '';
+    if (!prompt) {
+      showToast('Hãy nhập nội dung task/prompt trước khi khởi chạy Fan-out', true);
+      els.swarmFanoutPrompt?.focus();
+      return;
+    }
+
+    const mode = els.swarmFanoutMode ? els.swarmFanoutMode.value : 'ge-tabs';
+    const count = els.swarmFanoutCount ? Number(els.swarmFanoutCount.value) : 4;
+    const worktree = Boolean(els.swarmFanoutWorktree?.checked);
+    const plan = buildFanoutWorkers({
+      mode,
+      count,
+      worktree,
+      prompt,
+      installedEngines: state.hubSwarm.installedEngines,
+    });
+
+    state.fanoutBusy = true;
+    if (els.swarmFanoutSubmit) {
+      els.swarmFanoutSubmit.disabled = true;
+      els.swarmFanoutSubmit.textContent = 'Đang khởi chạy…';
+    }
+
+    try {
+      let res;
+      if (plan.kind === 'browser') {
+        res = await sendRuntimeMessage({
+          type: 'mcp:swarm-spawn-tabs',
+          workers: plan.workers,
+          dedicatedWindow: true,
+          autoWorktree: worktree,
+        });
+      } else {
+        res = await sendRuntimeMessage({
+          type: 'mcp:swarm-hub-spawn',
+          workers: plan.workers,
+        });
+      }
+
+      if (res && res.ok !== false && res.isError !== true) {
+        if (els.swarmFanoutPrompt) els.swarmFanoutPrompt.value = '';
+        showToast(
+          plan.kind === 'browser'
+            ? `Đã khởi chạy ${plan.workers.length} GE Tab Workers song song`
+            : `Đã spawn ${plan.workers.length} CLI Pool Agents song song`,
+          false,
+        );
+      } else {
+        let errText = res?.error || 'Không thể spawn parallel workers';
+        if (!res?.error && Array.isArray(res?.content) && res.content[0]?.text) {
+          errText = String(res.content[0].text).slice(0, 220);
+        }
+        showToast(errText, true);
+      }
+    } finally {
+      state.fanoutBusy = false;
+      if (els.swarmFanoutSubmit) {
+        els.swarmFanoutSubmit.disabled = false;
+        els.swarmFanoutSubmit.textContent = 'Khởi chạy Fan-out';
+      }
+      await loadSwarmState();
+    }
+  }
+
+  function renderInstalledEnginesStrip() {
+    if (!els.swarmInstalledEngines) return;
+    clearNode(els.swarmInstalledEngines);
+
+    if (!state.hubSwarm.available) {
+      els.swarmInstalledEngines.appendChild(el('span', 'muted-meta', 'Hub offline'));
+      return;
+    }
+
+    const list =
+      Array.isArray(state.hubSwarm.installedEngines) && state.hubSwarm.installedEngines.length > 0
+        ? state.hubSwarm.installedEngines
+        : CLI_ENGINES.map(engine => ({ engine, installed: false, path: null }));
+
+    for (const item of list) {
+      const cls = item.installed ? 'engine-avail-pill engine-avail-ok' : 'engine-avail-pill engine-avail-missing';
+      const badge = el('span', cls, `${item.engine} ${item.installed ? '✓' : '×'}`);
+      badge.title = item.installed
+        ? `${item.engine}: đã cài${item.path ? ` (${item.path})` : ''}`
+        : `${item.engine}: chưa tìm thấy trong PATH`;
+      els.swarmInstalledEngines.appendChild(badge);
     }
   }
 
   function renderSwarmTab() {
-    if (!els.swarmWorkersGrid || !els.swarmBoardFeed || !els.swarmSummaryMeta) return;
+    if (!els.swarmUnifiedTbody || !els.swarmBoardFeed || !els.swarmSummaryMeta) return;
 
-    const workers = state.swarm.workers || [];
-    const messages = state.swarm.messages || [];
-    const doneCount = workers.filter(w => w.status === 'done').length;
-    const errorCount = workers.filter(w => w.status === 'error').length;
+    const browserWorkers = Array.isArray(state.swarm.workers) ? state.swarm.workers : [];
+    const cliRuns = Array.isArray(state.hubSwarm.runs) ? state.hubSwarm.runs : [];
+    const messages = Array.isArray(state.swarm.messages) ? state.swarm.messages : [];
 
-    els.swarmSummaryMeta.textContent = `Đang chạy: ${state.swarm.activeCount} / ${state.swarm.maxWorkers} · Hoàn tất: ${doneCount} · Lỗi: ${errorCount} · Board Seq: #${state.swarm.seq}`;
+    const browserActive = Number(state.swarm.activeCount) || 0;
+    const browserMax = Number(state.swarm.maxWorkers) || state.controls.swarmMaxWorkers || 8;
+    const cliRunning = Number(state.hubSwarm.running) || 0;
+    const cliQueued = Number(state.hubSwarm.queued) || 0;
+    const cliActive = cliRunning + cliQueued;
+    const cliMax = Number(state.hubSwarm.maxConcurrent) || 6;
+
+    const doneCount =
+      browserWorkers.filter(w => w.status === 'done').length +
+      cliRuns.filter(r => r.status === 'succeeded').length;
+    const errorCount =
+      browserWorkers.filter(w => w.status === 'error').length +
+      cliRuns.filter(r => r.status === 'failed' || r.status === 'timed_out').length;
+
+    els.swarmSummaryMeta.textContent = `GE Tabs: ${browserActive} / ${browserMax} · CLI Pool: ${cliRunning} / ${cliMax}${cliQueued > 0 ? ` (chờ: ${cliQueued})` : ''} · Hoàn tất: ${doneCount} · Lỗi: ${errorCount} · Board Seq: #${state.swarm.seq}`;
+
+    if (els.swarmKpiTabs) els.swarmKpiTabs.textContent = `${browserActive} / ${browserMax}`;
+    if (els.swarmKpiCli) {
+      els.swarmKpiCli.textContent = state.hubSwarm.available
+        ? `${cliRunning} / ${cliMax}${cliQueued > 0 ? ` (+${cliQueued})` : ''}`
+        : 'Offline';
+    }
+    if (els.swarmKpiSeq) els.swarmKpiSeq.textContent = `#${state.swarm.seq}`;
     if (els.swarmBoardCount) els.swarmBoardCount.textContent = `${messages.length} tin nhắn gần nhất`;
-    if (els.stopAllSwarmBtn) els.stopAllSwarmBtn.disabled = state.swarm.activeCount === 0;
+    if (els.stopAllSwarmBtn) els.stopAllSwarmBtn.disabled = browserActive + cliActive === 0;
 
-    clearNode(els.swarmWorkersGrid);
-    if (workers.length === 0) {
-      els.swarmWorkersGrid.appendChild(
-        el(
-          'div',
-          'empty-callout',
-          'Chưa có Worker Tab nào được tạo. Dùng tool `swarm_spawn_workers` từ phiên Coordinator để chạy đa luồng tối đa 4 tab Gemini Enterprise.',
-        ),
+    renderInstalledEnginesStrip();
+    updateFanoutHint();
+
+    for (const btn of els.swarmFilterButtons) {
+      const isSelected = btn.dataset.swarmFilter === state.swarmFilter;
+      btn.classList.toggle('is-active', isSelected);
+      btn.setAttribute('aria-pressed', String(isSelected));
+    }
+
+    const unified = [];
+    for (const worker of browserWorkers) {
+      if (!worker) continue;
+      const st = statusMetaForWorker(worker.status);
+      unified.push({
+        kind: 'browser',
+        id: `tab:${worker.name}`,
+        name: worker.name || 'worker',
+        role: worker.role || 'worker',
+        engine: 'ge-tab',
+        status: worker.status || 'closed',
+        statusMeta: st,
+        model: worker.model || 'Auto',
+        branch: worker.worktreeBranch || worker.worktreePath || '',
+        startedAt: worker.createdAt || worker.updatedAt || 0,
+        finishedAt: st.active ? null : worker.updatedAt || worker.lastReportAt || null,
+        diffStat: worker.lastError || worker.lastReportSnippet || worker.brief || '',
+        sortTs: Number(worker.updatedAt || worker.createdAt || 0),
+        raw: worker,
+      });
+    }
+    for (const run of cliRuns) {
+      if (!run) continue;
+      const st = statusMetaForWorker(run.status);
+      const changedCount = Array.isArray(run.changedFiles) ? run.changedFiles.length : 0;
+      const diffSummary =
+        (typeof run.gitDiffStat === 'string' && run.gitDiffStat.trim()) ||
+        (changedCount > 0 ? `${changedCount} file(s) changed` : '') ||
+        (typeof run.error === 'string' && run.error.trim()) ||
+        '';
+      unified.push({
+        kind: 'cli',
+        id: `cli:${run.runId}`,
+        name: run.name || run.runId || 'cli-agent',
+        role: run.role || 'cli',
+        engine: run.engine || 'claude',
+        status: run.status || 'queued',
+        statusMeta: st,
+        model: run.model || 'default',
+        branch: run.worktreeBranch || run.worktreePath || '',
+        startedAt: run.startedAt || run.createdAt || 0,
+        finishedAt: run.finishedAt || null,
+        diffStat: diffSummary,
+        sortTs: Number(run.finishedAt || run.startedAt || run.createdAt || 0),
+        raw: run,
+      });
+    }
+
+    unified.sort((a, b) => {
+      const aAct = a.statusMeta.active ? 1 : 0;
+      const bAct = b.statusMeta.active ? 1 : 0;
+      if (aAct !== bAct) return bAct - aAct;
+      return b.sortTs - a.sortTs;
+    });
+
+    const filtered = unified.filter(row => {
+      if (state.swarmFilter === 'browser') return row.kind === 'browser';
+      if (state.swarmFilter === 'cli') return row.kind === 'cli';
+      if (state.swarmFilter === 'active') return row.statusMeta.active;
+      return true;
+    });
+
+    if (els.swarmUnifiedCount) {
+      els.swarmUnifiedCount.textContent = `${filtered.length} / ${unified.length} agents`;
+    }
+
+    clearNode(els.swarmUnifiedTbody);
+    if (filtered.length === 0) {
+      const tr = el('tr');
+      const td = el(
+        'td',
+        'muted-meta',
+        unified.length === 0
+          ? 'Chưa có GE Tab Worker hoặc Hub CLI Agent nào. Dùng form Quick Parallel Fan-out phía trên hoặc gọi tool swarm_spawn_workers / swarm_cli_spawn.'
+          : 'Không có agent nào khớp bộ lọc hiện tại.',
       );
+      td.colSpan = 8;
+      tr.appendChild(td);
+      els.swarmUnifiedTbody.appendChild(tr);
     } else {
-      for (const worker of workers) {
-        const isClosed = worker.status === 'closed';
-        const card = el('article', isClosed ? 'worker-card is-closed' : 'worker-card');
+      for (const row of filtered) {
+        const isClosed = row.status === 'closed' || row.status === 'cancelled';
+        const isSelected = state.drawer.open && row.kind === 'cli' && state.drawer.runId === row.raw.runId;
+        const rowClass = [isClosed ? 'swarm-row-closed' : '', isSelected ? 'swarm-row-selected' : '']
+          .filter(Boolean)
+          .join(' ');
+        const tr = el('tr', rowClass);
 
-        const head = el('div', 'worker-head');
-        const titleGroup = el('div', 'worker-title-group');
-        titleGroup.appendChild(el('span', 'worker-name', worker.name));
-        titleGroup.appendChild(el('span', 'worker-role', worker.role || 'worker'));
+        // 1. Worker / Agent
+        const tdAgent = el('td');
+        const agentBox = el('div', 'swarm-agent-cell');
+        agentBox.appendChild(el('span', 'swarm-agent-name', row.name));
+        const subText =
+          row.kind === 'browser'
+            ? `${row.role}${row.raw.tabId !== null && row.raw.tabId !== undefined ? ` · tab #${row.raw.tabId}` : ''}`
+            : `${row.role} · ${String(row.raw.runId || '').slice(0, 12)}${row.raw.pid ? ` · pid ${row.raw.pid}` : ''}`;
+        agentBox.appendChild(el('span', 'swarm-agent-sub', subText));
+        tdAgent.appendChild(agentBox);
+        tr.appendChild(tdAgent);
 
-        const st = statusMetaForWorker(worker.status);
-        const pill = el('span', `status-pill ${st.cls}`);
+        // 2. Engine pill
+        const tdEngine = el('td');
+        const eng = enginePillMeta(row.kind, row.engine);
+        tdEngine.appendChild(el('span', eng.cls, eng.label));
+        tr.appendChild(tdEngine);
+
+        // 3. Status badge
+        const tdStatus = el('td');
+        const pill = el('span', `status-pill ${row.statusMeta.cls}`);
         pill.appendChild(el('span', 'status-dot'));
-        pill.appendChild(el('span', '', st.label));
+        pill.appendChild(el('span', '', row.statusMeta.label));
+        tdStatus.appendChild(pill);
+        tr.appendChild(tdStatus);
 
-        head.appendChild(titleGroup);
-        head.appendChild(pill);
-        card.appendChild(head);
+        // 4. Model
+        const tdModel = el('td');
+        tdModel.appendChild(el('span', 'model-chip', row.model));
+        tr.appendChild(tdModel);
 
-        const chips = el('div', 'worker-meta-chips');
-        chips.appendChild(el('span', 'meta-chip', `model: ${worker.model || 'Auto'}`));
-        if (worker.tabId !== null && worker.tabId !== undefined) {
-          chips.appendChild(el('span', 'meta-chip', `tab #${worker.tabId}`));
-        }
-        if (worker.worktreePath) {
-          const wtChip = el('span', 'meta-chip', `worktree: ${worker.worktreePath}`);
-          wtChip.title = worker.worktreePath;
-          chips.appendChild(wtChip);
-        }
-        card.appendChild(chips);
+        // 5. Worktree / Branch
+        const tdBranch = el('td', 'swarm-branch-cell', row.branch || '—');
+        if (row.branch) tdBranch.title = row.raw.worktreePath || row.branch;
+        tr.appendChild(tdBranch);
 
-        const previewText = worker.lastReportSnippet || worker.brief || '(Chưa có báo cáo)';
-        const snippet = el('p', 'worker-snippet', previewText);
-        snippet.title = previewText;
-        card.appendChild(snippet);
+        // 6. Elapsed time
+        const elapsedText = formatElapsedDuration(row.startedAt, row.finishedAt);
+        const tdElapsed = el('td', 'mono-cell', elapsedText);
+        if (row.startedAt) tdElapsed.title = `Bắt đầu: ${formatTimestamp(row.startedAt)}`;
+        tr.appendChild(tdElapsed);
 
-        if (worker.lastError) {
-          card.appendChild(el('div', 'server-error-box', worker.lastError));
-        }
+        // 7. Git Diff Stat / Snippet
+        const tdDiff = el('td', 'swarm-diff-cell', row.diffStat || '—');
+        if (row.diffStat) tdDiff.title = row.diffStat;
+        tr.appendChild(tdDiff);
 
-        const footer = el('div', 'worker-footer');
-        footer.appendChild(el('span', 'muted-meta', `Cập nhật: ${formatRelativeTime(worker.updatedAt)}`));
-
-        const btnWrap = el('div', 'row-actions');
-        if (!isClosed) {
-          const focusBtn = el('button', 'btn btn-gold btn-sm', 'Mở tab');
+        // 8. Per-row Actions
+        const tdActions = el('td');
+        const actionsWrap = el('div', 'swarm-actions-cell');
+        if (row.kind === 'browser') {
+          const worker = row.raw;
+          const focusBtn = el('button', 'btn btn-gold btn-sm', 'Focus Tab');
           focusBtn.type = 'button';
+          focusBtn.disabled = worker.status === 'closed';
           focusBtn.addEventListener('click', async () => {
             const res = await sendRuntimeMessage({ type: 'mcp:swarm-focus-worker', name: worker.name });
             if (!res?.ok) {
@@ -1810,28 +2806,83 @@
               await loadSwarmState();
             }
           });
+          actionsWrap.appendChild(focusBtn);
 
-          const closeBtn = el('button', 'btn btn-danger-soft btn-sm', 'Đóng');
-          closeBtn.type = 'button';
-          closeBtn.addEventListener('click', async () => {
-            const res = await sendRuntimeMessage({ type: 'mcp:swarm-close-worker', name: worker.name });
-            if (res?.ok) {
-              showToast(`Đã đóng worker ${worker.name}`, false);
-            } else {
-              showToast(res?.error || 'Không thể đóng worker', true);
-            }
-            await loadSwarmState();
+          if (worker.status !== 'closed') {
+            const closeBtn = el('button', 'btn btn-danger-soft btn-sm', 'Đóng');
+            closeBtn.type = 'button';
+            closeBtn.addEventListener('click', async () => {
+              const res = await sendRuntimeMessage({ type: 'mcp:swarm-close-worker', name: worker.name });
+              if (res?.ok) {
+                showToast(`Đã đóng worker ${worker.name}`, false);
+              } else {
+                showToast(res?.error || 'Không thể đóng worker', true);
+              }
+              await loadSwarmState();
+            });
+            actionsWrap.appendChild(closeBtn);
+          }
+        } else {
+          const run = row.raw;
+          const hasWorktree = Boolean(run.worktreeBranch || run.worktreePath);
+          const isRunningOrQueued = run.status === 'running' || run.status === 'queued';
+
+          const logsBtn = el('button', 'btn btn-ghost btn-sm', 'Logs');
+          logsBtn.type = 'button';
+          logsBtn.addEventListener('click', () => {
+            void openCliLogsDrawer(run, false);
           });
+          actionsWrap.appendChild(logsBtn);
 
-          btnWrap.appendChild(focusBtn);
-          btnWrap.appendChild(closeBtn);
+          const diffBtn = el('button', 'btn btn-ghost btn-sm', 'Diff');
+          diffBtn.type = 'button';
+          diffBtn.disabled = !hasWorktree;
+          diffBtn.title = hasWorktree ? 'Xem git diff của worktree' : 'Agent này không dùng git worktree';
+          diffBtn.addEventListener('click', () => {
+            void openCliDiffDrawer(run, {});
+          });
+          actionsWrap.appendChild(diffBtn);
+
+          const mergeBtn = el('button', 'btn btn-gold btn-sm', 'Merge');
+          mergeBtn.type = 'button';
+          mergeBtn.disabled = !hasWorktree || isRunningOrQueued;
+          mergeBtn.title = !hasWorktree
+            ? 'Không có worktree để merge'
+            : isRunningOrQueued
+              ? 'Chờ agent hoàn tất trước khi merge'
+              : 'Duyệt diff và merge worktree vào nhánh chính';
+          mergeBtn.addEventListener('click', () => {
+            if (state.drawer.open && state.drawer.mode === 'diff' && state.drawer.runId === run.runId && state.drawer.canMerge) {
+              void executeCliWorktreeMerge(run.runId);
+            } else {
+              void openCliDiffDrawer(run, { highlightMergeHint: true });
+            }
+          });
+          actionsWrap.appendChild(mergeBtn);
+
+          if (isRunningOrQueued) {
+            const stopBtn = el('button', 'btn btn-danger-soft btn-sm', 'Stop');
+            stopBtn.type = 'button';
+            stopBtn.addEventListener('click', async () => {
+              const res = await sendRuntimeMessage({ type: 'mcp:swarm-hub-cancel', runId: run.runId });
+              if (res?.ok) {
+                showToast(`Đã dừng CLI agent ${run.name}`, false);
+              } else {
+                showToast(res?.error || 'Không thể dừng CLI agent', true);
+              }
+              await loadSwarmState();
+            });
+            actionsWrap.appendChild(stopBtn);
+          }
         }
-        footer.appendChild(btnWrap);
-        card.appendChild(footer);
+        tdActions.appendChild(actionsWrap);
+        tr.appendChild(tdActions);
 
-        els.swarmWorkersGrid.appendChild(card);
+        els.swarmUnifiedTbody.appendChild(tr);
       }
     }
+
+    renderSwarmDrawer();
 
     clearNode(els.swarmBoardFeed);
     if (messages.length === 0) {
@@ -1983,8 +3034,42 @@
 
     if (els.refreshAllBtn) {
       els.refreshAllBtn.addEventListener('click', () => {
-        void Promise.all([loadUsageData(), loadHubHealth(), loadSwarmState(), loadLastScreenshot()]);
+        void Promise.all([
+          loadUsageData(),
+          loadControlPreferences(),
+          loadHubHealth(),
+          loadSwarmState(),
+          loadLastScreenshot(),
+        ]);
         showToast('Đã làm mới toàn bộ dữ liệu', false);
+      });
+    }
+
+    els.speedProfileButtons.forEach(btn => {
+      btn.addEventListener('click', () => {
+        if (btn.dataset.speedProfile) {
+          void handleSetAutomationProfile(btn.dataset.speedProfile);
+        }
+      });
+    });
+
+    els.cursorModeButtons.forEach(btn => {
+      btn.addEventListener('click', () => {
+        if (btn.dataset.cursorMode) {
+          void handleSetAiCursorMode(btn.dataset.cursorMode);
+        }
+      });
+    });
+
+    if (els.cdpInputToggle) {
+      els.cdpInputToggle.addEventListener('click', () => {
+        void handleToggleCdpInput();
+      });
+    }
+
+    if (els.swarmMaxWorkersSelect) {
+      els.swarmMaxWorkersSelect.addEventListener('change', () => {
+        void handleSetSwarmMaxWorkers(els.swarmMaxWorkersSelect.value);
       });
     }
 
@@ -2062,27 +3147,64 @@
     }
 
     if (els.stopAllSwarmBtn) {
-      els.stopAllSwarmBtn.addEventListener('click', async () => {
-        const res = await sendRuntimeMessage({ type: 'mcp:swarm-stop-all' });
-        if (res && res.ok) {
-          state.swarm = {
-            seq: Number(res.seq) || 0,
-            activeCount: Number(res.activeCount) || 0,
-            maxWorkers: Number(res.maxWorkers) || 4,
-            workers: Array.isArray(res.workers) ? res.workers : [],
-            messages: Array.isArray(res.messages) ? res.messages : [],
-          };
-          renderGlobalBadges();
-          renderSwarmTab();
-          showToast(`Đã dừng toàn bộ Swarm (${res.closedCount || 0} tab đã đóng)`, false);
-        } else {
-          showToast(res?.error || 'Không thể dừng Swarm', true);
-        }
+      els.stopAllSwarmBtn.addEventListener('click', () => {
+        void handleStopAllSwarm();
       });
     }
 
-    if (extApi?.storage?.onChanged) {
-      extApi.storage.onChanged.addListener((changes, area) => {
+    if (els.swarmFanoutForm) {
+      els.swarmFanoutForm.addEventListener('submit', event => {
+        void handleFanoutSubmit(event);
+      });
+    }
+    if (els.swarmFanoutMode) {
+      els.swarmFanoutMode.addEventListener('change', updateFanoutHint);
+    }
+    if (els.swarmFanoutCount) {
+      els.swarmFanoutCount.addEventListener('change', updateFanoutHint);
+    }
+    if (els.swarmFanoutWorktree) {
+      els.swarmFanoutWorktree.addEventListener('change', updateFanoutHint);
+    }
+
+    els.swarmFilterButtons.forEach(btn => {
+      btn.addEventListener('click', () => {
+        const nextFilter = btn.dataset.swarmFilter;
+        if (nextFilter && VALID_SWARM_FILTERS.has(nextFilter)) {
+          state.swarmFilter = nextFilter;
+          renderSwarmTab();
+        }
+      });
+    });
+
+    if (els.swarmDrawerStrategy) {
+      els.swarmDrawerStrategy.addEventListener('change', () => {
+        state.drawer.strategy = els.swarmDrawerStrategy.value === 'squash' ? 'squash' : 'merge';
+      });
+    }
+    if (els.swarmDrawerMergeBtn) {
+      els.swarmDrawerMergeBtn.addEventListener('click', () => {
+        if (state.drawer.runId) {
+          void executeCliWorktreeMerge(state.drawer.runId);
+        }
+      });
+    }
+    if (els.swarmDrawerRefreshBtn) {
+      els.swarmDrawerRefreshBtn.addEventListener('click', () => {
+        void refreshActiveDrawer(false);
+      });
+    }
+    if (els.swarmDrawerCopyBtn) {
+      els.swarmDrawerCopyBtn.addEventListener('click', () => {
+        void copyToClipboard(state.drawer.content || '', 'Đã copy nội dung drawer');
+      });
+    }
+    if (els.swarmDrawerCloseBtn) {
+      els.swarmDrawerCloseBtn.addEventListener('click', closeSwarmDrawer);
+    }
+
+    if (api?.storage?.onChanged) {
+      api.storage.onChanged.addListener((changes, area) => {
         if (area !== 'local') return;
         if (changes[USAGE_STORAGE_KEY]) {
           void loadUsageData();
@@ -2090,12 +3212,21 @@
         if (changes[SWARM_STORAGE_KEY]) {
           void loadSwarmState();
         }
+        if (
+          changes[AUTOMATION_PROFILE_KEY] ||
+          changes[AI_CURSOR_MODE_KEY] ||
+          changes[BROWSER_CDP_ENABLED_KEY] ||
+          changes[SWARM_MAX_WORKERS_KEY] ||
+          changes[LATENCY_METRICS_KEY]
+        ) {
+          void loadControlPreferences();
+        }
         if (changes[DASHBOARD_INITIAL_TAB_KEY]) {
           const nextTab = changes[DASHBOARD_INITIAL_TAB_KEY].newValue;
           if (typeof nextTab === 'string' && VALID_TABS.has(nextTab)) {
             setActiveTab(nextTab);
-            if (extApi?.storage?.local?.remove) {
-              void callExtApi(extApi.storage.local.remove.bind(extApi.storage.local), DASHBOARD_INITIAL_TAB_KEY).catch(
+            if (api?.storage?.local?.remove) {
+              void callExtApi(api.storage.local.remove.bind(api.storage.local), DASHBOARD_INITIAL_TAB_KEY).catch(
                 () => undefined,
               );
             }
@@ -2121,7 +3252,7 @@
       } else if (state.activeTab === 'servers') {
         void loadHubHealth();
       }
-    }, 5000);
+    }, 3000);
   }
 
   async function applyRequestedInitialTab() {
@@ -2130,13 +3261,13 @@
       setActiveTab(hashTab);
     }
     try {
-      if (!extApi?.storage?.local?.get) return;
-      const stored = await callExtApi(extApi.storage.local.get.bind(extApi.storage.local), [DASHBOARD_INITIAL_TAB_KEY]);
+      if (!api?.storage?.local?.get) return;
+      const stored = await callExtApi(api.storage.local.get.bind(api.storage.local), [DASHBOARD_INITIAL_TAB_KEY]);
       const requested = stored?.[DASHBOARD_INITIAL_TAB_KEY];
       if (typeof requested === 'string' && VALID_TABS.has(requested)) {
         setActiveTab(requested);
-        if (extApi.storage.local.remove) {
-          await callExtApi(extApi.storage.local.remove.bind(extApi.storage.local), DASHBOARD_INITIAL_TAB_KEY);
+        if (api.storage.local.remove) {
+          await callExtApi(api.storage.local.remove.bind(api.storage.local), DASHBOARD_INITIAL_TAB_KEY);
         }
       }
     } catch {
@@ -2146,7 +3277,7 @@
 
   function initVersion() {
     try {
-      const manifest = extApi?.runtime?.getManifest?.();
+      const manifest = api?.runtime?.getManifest?.();
       if (manifest?.version && els.extVersionBadge) {
         els.extVersionBadge.textContent = `v${manifest.version}`;
       }
@@ -2159,5 +3290,11 @@
   bindEvents();
   startPolling();
   void applyRequestedInitialTab();
-  void Promise.all([loadUsageData(), loadHubHealth(), loadSwarmState(), loadLastScreenshot()]);
+  void Promise.all([
+    loadUsageData(),
+    loadControlPreferences(),
+    loadHubHealth(),
+    loadSwarmState(),
+    loadLastScreenshot(),
+  ]);
 })();

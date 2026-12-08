@@ -62,10 +62,13 @@ export interface SidebarState {
   width: number;
 }
 
+export type AutomationProfile = 'turbo' | 'balanced' | 'careful';
+
 export interface UserPreferences {
   autoSubmit: boolean;
   autoInsert: boolean;  // New automation field
   autoExecute: boolean; // New automation field
+  automationProfile?: AutomationProfile; // Speed preset synced via mcp_automation_profile
   autoInsertDelay: number;  // Delay in seconds for auto insert
   autoSubmitDelay: number;  // Delay in seconds for auto submit
   autoExecuteDelay: number; // Delay in seconds for auto execute

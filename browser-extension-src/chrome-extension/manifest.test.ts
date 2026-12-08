@@ -6,7 +6,13 @@ import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import manifest, { buildBrowserSpecificSettings, buildHostPermissions, hasGaConfigured } from './manifest';
+import manifest, {
+  buildBrowserSpecificSettings,
+  buildHostPermissions,
+  buildManifest,
+  buildPermissions,
+  hasGaConfigured,
+} from './manifest';
 import { ManifestParserImpl } from '../packages/dev-utils/lib/manifest-parser/impl';
 
 const publicDir = join(dirname(fileURLToPath(import.meta.url)), 'public');
@@ -49,10 +55,10 @@ test('Firefox builds keep a valid project-owned gecko id without the upstream ad
 });
 
 test('Firefox MV3 manifest conversion emits module background scripts, strict CSP, and strips Chrome-only fields', () => {
+  const firefoxBase = buildManifest({ isFirefox: true, hasGa: false });
   const firefoxInput = {
-    ...manifest,
-    ...buildBrowserSpecificSettings(true),
-    permissions: [...(manifest.permissions ?? []), 'sidePanel'],
+    ...firefoxBase,
+    permissions: [...firefoxBase.permissions, 'sidePanel'],
     side_panel: { default_path: 'side-panel/index.html' },
   } as chrome.runtime.ManifestV3;
 
@@ -77,6 +83,7 @@ test('Firefox MV3 manifest conversion emits module background scripts, strict CS
   assert.equal(converted.options_page, undefined);
   assert.equal(converted.side_panel, undefined);
   assert.ok(!permissions.includes('sidePanel'));
+  assert.ok(!permissions.includes('debugger'));
   assert.equal(csp.extension_pages, "script-src 'self'; object-src 'self'");
   assert.deepEqual(contentScripts[0].matches, ['*://business.gemini.google/*']);
   assert.deepEqual(hostPermissions, manifest.host_permissions);
@@ -145,4 +152,34 @@ test('manifest permissions and public assets support Powertools Dashboard and br
   for (const relPath of ['dashboard/index.html', 'dashboard/dashboard.css', 'dashboard/dashboard.js']) {
     assert.equal(existsSync(join(publicDir, relPath)), true, `Missing dashboard asset: ${relPath}`);
   }
+});
+
+test('Chromium MV3 declares debugger in standard permissions (never optional_permissions)', () => {
+  assert.ok(buildPermissions(false).includes('debugger'));
+
+  const chromiumManifest = buildManifest({ isFirefox: false, hasGa: false });
+  assert.ok(chromiumManifest.permissions.includes('debugger'));
+  assert.equal('optional_permissions' in chromiumManifest, false);
+
+  const converted = JSON.parse(ManifestParserImpl.convertManifestToString(chromiumManifest, false)) as {
+    optional_permissions?: string[];
+    permissions?: string[];
+  };
+  assert.ok(converted.permissions?.includes('debugger'));
+  assert.ok(!(converted.optional_permissions ?? []).includes('debugger'));
+});
+
+test('Firefox MV3 never includes debugger in permissions or optional_permissions', () => {
+  assert.ok(!buildPermissions(true).includes('debugger'));
+
+  const firefoxManifest = buildManifest({ isFirefox: true, hasGa: false });
+  assert.ok(!firefoxManifest.permissions.includes('debugger'));
+  assert.equal('optional_permissions' in firefoxManifest, false);
+
+  const converted = JSON.parse(ManifestParserImpl.convertManifestToString(firefoxManifest, true)) as {
+    optional_permissions?: string[];
+    permissions?: string[];
+  };
+  assert.ok(!(converted.permissions ?? []).includes('debugger'));
+  assert.ok(!(converted.optional_permissions ?? []).includes('debugger'));
 });

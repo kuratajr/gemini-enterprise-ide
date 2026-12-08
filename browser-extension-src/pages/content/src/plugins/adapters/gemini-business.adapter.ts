@@ -72,9 +72,11 @@ const SWARM_WORKER_BADGE_ID = 'mcp-swarm-worker-badge';
 const TELEMETRY_RING_RADIUS = 7;
 const TELEMETRY_RING_CIRCUMFERENCE = 2 * Math.PI * TELEMETRY_RING_RADIUS;
 const INTERNAL_ADAPTER_TOOL_NAMES = new Set(['insertText', 'submitForm', 'attachFile']);
-const SWARM_SETTLE_MS = 1500;
-const SWARM_POLL_INTERVAL_MS = 250;
+const SWARM_SETTLE_MS = 800;
+const SWARM_POLL_INTERVAL_MS = 150;
 const SWARM_REPORT_MAX_CHARS = 12000;
+const SWARM_KEEPALIVE_PORT_NAME = 'mcp-swarm-worker-keepalive';
+const SWARM_KEEPALIVE_PING_MS = 20_000;
 const SEARCH_BAR_SELECTOR = 'ucs-search-bar';
 const STOP_BUTTON_SELECTOR = '.send-button.stop';
 const ACTIONS_GAP_SELECTOR = 'div.actions-gap';
@@ -140,10 +142,17 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
   private swarmWorkerBadge: HTMLElement | null = null;
   private swarmTaskQueue: Promise<void> = Promise.resolve();
   private swarmCancelled: boolean = false;
+  private swarmKeepalivePort: {
+    postMessage?: (msg: unknown) => void;
+    disconnect?: () => void;
+    onDisconnect?: { addListener?: (fn: () => void) => void };
+  } | null = null;
+  private swarmKeepaliveTimer: ReturnType<typeof setInterval> | null = null;
+  private swarmKeepaliveReconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private swarmRuntimeMessageHandler:
     | ((
         message: any,
-        sender: chrome.runtime.MessageSender,
+        sender: any,
         sendResponse: (response?: any) => void,
       ) => boolean | void)
     | null = null;
@@ -2156,13 +2165,85 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
 
   // --- Swarm Worker Tab Runner ---
 
+  private openSwarmKeepalivePort(): void {
+    this.closeSwarmKeepalivePort();
+    if (this.swarmCancelled || !this.swarmWorker || this.currentStatus !== 'active') return;
+
+    const api: any = (globalThis as any).browser ?? (globalThis as any).chrome;
+    if (!api?.runtime?.id || typeof api?.runtime?.connect !== 'function') return;
+
+    try {
+      const port = api.runtime.connect({ name: SWARM_KEEPALIVE_PORT_NAME });
+      if (!port) return;
+      this.swarmKeepalivePort = port;
+
+      const sendPing = () => {
+        if (!this.swarmKeepalivePort || this.swarmCancelled || !this.swarmWorker) return;
+        try {
+          this.swarmKeepalivePort.postMessage?.({
+            type: 'ping',
+            workerName: this.swarmWorker.workerName,
+            ts: Date.now(),
+          });
+        } catch {
+          // Port likely disconnected; onDisconnect handler will manage cleanup/reconnect.
+        }
+      };
+
+      port.onDisconnect?.addListener?.(() => {
+        if (this.swarmKeepalivePort === port) {
+          this.swarmKeepalivePort = null;
+        }
+        if (this.swarmKeepaliveTimer) {
+          clearInterval(this.swarmKeepaliveTimer);
+          this.swarmKeepaliveTimer = null;
+        }
+        if (!this.swarmCancelled && this.swarmWorker !== null && this.currentStatus === 'active') {
+          if (this.swarmKeepaliveReconnectTimer) {
+            clearTimeout(this.swarmKeepaliveReconnectTimer);
+          }
+          this.swarmKeepaliveReconnectTimer = setTimeout(() => {
+            this.swarmKeepaliveReconnectTimer = null;
+            this.openSwarmKeepalivePort();
+          }, 1500);
+        }
+      });
+
+      sendPing();
+      this.swarmKeepaliveTimer = setInterval(sendPing, SWARM_KEEPALIVE_PING_MS);
+    } catch {
+      this.closeSwarmKeepalivePort();
+    }
+  }
+
+  private closeSwarmKeepalivePort(): void {
+    if (this.swarmKeepaliveReconnectTimer) {
+      clearTimeout(this.swarmKeepaliveReconnectTimer);
+      this.swarmKeepaliveReconnectTimer = null;
+    }
+    if (this.swarmKeepaliveTimer) {
+      clearInterval(this.swarmKeepaliveTimer);
+      this.swarmKeepaliveTimer = null;
+    }
+    if (this.swarmKeepalivePort) {
+      const port = this.swarmKeepalivePort;
+      this.swarmKeepalivePort = null;
+      try {
+        port.disconnect?.();
+      } catch {
+        // Ignore already-disconnected port
+      }
+    }
+  }
+
   private setupSwarmWorkerRunner(): void {
     this.swarmCancelled = false;
 
-    if (typeof chrome === 'undefined' || !chrome.runtime?.id) return;
+    const api: any = (globalThis as any).browser ?? (globalThis as any).chrome;
+    if (!api?.runtime?.id) return;
 
     // Listen for Coordinator follow-up prompts targeting this worker tab
-    if (!this.swarmRuntimeMessageHandler && chrome.runtime.onMessage) {
+    if (!this.swarmRuntimeMessageHandler && api.runtime.onMessage) {
       this.swarmRuntimeMessageHandler = (message, _sender, sendResponse) => {
         if (message?.type !== 'mcp:swarm-deliver-prompt') return undefined;
         if (!this.swarmWorker || message.workerName !== this.swarmWorker.workerName) return undefined;
@@ -2181,16 +2262,16 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
         return false;
       };
       try {
-        chrome.runtime.onMessage.addListener(this.swarmRuntimeMessageHandler);
+        api.runtime.onMessage.addListener(this.swarmRuntimeMessageHandler);
       } catch {
         this.swarmRuntimeMessageHandler = null;
       }
     }
 
     // Check with background whether this tab was spawned as a Swarm Worker
-    if (chrome.runtime.sendMessage) {
+    if (api.runtime.sendMessage) {
       try {
-        const resPromise = chrome.runtime.sendMessage({ type: 'mcp:swarm-worker-ready' });
+        const resPromise = api.runtime.sendMessage({ type: 'mcp:swarm-worker-ready' });
         Promise.resolve(resPromise)
           .then((response: any) => {
             if (this.swarmCancelled || this.currentStatus !== 'active') return;
@@ -2205,6 +2286,7 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
             };
 
             this.swarmWorker = assignment;
+            this.openSwarmKeepalivePort();
             this.mountSwarmWorkerBadge(assignment.workerName, 'working');
             this.enableInMemoryWorkerAutomation();
             this.context.logger.debug(`Tab claimed as Swarm Worker "${assignment.workerName}"`);
@@ -2223,10 +2305,12 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
   private cleanupSwarmWorkerRunner(): void {
     this.swarmCancelled = true;
     this.swarmWorker = null;
+    this.closeSwarmKeepalivePort();
 
-    if (this.swarmRuntimeMessageHandler && typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
+    const api: any = (globalThis as any).browser ?? (globalThis as any).chrome;
+    if (this.swarmRuntimeMessageHandler && api?.runtime?.onMessage) {
       try {
-        chrome.runtime.onMessage.removeListener(this.swarmRuntimeMessageHandler);
+        api.runtime.onMessage.removeListener(this.swarmRuntimeMessageHandler);
       } catch {
         // ignore
       }
@@ -2426,8 +2510,9 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
 
   private sendSwarmWorkerReport(workerName: string, text: string, isDone: boolean, error?: string): void {
     try {
-      if (typeof chrome !== 'undefined' && chrome.runtime?.id && chrome.runtime?.sendMessage) {
-        const p = chrome.runtime.sendMessage({
+      const api: any = (globalThis as any).browser ?? (globalThis as any).chrome;
+      if (api?.runtime?.id && api?.runtime?.sendMessage) {
+        const p = api.runtime.sendMessage({
           type: 'mcp:swarm-worker-report',
           workerName,
           text,

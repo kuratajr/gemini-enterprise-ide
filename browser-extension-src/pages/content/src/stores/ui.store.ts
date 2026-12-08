@@ -2,7 +2,13 @@ import { create } from 'zustand';
 import { persist, createJSONStorage } from 'zustand/middleware';
 import { devtools } from 'zustand/middleware'; // persist is now imported with createJSONStorage
 import { eventBus } from '../events';
-import type { UserPreferences, SidebarState, Notification, GlobalSettings } from '../types/stores';
+import type {
+  AutomationProfile,
+  UserPreferences,
+  SidebarState,
+  Notification,
+  GlobalSettings,
+} from '../types/stores';
 import type { RemoteNotification, NotificationAction } from './config.store';
 import { useAppStore, type AppState } from './app.store'; // Assuming AppState includes theme
 import { createLogger } from '@extension/shared/lib/logger';
@@ -11,6 +17,50 @@ import { saveCustomInstructionsToChromeStorage, writeCustomInstructionsFilteredP
 
 
 const logger = createLogger('useUIStore');
+
+export const AUTOMATION_PROFILE_STORAGE_KEY = 'mcp_automation_profile';
+
+export type { AutomationProfile };
+
+export interface AutomationProfilePreset {
+  autoExecuteDelay: number;
+  autoInsertDelay: number;
+  autoSubmitDelay: number;
+}
+
+export const AUTOMATION_PROFILE_PRESETS: Record<AutomationProfile, AutomationProfilePreset> = {
+  turbo: { autoExecuteDelay: 0, autoInsertDelay: 0, autoSubmitDelay: 0 },
+  balanced: { autoExecuteDelay: 0.3, autoInsertDelay: 0.2, autoSubmitDelay: 0.5 },
+  careful: { autoExecuteDelay: 2, autoInsertDelay: 2, autoSubmitDelay: 2 },
+};
+
+export function isAutomationProfile(value: unknown): value is AutomationProfile {
+  return value === 'turbo' || value === 'balanced' || value === 'careful';
+}
+
+export function normalizeAutomationProfile(value: unknown): AutomationProfile {
+  return isAutomationProfile(value) ? value : 'turbo';
+}
+
+function getBrowserApi(): any {
+  return (globalThis as any).browser ?? (globalThis as any).chrome;
+}
+
+let localProfileWriteRevision = 0;
+
+function persistAutomationProfileToStorage(profile: AutomationProfile): void {
+  localProfileWriteRevision += 1;
+  try {
+    const browserApi = getBrowserApi();
+    if (!browserApi?.storage?.local?.set) return;
+    const maybePromise = browserApi.storage.local.set({ [AUTOMATION_PROFILE_STORAGE_KEY]: profile });
+    if (maybePromise && typeof maybePromise.catch === 'function') {
+      maybePromise.catch(() => undefined);
+    }
+  } catch {
+    // ignore invalidated extension context
+  }
+}
 
 export interface UIState {
   sidebar: SidebarState;
@@ -62,7 +112,7 @@ export const initialUserPreferences: UserPreferences = {
   autoExecute: false,  // New automation field
   notifications: true,
   theme: 'system', // Default theme
-  language: navigator.language || 'en-US',
+  language: (typeof navigator !== 'undefined' && navigator.language) || 'en-US',
   isPushMode: false,
   sidebarWidth: 320,
   isMinimized: false,
@@ -71,9 +121,10 @@ export const initialUserPreferences: UserPreferences = {
   promptMode: 'compact', // Default to the token-efficient compact generator
   autoDiscovery: true,   // Auto-run discovery meta-tools even when autoExecute is off
   useRtkWithWebCodex: false, // Opt-in: add RTK guidance for WebCodex projects
-  autoInsertDelay: 2,  // Default delay in seconds
-  autoExecuteDelay: 2,  // Default delay in seconds
-  autoSubmitDelay: 2,   // Default delay in seconds
+  automationProfile: 'turbo',
+  autoInsertDelay: 0,  // Default delay in seconds (Turbo)
+  autoExecuteDelay: 0, // Default delay in seconds (Turbo)
+  autoSubmitDelay: 0,  // Default delay in seconds (Turbo)
 };
 
 const initialState: Omit<UIState, 'toggleSidebar' | 'toggleMinimize' | 'resizeSidebar' | 'setSidebarVisibility' | 'updatePreferences' | 'addNotification' | 'addRemoteNotification' | 'removeNotification' | 'dismissNotification' | 'clearNotifications' | 'openModal' | 'closeModal' | 'setGlobalLoading' | 'setTheme' | 'setMCPEnabled'> = {
@@ -127,10 +178,26 @@ export const useUIStore = create<UIState>()(
 
         updatePreferences: (prefs: Partial<UserPreferences>) => {
           const oldPrefs = get().preferences;
-          const newPrefs = { ...oldPrefs, ...prefs };
+          let effectivePrefs: Partial<UserPreferences> = prefs;
+          const profileUpdate =
+            prefs.automationProfile !== undefined && isAutomationProfile(prefs.automationProfile)
+              ? prefs.automationProfile
+              : null;
+          if (profileUpdate) {
+            effectivePrefs = {
+              ...AUTOMATION_PROFILE_PRESETS[profileUpdate],
+              ...prefs,
+              automationProfile: profileUpdate,
+            };
+          }
+          const newPrefs = { ...oldPrefs, ...effectivePrefs };
           set({ preferences: newPrefs });
           logger.debug('[UIStore] Preferences updated:', newPrefs);
           eventBus.emit('ui:preferences-updated', { preferences: newPrefs });
+
+          if (profileUpdate) {
+            persistAutomationProfileToStorage(profileUpdate);
+          }
 
           // Mirror custom instructions into chrome.storage.local so they are shared
           // across chat sites. localWriteRevision inside the helper ensures an
@@ -337,10 +404,31 @@ export const useUIStore = create<UIState>()(
         // object, dropping any key the persisted blob doesn't contain.
         merge: (persisted, current) => {
           const p = (persisted ?? {}) as Partial<UIState>;
+          const persistedPrefs = p.preferences ?? ({} as Partial<UserPreferences>);
+          const hasStoredProfile = isAutomationProfile(persistedPrefs.automationProfile);
+          const isLegacyDefaultDelays =
+            !hasStoredProfile &&
+            persistedPrefs.autoInsertDelay === 2 &&
+            persistedPrefs.autoExecuteDelay === 2 &&
+            persistedPrefs.autoSubmitDelay === 2;
+          const mergedPrefs: UserPreferences = {
+            ...current.preferences,
+            ...persistedPrefs,
+            ...(isLegacyDefaultDelays
+              ? {
+                  automationProfile: 'turbo' as AutomationProfile,
+                  ...AUTOMATION_PROFILE_PRESETS.turbo,
+                }
+              : {
+                  automationProfile: hasStoredProfile
+                    ? persistedPrefs.automationProfile
+                    : current.preferences.automationProfile ?? 'turbo',
+                }),
+          };
           return {
             ...current,
             ...p,
-            preferences: { ...current.preferences, ...(p.preferences ?? {}) },
+            preferences: mergedPrefs,
           };
         },
       }
@@ -374,3 +462,76 @@ useAppStore.subscribe(
 );
 
 // Consider calling unSubAppStore on cleanup if the content script can be unloaded/reloaded.
+
+function applyExternalAutomationProfile(profile: AutomationProfile): void {
+  const current = useUIStore.getState().preferences;
+  const preset = AUTOMATION_PROFILE_PRESETS[profile];
+  if (
+    current.automationProfile === profile &&
+    current.autoExecuteDelay === preset.autoExecuteDelay &&
+    current.autoInsertDelay === preset.autoInsertDelay &&
+    current.autoSubmitDelay === preset.autoSubmitDelay
+  ) {
+    return;
+  }
+
+  const nextPreferences: UserPreferences = {
+    ...current,
+    automationProfile: profile,
+    autoExecuteDelay: preset.autoExecuteDelay,
+    autoInsertDelay: preset.autoInsertDelay,
+    autoSubmitDelay: preset.autoSubmitDelay,
+  };
+
+  useUIStore.setState({ preferences: nextPreferences });
+  logger.debug('[UIStore] Applied automation profile from extension storage:', profile);
+  eventBus.emit('ui:preferences-updated', { preferences: nextPreferences });
+}
+
+let attachedProfileOnChanged: unknown = null;
+
+/**
+ * Hydrate `mcp_automation_profile` from extension storage and listen for external
+ * updates triggered from the Dashboard or Popup. Safe to call in non-extension / test runtimes.
+ */
+export function initAutomationProfileSync(): void {
+  try {
+    const browserApi = getBrowserApi();
+    if (!browserApi?.storage) return;
+
+    const readRevision = localProfileWriteRevision;
+    if (typeof browserApi.storage.local?.get === 'function') {
+      const maybePromise = browserApi.storage.local.get(AUTOMATION_PROFILE_STORAGE_KEY);
+      if (maybePromise && typeof maybePromise.then === 'function') {
+        void maybePromise
+          .then((result: Record<string, unknown> | undefined) => {
+            if (readRevision !== localProfileWriteRevision) return;
+            const stored = result?.[AUTOMATION_PROFILE_STORAGE_KEY];
+            if (isAutomationProfile(stored)) {
+              applyExternalAutomationProfile(stored);
+            }
+          })
+          .catch(() => undefined);
+      }
+    }
+
+    const onChanged = browserApi.storage.onChanged;
+    if (onChanged && typeof onChanged.addListener === 'function' && attachedProfileOnChanged !== onChanged) {
+      attachedProfileOnChanged = onChanged;
+      onChanged.addListener(
+        (changes: Record<string, { oldValue?: unknown; newValue?: unknown }>, areaName: string) => {
+          if (areaName !== 'local') return;
+          const change = changes?.[AUTOMATION_PROFILE_STORAGE_KEY];
+          if (!change) return;
+          if (isAutomationProfile(change.newValue)) {
+            applyExternalAutomationProfile(change.newValue);
+          }
+        },
+      );
+    }
+  } catch {
+    // ignore invalidated extension context
+  }
+}
+
+initAutomationProfileSync();

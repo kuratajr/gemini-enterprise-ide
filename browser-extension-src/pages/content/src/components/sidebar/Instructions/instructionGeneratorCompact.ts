@@ -36,14 +36,57 @@ const WEBCODEX_CORE_ORDER = [
   'run_shell',
 ] as const;
 
-const BROWSER_CORE_ORDER = [
-  'browser_list_tabs',
-  'browser_read_tab',
-  'browser_click',
-  'browser_type',
-  'browser_navigate',
-  'browser_screenshot',
+export const IDE_CORE_ORDER = [
+  'repo_read_file',
+  'repo_search_text',
+  'repo_patch_file',
+  'repo_list_files',
+  'repo_write_file',
+  'terminal_run',
+  'terminal_send_input',
+  'terminal_read_output',
+  'project_diagnostics',
+  'editor_open_file',
+  'git_status',
+  'git_diff',
+  'swarm_spawn_workers',
+  'swarm_wait',
+  'swarm_cli_spawn',
+  'swarm_cli_wait',
 ] as const;
+
+export const BROWSER_CORE_ORDER = [
+  'browser_list_tabs',
+  'browser_snapshot_tab',
+  'browser_interact_tab',
+  'browser_read_tab',
+  'browser_navigate',
+  'browser_screenshot_tab',
+] as const;
+
+const KNOWN_TOOL_PREFIXES = [
+  'repo_',
+  'terminal_',
+  'git_',
+  'vscode_',
+  'job_',
+  'swarm_',
+  'project_',
+  'editor_',
+  'browser_',
+] as const;
+
+const IDE_CORE_SET = new Set<string>(IDE_CORE_ORDER);
+const IDE_GROUP_PREFIXES = new Set<string>([
+  'repo_',
+  'terminal_',
+  'git_',
+  'vscode_',
+  'job_',
+  'swarm_',
+  'project_',
+  'editor_',
+]);
 
 // First sentence of a description, truncated cleanly at a word boundary.
 export const oneLiner = (d?: string, maxLen = 58): string => {
@@ -198,12 +241,16 @@ export const formatCompactParamSignature = (schema?: string | Record<string, unk
   return `(${parts.join(', ')})`;
 };
 
-const splitToolNamespace = (name: string): { prefix: string; base: string } => {
+export const splitToolNamespace = (name: string): { prefix: string; base: string } => {
   const dotIdx = name.indexOf('.');
   if (dotIdx > 0) return { prefix: name.slice(0, dotIdx + 1), base: name.slice(dotIdx + 1) };
   const dunderIdx = name.lastIndexOf('__');
   if (dunderIdx > 0) return { prefix: name.slice(0, dunderIdx + 2), base: name.slice(dunderIdx + 2) };
-  if (name.startsWith('browser_')) return { prefix: 'browser_', base: name.slice('browser_'.length) };
+  for (const prefix of KNOWN_TOOL_PREFIXES) {
+    if (name.startsWith(prefix) && name.length > prefix.length) {
+      return { prefix, base: name.slice(prefix.length) };
+    }
+  }
   return { prefix: '', base: name };
 };
 
@@ -239,13 +286,30 @@ export const partitionToolsForCompactIndex = <T extends CompactToolInput>(tools:
     return { core: [...tools], deferredGroups: [] };
   }
 
+  // Collect bare IDE/Swarm core tools across IDE_GROUP_PREFIXES so they appear in exact
+  // IDE_CORE_ORDER priority regardless of input ordering or per-prefix counts.
+  const bareIdeByName = new Map<string, T>();
+  for (const [prefix, items] of groups.entries()) {
+    if (!IDE_GROUP_PREFIXES.has(prefix)) continue;
+    for (const item of items) {
+      if (IDE_CORE_SET.has(item.tool.name) && !bareIdeByName.has(item.tool.name)) {
+        bareIdeByName.set(item.tool.name, item.tool);
+      }
+    }
+  }
+  const hasBareIdeCore = bareIdeByName.size > 0;
+  let emittedBareIdeCore = false;
+
   const core: T[] = [];
   const deferredGroups: DeferredToolGroup[] = [];
 
   for (const [prefix, items] of groups.entries()) {
     const bases = new Set(items.map(i => i.base));
     if (isWebCodexGroup(prefix, bases)) {
-      const byBase = new Map(items.map(i => [i.base, i.tool]));
+      const byBase = new Map<string, T>();
+      for (const item of items) {
+        if (!byBase.has(item.base)) byBase.set(item.base, item.tool);
+      }
       const picked = new Set<string>();
       for (const base of WEBCODEX_CORE_ORDER) {
         const match = byBase.get(base);
@@ -259,12 +323,66 @@ export const partitionToolsForCompactIndex = <T extends CompactToolInput>(tools:
       continue;
     }
 
-    if (prefix === 'browser_' && items.length > 6) {
-      const coreSet = new Set<string>(BROWSER_CORE_ORDER);
-      const preferred = items.filter(i => coreSet.has(i.tool.name));
-      const chosen = preferred.length > 0 ? preferred : items.slice(0, 5);
-      const chosenNames = new Set(chosen.map(i => i.tool.name));
-      chosen.forEach(i => core.push(i.tool));
+    if (hasBareIdeCore && IDE_GROUP_PREFIXES.has(prefix)) {
+      if (!emittedBareIdeCore) {
+        for (const coreName of IDE_CORE_ORDER) {
+          const match = bareIdeByName.get(coreName);
+          if (match) core.push(match);
+        }
+        emittedBareIdeCore = true;
+      }
+      const rest = items.filter(i => !IDE_CORE_SET.has(i.tool.name)).map(i => i.base);
+      if (rest.length > 0) deferredGroups.push({ prefix, names: rest });
+      continue;
+    }
+
+    if (
+      prefix &&
+      !IDE_GROUP_PREFIXES.has(prefix) &&
+      prefix !== 'browser_' &&
+      items.some(i => IDE_CORE_SET.has(i.base))
+    ) {
+      const byBase = new Map<string, T>();
+      for (const item of items) {
+        if (!byBase.has(item.base)) byBase.set(item.base, item.tool);
+      }
+      const picked = new Set<string>();
+      for (const coreName of IDE_CORE_ORDER) {
+        const match = byBase.get(coreName);
+        if (match) {
+          core.push(match);
+          picked.add(coreName);
+        }
+      }
+      const subGroups = new Map<string, string[]>();
+      for (const item of items) {
+        if (picked.has(item.base)) continue;
+        const sub = splitToolNamespace(item.base);
+        const subPrefix = sub.prefix ? `${prefix}${sub.prefix}` : prefix;
+        const subName = sub.prefix ? sub.base : item.base;
+        const list = subGroups.get(subPrefix) ?? [];
+        list.push(subName);
+        subGroups.set(subPrefix, list);
+      }
+      for (const [subPrefix, names] of subGroups.entries()) {
+        if (names.length > 0) deferredGroups.push({ prefix: subPrefix, names });
+      }
+      continue;
+    }
+
+    if (prefix === 'browser_' && (items.length > 6 || tools.length > 20)) {
+      const byName = new Map<string, T>();
+      for (const item of items) {
+        if (!byName.has(item.tool.name)) byName.set(item.tool.name, item.tool);
+      }
+      const chosen: T[] = [];
+      for (const coreName of BROWSER_CORE_ORDER) {
+        const match = byName.get(coreName);
+        if (match) chosen.push(match);
+      }
+      const finalChosen = chosen.length > 0 ? chosen : items.slice(0, 5).map(i => i.tool);
+      const chosenNames = new Set(finalChosen.map(t => t.name));
+      finalChosen.forEach(t => core.push(t));
       const rest = items.filter(i => !chosenNames.has(i.tool.name)).map(i => i.base);
       if (rest.length > 0) deferredGroups.push({ prefix, names: rest });
       continue;
@@ -462,9 +580,9 @@ export const generateInstructionsCompact = (
     core.find(t => /(?:^|\.|__)run_shell$/.test(t.name))?.name ?? core[0]?.name ?? tools[0]?.name ?? 'TOOL_NAME';
 
   const mechanics = `HOW TO CALL
-- Emit a \`\`\`jsonl block as plain text, then STOP for <function_result> (never fabricate or use Python/tool_code).
-- Independent calls share one message (incrementing call_id from 1); dependent calls wait for the next message.
-- Call only listed or tool_lookup tools (plus bare get_tool_schema / tool_lookup). Pass required params verbatim; ask if missing. Describe actions, not tool names.
+- Emit raw \`\`\`jsonl, then STOP for <function_result> (never fabricate or use Python/tool_code).
+- Batch-first parallel: emit multiple independent read-only calls (e.g. reading multiple files or running searches) in one reply with incrementing call_id so the extension executes them concurrently.
+- Dependent calls wait for next reply. Call only listed or tool_lookup tools (+ bare get_tool_schema/tool_lookup); pass required params verbatim; ask if missing.
 
 ${CALL_FORMAT}
 
@@ -472,7 +590,7 @@ TOOL INDEX (core + on-demand)
 ${index}
 
 DISCOVERY (bare names only—no server prefix)
-- Call core tools directly when shown params suffice; omit optional params you don't need (e.g. purpose), or call get_tool_schema(names: ["${schemaExample}"]) first for unlisted optional params or deferred tools.
+- Call core tools directly when shown params suffice; omit optional params you don't need (e.g. purpose), or get_tool_schema(names: ["${schemaExample}"]) for deferred/optional params.
 - tool_lookup(query: "keyword" | "").`;
 
   const rtkSection = useRtkWithWebCodex ? buildRtkInstructions(tools) : '';
@@ -493,7 +611,7 @@ My actual request starts here:
   return `[SuperAssistant tools — provided by the user's browser extension]
 
 <system>
-You have real tools via MCP SuperAssistant. Print a \`\`\`jsonl block; the extension runs it locally and returns <function_result>. Never fabricate results.
+Real tools via MCP SuperAssistant: emit \`\`\`jsonl; the extension runs calls locally and returns <function_result>.
 
 ${guidanceBlock}${mechanicsWithRtk}${custom}${site}
 </system>

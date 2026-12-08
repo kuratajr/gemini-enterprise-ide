@@ -35,9 +35,9 @@
             <div class="brand-row">
               <h1 class="brand-title">Supper Assistant GE</h1>
               <span class="brand-tag">Powertools Dashboard</span>
-              <span id="ext-version-badge" class="version-pill">v0.6.0</span>
+              <span id="ext-version-badge" class="version-pill">v0.7.0</span>
             </div>
-            <p class="brand-subtitle">Giám sát hiệu năng tách riêng theo tài khoản, nhật ký Tool, VS Code MCP Hub &amp; Multi-Tab Swarm</p>
+            <p class="brand-subtitle">Giám sát hiệu năng theo tài khoản, MCP Speed &amp; AI Cursor, VS Code MCP Hub &amp; Unified Hybrid Swarm</p>
           </div>
         </div>
 
@@ -56,7 +56,7 @@
           </div>
           <div id="global-swarm-pill" class="status-pill status-neutral">
             <span class="status-dot" aria-hidden="true"></span>
-            <span id="global-swarm-text">Swarm: 0 / 4</span>
+            <span id="global-swarm-text">Swarm: 0 / 8</span>
           </div>
           <button id="refresh-all-btn" type="button" class="btn btn-ghost">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -81,7 +81,7 @@
           <span id="tab-badge-servers" class="tab-badge">--</span>
         </button>
         <button id="tab-btn-swarm" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-swarm" data-tab="swarm">
-          <span>Swarm Monitor</span>
+          <span>Swarm Console</span>
           <span id="tab-badge-swarm" class="tab-badge">0</span>
         </button>
       </nav>
@@ -120,6 +120,99 @@
               <span id="kpi-tool-sub" class="kpi-sub">0 lượt gọi · 0 lỗi</span>
             </article>
           </div>
+
+          <article class="glass-panel section-card speed-cursor-card" aria-labelledby="speed-cursor-heading">
+            <div class="section-header">
+              <div>
+                <h2 id="speed-cursor-heading" class="section-title">MCP Speed Telemetry &amp; AI Cursor Controls</h2>
+                <p class="section-subtitle">Tinh chỉnh tốc độ tự động hóa MCP, con trỏ AI trực quan, Trusted CDP Input và giới hạn tab Swarm đồng thời</p>
+              </div>
+              <div id="speed-latency-pill" class="status-pill status-neutral" role="status" aria-live="polite">
+                <span class="status-dot" aria-hidden="true"></span>
+                <span id="speed-latency-text">Độ trễ TB: --</span>
+              </div>
+            </div>
+
+            <div class="speed-controls-grid">
+              <div class="control-tile">
+                <div class="control-tile-head">
+                  <span class="control-tile-label">Automation Speed</span>
+                  <span id="speed-profile-hint" class="control-tile-hint">Turbo · 0s delay</span>
+                </div>
+                <div class="seg-btn-group" role="group" aria-label="Automation Speed">
+                  <button type="button" class="seg-btn is-active" data-speed-profile="turbo" aria-pressed="true">Turbo</button>
+                  <button type="button" class="seg-btn" data-speed-profile="balanced" aria-pressed="false">Balanced</button>
+                  <button type="button" class="seg-btn" data-speed-profile="careful" aria-pressed="false">Careful</button>
+                </div>
+              </div>
+
+              <div class="control-tile">
+                <div class="control-tile-head">
+                  <span class="control-tile-label">AI Visual Cursor</span>
+                  <span id="ai-cursor-hint" class="control-tile-hint">Fast · 130ms glide</span>
+                </div>
+                <div class="seg-btn-group" role="group" aria-label="AI Visual Cursor">
+                  <button type="button" class="seg-btn is-active" data-cursor-mode="fast" aria-pressed="true">Fast</button>
+                  <button type="button" class="seg-btn" data-cursor-mode="normal" aria-pressed="false">Normal</button>
+                  <button type="button" class="seg-btn" data-cursor-mode="off" aria-pressed="false">Off</button>
+                </div>
+              </div>
+
+              <div id="cdp-control-tile" class="control-tile">
+                <div class="control-tile-head">
+                  <span id="cdp-control-label" class="control-tile-label">Trusted CDP Input</span>
+                  <span id="cdp-input-badge" class="control-tile-hint">Chromium opt-in</span>
+                </div>
+                <div class="cdp-toggle-row">
+                  <button
+                    id="cdp-input-toggle"
+                    type="button"
+                    class="dash-switch"
+                    role="switch"
+                    aria-checked="false"
+                    aria-labelledby="cdp-control-label"
+                  >
+                    <span class="dash-switch-thumb" aria-hidden="true"></span>
+                  </button>
+                  <span id="cdp-input-status" class="cdp-status-text">Tắt · Dùng W3C DOM Events</span>
+                </div>
+              </div>
+
+              <div class="control-tile">
+                <div class="control-tile-head">
+                  <span class="control-tile-label">Max Swarm Tabs</span>
+                  <span id="swarm-max-hint" class="control-tile-hint">4–12 GE tabs</span>
+                </div>
+                <select id="swarm-max-workers-select" class="field-select control-select" aria-label="Max Swarm Tabs">
+                  <option value="4">4 tabs</option>
+                  <option value="6">6 tabs</option>
+                  <option value="8" selected>8 tabs (Mặc định)</option>
+                  <option value="10">10 tabs</option>
+                  <option value="12">12 tabs (Tối đa)</option>
+                </select>
+              </div>
+            </div>
+
+            <div id="latency-breakdown-strip" class="latency-metrics-strip" aria-label="Chi tiết độ trễ MCP">
+              <span class="hub-env-pill">
+                <span class="hub-env-key">Exec TB</span>
+                <strong id="latency-exec-avg" class="hub-env-val">--</strong>
+              </span>
+              <span class="hub-env-pill">
+                <span class="hub-env-key">Insert TB</span>
+                <strong id="latency-insert-avg" class="hub-env-val">--</strong>
+              </span>
+              <span class="hub-env-pill">
+                <span class="hub-env-key">Submit TB</span>
+                <strong id="latency-submit-avg" class="hub-env-val">--</strong>
+              </span>
+              <span class="hub-env-pill">
+                <span class="hub-env-key">Mẫu đo</span>
+                <strong id="latency-sample-count" class="hub-env-val">0</strong>
+              </span>
+              <span id="latency-last-tool" class="muted-meta">Chưa có mẫu đo mcp_latency_metrics_v1</span>
+            </div>
+          </article>
 
           <div class="overview-charts-grid">
             <article class="glass-panel section-card">
@@ -431,25 +524,132 @@
           </article>
         </section>
 
-        <!-- TAB 4: SWARM MONITOR -->
+        <!-- TAB 4: UNIFIED HYBRID SWARM CONSOLE -->
         <section id="panel-swarm" class="tab-panel is-hidden" role="tabpanel" aria-labelledby="tab-btn-swarm">
           <article class="glass-panel section-card">
             <div class="section-header">
               <div>
-                <h2 class="section-title">Multi-Tab Swarm Monitor</h2>
-                <p id="swarm-summary-meta" class="section-subtitle">Đang chạy: 0 / 4 · Hoàn tất: 0 · Lỗi: 0 · Board Seq: #0</p>
+                <h2 class="section-title">Unified Hybrid Swarm Console</h2>
+                <p id="swarm-summary-meta" class="section-subtitle">GE Tabs: 0 / 8 · CLI Pool: 0 / 6 · Hoàn tất: 0 · Lỗi: 0 · Board Seq: #0</p>
               </div>
               <div class="header-btn-group">
                 <button id="refresh-swarm-btn" type="button" class="btn btn-ghost">Làm mới</button>
-                <button id="stop-all-swarm-btn" type="button" class="btn btn-danger">Dừng toàn bộ (Stop All)</button>
+                <button id="stop-all-swarm-btn" type="button" class="btn btn-danger">Dừng toàn bộ Swarm</button>
               </div>
             </div>
 
-            <div class="subsection-header">
-              <h3 class="subsection-title">Danh sách Worker Tab</h3>
-              <span class="muted-meta">Tối đa 4 worker đồng thời trên business.gemini.google</span>
+            <div class="swarm-kpi-strip">
+              <div class="hub-stat-tile">
+                <span class="hub-stat-label">GE Tab Workers</span>
+                <strong id="swarm-kpi-tabs" class="hub-stat-value">0 / 8</strong>
+              </div>
+              <div class="hub-stat-tile">
+                <span class="hub-stat-label">Hub CLI Pool</span>
+                <strong id="swarm-kpi-cli" class="hub-stat-value">0 / 6</strong>
+              </div>
+              <div class="hub-stat-tile">
+                <span class="hub-stat-label">CLI Engines Installed</span>
+                <div id="swarm-installed-engines" class="engine-badge-list">
+                  <span class="muted-meta">Đang kiểm tra…</span>
+                </div>
+              </div>
+              <div class="hub-stat-tile">
+                <span class="hub-stat-label">Board Sequence</span>
+                <strong id="swarm-kpi-seq" class="hub-stat-value">#0</strong>
+              </div>
             </div>
-            <div id="swarm-workers-grid" class="workers-grid"></div>
+
+            <form id="swarm-fanout-form" class="swarm-fanout-form">
+              <div class="fanout-header">
+                <h3 class="subsection-title">Quick Parallel Fan-out</h3>
+                <span id="swarm-fanout-hint" class="muted-meta">Tự chia prompt hoặc từng dòng task cho 4 GE Tabs (cửa sổ Swarm riêng)</span>
+              </div>
+              <div class="fanout-controls-row">
+                <select id="swarm-fanout-mode" class="field-select" aria-label="Chế độ chạy Swarm">
+                  <option value="ge-tabs">GE Tabs (Gemini Enterprise)</option>
+                  <option value="cli-claude">CLI Pool · claude</option>
+                  <option value="cli-codex">CLI Pool · codex</option>
+                  <option value="cli-gemini">CLI Pool · gemini</option>
+                  <option value="cli-agy">CLI Pool · agy</option>
+                  <option value="cli-mix">CLI Pool · Auto Mix (claude / codex / gemini / agy)</option>
+                </select>
+                <select id="swarm-fanout-count" class="field-select swarm-count-select" aria-label="Số lượng Worker">
+                  <option value="2">2 workers</option>
+                  <option value="3">3 workers</option>
+                  <option value="4" selected>4 workers</option>
+                  <option value="5">5 workers</option>
+                  <option value="6">6 workers</option>
+                  <option value="7">7 workers</option>
+                  <option value="8">8 workers</option>
+                  <option value="9">9 workers</option>
+                  <option value="10">10 workers</option>
+                </select>
+                <label class="checkbox-pill">
+                  <input id="swarm-fanout-worktree" type="checkbox" checked />
+                  <span>Auto-Worktree</span>
+                </label>
+                <button id="swarm-fanout-submit" type="submit" class="btn btn-gold">Khởi chạy Fan-out</button>
+              </div>
+              <textarea
+                id="swarm-fanout-prompt"
+                class="field-textarea"
+                rows="3"
+                placeholder="Nhập mục tiêu chung để tự chia thành N shard song song, hoặc nhập mỗi dòng 1 task riêng để phân bổ cho từng worker…"
+              ></textarea>
+            </form>
+
+            <div class="subsection-header">
+              <div class="swarm-table-title-row">
+                <h3 class="subsection-title">Live Hybrid Workers (GE Tabs + CLI Pool)</h3>
+                <span id="swarm-unified-count" class="muted-meta">0 agents</span>
+              </div>
+              <div class="seg-btn-group seg-btn-group-compact" role="group" aria-label="Lọc danh sách Swarm">
+                <button type="button" class="seg-btn is-active" data-swarm-filter="all" aria-pressed="true">Tất cả</button>
+                <button type="button" class="seg-btn" data-swarm-filter="browser" aria-pressed="false">GE Tabs</button>
+                <button type="button" class="seg-btn" data-swarm-filter="cli" aria-pressed="false">CLI Pool</button>
+                <button type="button" class="seg-btn" data-swarm-filter="active" aria-pressed="false">Đang chạy</button>
+              </div>
+            </div>
+
+            <div class="table-scroll">
+              <table class="data-table swarm-unified-table">
+                <thead>
+                  <tr>
+                    <th>Worker / Agent</th>
+                    <th>Engine</th>
+                    <th>Trạng thái</th>
+                    <th>Model</th>
+                    <th>Worktree / Branch</th>
+                    <th>Thời gian</th>
+                    <th>Git Diff / Báo cáo</th>
+                    <th>Thao tác</th>
+                  </tr>
+                </thead>
+                <tbody id="swarm-unified-tbody"></tbody>
+              </table>
+            </div>
+
+            <section id="swarm-inspector-drawer" class="swarm-drawer is-hidden" aria-label="Chi tiết CLI Logs và Worktree Diff">
+              <div class="swarm-drawer-header">
+                <div class="swarm-drawer-title-group">
+                  <span id="swarm-drawer-mode-pill" class="engine-pill engine-cli-claude">CLI LOGS</span>
+                  <strong id="swarm-drawer-title" class="swarm-drawer-title">--</strong>
+                  <span id="swarm-drawer-branch-chip" class="meta-chip is-hidden"></span>
+                </div>
+                <div class="header-btn-group">
+                  <select id="swarm-drawer-strategy" class="field-select field-select-sm is-hidden" aria-label="Chiến lược Merge">
+                    <option value="merge">Merge commit</option>
+                    <option value="squash">Squash merge</option>
+                  </select>
+                  <button id="swarm-drawer-merge-btn" type="button" class="btn btn-gold btn-sm is-hidden">Merge Worktree</button>
+                  <button id="swarm-drawer-refresh-btn" type="button" class="btn btn-ghost btn-sm">Tải lại</button>
+                  <button id="swarm-drawer-copy-btn" type="button" class="btn btn-ghost btn-sm">Copy</button>
+                  <button id="swarm-drawer-close-btn" type="button" class="btn btn-danger-soft btn-sm">Đóng</button>
+                </div>
+              </div>
+              <div id="swarm-drawer-meta" class="swarm-drawer-meta"></div>
+              <pre id="swarm-drawer-pre" class="swarm-drawer-pre"></pre>
+            </section>
 
             <div class="subsection-header">
               <h3 class="subsection-title">Bảng tin Swarm (Live Board)</h3>

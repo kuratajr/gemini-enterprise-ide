@@ -10,6 +10,11 @@ import { logMessage } from '@src/utils/helpers';
 import { createLogger } from '@extension/shared/lib/logger';
 import type { ConnectionType } from '@src/types/stores';
 import {
+  AUTOMATION_PROFILE_PRESETS,
+  normalizeAutomationProfile,
+  type AutomationProfile,
+} from '@src/stores/ui.store';
+import {
   SIDEBAR_DISPLAY_MODE_KEY,
   getSidebarDisplayMode,
   setSidebarDisplayMode,
@@ -21,6 +26,78 @@ const logger = createLogger('Settings');
 const FLOATING_ORB_POS_KEY = 'mcp_floating_orb_pos';
 const AUTO_INJECT_FIRST_TURN_KEY = 'mcp_auto_inject_first_turn';
 const AUTO_LAUNCH_VSCODE_KEY = 'mcp_auto_launch_vscode';
+const AI_CURSOR_MODE_KEY = 'mcp_ai_cursor_mode';
+const BROWSER_CDP_ENABLED_KEY = 'mcp_browser_cdp_enabled';
+const SWARM_MAX_WORKERS_KEY = 'mcp_swarm_max_workers';
+
+const SWARM_MAX_WORKERS_MIN = 4;
+const SWARM_MAX_WORKERS_MAX = 12;
+const DEFAULT_SWARM_MAX_WORKERS = 8;
+
+type AiCursorMode = 'fast' | 'normal' | 'off';
+
+function getBrowserApi(): any {
+  return (globalThis as any).browser ?? (globalThis as any).chrome;
+}
+
+function normalizeAiCursorMode(value: unknown): AiCursorMode {
+  return value === 'fast' || value === 'normal' || value === 'off' ? value : 'fast';
+}
+
+function normalizeSwarmMaxWorkers(value: unknown): number {
+  const parsed = typeof value === 'number' ? value : typeof value === 'string' ? Number.parseInt(value, 10) : NaN;
+  if (!Number.isFinite(parsed)) return DEFAULT_SWARM_MAX_WORKERS;
+  return Math.min(SWARM_MAX_WORKERS_MAX, Math.max(SWARM_MAX_WORKERS_MIN, Math.round(parsed)));
+}
+
+const SPEED_PRESET_OPTIONS: Array<{ profile: AutomationProfile; label: string; hint: string }> = [
+  {
+    profile: 'turbo',
+    label: 'Turbo',
+    hint: 'Mặc định — 0s / 0s / 0s (chạy, chèn & gửi nhanh nhất).',
+  },
+  {
+    profile: 'balanced',
+    label: 'Balanced',
+    hint: 'Cân bằng — 0.3s thực thi · 0.2s chèn · 0.5s gửi.',
+  },
+  {
+    profile: 'careful',
+    label: 'Careful',
+    hint: 'Cẩn trọng — 2s / 2s / 2s để kịp xem kết quả trước khi gửi.',
+  },
+];
+
+const AI_CURSOR_MODE_OPTIONS: Array<{ mode: AiCursorMode; label: string; hint: string }> = [
+  {
+    mode: 'fast',
+    label: 'Fast',
+    hint: 'Mặc định — con trỏ AI lướt nhanh (130ms) kèm hiệu ứng click.',
+  },
+  {
+    mode: 'normal',
+    label: 'Normal',
+    hint: 'Lướt mượt (260ms) giúp dễ quan sát từng bước AI thao tác.',
+  },
+  {
+    mode: 'off',
+    label: 'Off',
+    hint: 'Tắt lớp phủ con trỏ AI (thao tác vẫn chạy bình thường).',
+  },
+];
+
+function delaysMatchPreset(
+  prefs: { autoExecuteDelay?: number; autoInsertDelay?: number; autoSubmitDelay?: number },
+  profile: AutomationProfile,
+): boolean {
+  const preset = AUTOMATION_PROFILE_PRESETS[profile];
+  const eps = 1e-6;
+  return (
+    Math.abs((prefs.autoExecuteDelay ?? 0) - preset.autoExecuteDelay) < eps &&
+    Math.abs((prefs.autoInsertDelay ?? 0) - preset.autoInsertDelay) < eps &&
+    Math.abs((prefs.autoSubmitDelay ?? 0) - preset.autoSubmitDelay) < eps
+  );
+}
 
 /** 3-tier tool execution mode shared with functionBlock.ts (storage key + window event contract). */
 export const EXECUTION_MODE_KEY = 'mcpExecutionMode';
@@ -34,8 +111,9 @@ export function normalizeExecutionMode(value: unknown): ExecutionMode {
 
 export async function readExecutionMode(): Promise<ExecutionMode> {
   try {
-    if (typeof chrome !== 'undefined' && chrome.storage?.local) {
-      const result = await chrome.storage.local.get(EXECUTION_MODE_KEY);
+    const browserApi = getBrowserApi();
+    if (browserApi?.storage?.local) {
+      const result = await browserApi.storage.local.get(EXECUTION_MODE_KEY);
       return normalizeExecutionMode(result?.[EXECUTION_MODE_KEY]);
     }
   } catch {
@@ -140,12 +218,6 @@ function formatBrowserLabel(browserFamily: string | null): string {
   return detectBrowserFamily();
 }
 
-const DEFAULT_DELAYS = {
-  autoInsertDelay: 2,
-  autoSubmitDelay: 2,
-  autoExecuteDelay: 2,
-} as const;
-
 const sectionLabelClass = 'text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500';
 const delayInputClass =
   'h-7 w-16 text-xs text-right tabular-nums rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-2 focus:outline-none focus:ring-1 focus:ring-indigo-500 focus:border-indigo-500';
@@ -161,9 +233,16 @@ const Settings: React.FC = () => {
   const [orbResetFeedback, setOrbResetFeedback] = React.useState(false);
   const [autoInjectFirstTurn, setAutoInjectFirstTurn] = React.useState<boolean>(true);
   const [autoLaunchVsCode, setAutoLaunchVsCode] = React.useState<boolean>(false);
+  const [aiCursorMode, setAiCursorMode] = React.useState<AiCursorMode>('fast');
+  const [browserCdpEnabled, setBrowserCdpEnabled] = React.useState<boolean>(false);
+  const [swarmMaxWorkers, setSwarmMaxWorkers] = React.useState<number>(DEFAULT_SWARM_MAX_WORKERS);
   const [hasAllUrlsAccess, setHasAllUrlsAccess] = React.useState<boolean | null>(null);
   const [browserBridgeSettings, setBrowserBridgeSettings] = React.useState<BrowserBridgeSettings | null>(null);
   const [isUnlockingBrowser, setIsUnlockingBrowser] = React.useState(false);
+
+  const isFirefox = React.useMemo(() => detectBrowserFamily() === 'Firefox', []);
+  const activeProfile = normalizeAutomationProfile(preferences.automationProfile);
+  const isCustomDelays = !delaysMatchPreset(preferences, activeProfile);
 
   const [executionMode, setExecutionMode] = React.useState<ExecutionMode>(DEFAULT_EXECUTION_MODE);
   const [diagFeedback, setDiagFeedback] = React.useState<DiagnosticFeedback | null>(null);
@@ -197,27 +276,35 @@ const Settings: React.FC = () => {
 
     const loadQuickAutomationFlags = async () => {
       try {
-        if (typeof chrome !== 'undefined' && chrome.storage?.local) {
-          const result = await chrome.storage.local.get([
+        const browserApi = getBrowserApi();
+        if (browserApi?.storage?.local) {
+          const result = await browserApi.storage.local.get([
             AUTO_INJECT_FIRST_TURN_KEY,
             AUTO_LAUNCH_VSCODE_KEY,
             EXECUTION_MODE_KEY,
+            AI_CURSOR_MODE_KEY,
+            BROWSER_CDP_ENABLED_KEY,
+            SWARM_MAX_WORKERS_KEY,
           ]);
           if (mounted) {
             setAutoInjectFirstTurn(result?.[AUTO_INJECT_FIRST_TURN_KEY] !== false);
             setAutoLaunchVsCode(result?.[AUTO_LAUNCH_VSCODE_KEY] === true);
             setExecutionMode(normalizeExecutionMode(result?.[EXECUTION_MODE_KEY]));
+            setAiCursorMode(normalizeAiCursorMode(result?.[AI_CURSOR_MODE_KEY]));
+            setBrowserCdpEnabled(!isFirefox && result?.[BROWSER_CDP_ENABLED_KEY] === true);
+            setSwarmMaxWorkers(normalizeSwarmMaxWorkers(result?.[SWARM_MAX_WORKERS_KEY]));
           }
         }
       } catch {
-        // retain defaults (true / false / safe-auto)
+        // retain defaults
       }
     };
     void loadQuickAutomationFlags();
 
-    if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
+    const browserApi = getBrowserApi();
+    if (browserApi?.storage?.onChanged) {
       const handleStorageChanged = (
-        changes: Record<string, chrome.storage.StorageChange>,
+        changes: Record<string, { oldValue?: unknown; newValue?: unknown }>,
         areaName: string,
       ) => {
         if (areaName !== 'local') return;
@@ -235,12 +322,21 @@ const Settings: React.FC = () => {
         if (changes[EXECUTION_MODE_KEY]) {
           setExecutionMode(normalizeExecutionMode(changes[EXECUTION_MODE_KEY].newValue));
         }
+        if (changes[AI_CURSOR_MODE_KEY]) {
+          setAiCursorMode(normalizeAiCursorMode(changes[AI_CURSOR_MODE_KEY].newValue));
+        }
+        if (changes[BROWSER_CDP_ENABLED_KEY]) {
+          setBrowserCdpEnabled(!isFirefox && changes[BROWSER_CDP_ENABLED_KEY].newValue === true);
+        }
+        if (changes[SWARM_MAX_WORKERS_KEY]) {
+          setSwarmMaxWorkers(normalizeSwarmMaxWorkers(changes[SWARM_MAX_WORKERS_KEY].newValue));
+        }
       };
-      chrome.storage.onChanged.addListener(handleStorageChanged);
+      browserApi.storage.onChanged.addListener(handleStorageChanged);
       return () => {
         mounted = false;
         try {
-          chrome.storage.onChanged.removeListener(handleStorageChanged);
+          browserApi.storage.onChanged.removeListener(handleStorageChanged);
         } catch {
           // ignore invalidated context
         }
@@ -250,7 +346,7 @@ const Settings: React.FC = () => {
     return () => {
       mounted = false;
     };
-  }, []);
+  }, [isFirefox]);
 
   React.useEffect(() => {
     let mounted = true;
@@ -263,8 +359,9 @@ const Settings: React.FC = () => {
         // ignore storage errors
       }
       try {
-        if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
-          const res = await chrome.runtime.sendMessage({ type: 'browser-bridge:list-tabs' });
+        const browserApi = getBrowserApi();
+        if (browserApi?.runtime?.sendMessage) {
+          const res = await browserApi.runtime.sendMessage({ type: 'browser-bridge:list-tabs' });
           if (mounted && typeof res?.hasAllUrls === 'boolean') {
             setHasAllUrlsAccess(res.hasAllUrls);
           }
@@ -316,8 +413,9 @@ const Settings: React.FC = () => {
   const handleExecutionModeChange = (mode: ExecutionMode) => {
     setExecutionMode(mode);
     try {
-      if (typeof chrome !== 'undefined' && chrome.storage?.local) {
-        void chrome.storage.local.set({ [EXECUTION_MODE_KEY]: mode });
+      const browserApi = getBrowserApi();
+      if (browserApi?.storage?.local) {
+        void browserApi.storage.local.set({ [EXECUTION_MODE_KEY]: mode });
       }
     } catch (error) {
       logger.error('[Settings] Failed to persist mcpExecutionMode:', error);
@@ -335,8 +433,9 @@ const Settings: React.FC = () => {
   };
 
   const sendRuntime = async <T,>(message: Record<string, unknown>): Promise<T | null> => {
-    if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) return null;
-    return ((await chrome.runtime.sendMessage(message)) ?? null) as T | null;
+    const browserApi = getBrowserApi();
+    if (!browserApi?.runtime?.sendMessage) return null;
+    return ((await browserApi.runtime.sendMessage(message)) ?? null) as T | null;
   };
 
   const applyHubEnvFromHealth = React.useCallback((health: Record<string, unknown> | null | undefined) => {
@@ -488,8 +587,11 @@ const Settings: React.FC = () => {
         if (communication.refreshTools) {
           await communication.refreshTools(true).catch(() => undefined);
         }
-      } else if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
-        void chrome.runtime.sendMessage({ type: 'browser-bridge:request-access' });
+      } else {
+        const browserApi = getBrowserApi();
+        if (browserApi?.runtime?.sendMessage) {
+          void browserApi.runtime.sendMessage({ type: 'browser-bridge:request-access' });
+        }
       }
     } catch (error) {
       logger.error('[Settings] Failed to unlock browser tools:', error);
@@ -522,8 +624,9 @@ const Settings: React.FC = () => {
     const next = !autoInjectFirstTurn;
     setAutoInjectFirstTurn(next);
     try {
-      if (typeof chrome !== 'undefined' && chrome.storage?.local) {
-        void chrome.storage.local.set({ [AUTO_INJECT_FIRST_TURN_KEY]: next });
+      const browserApi = getBrowserApi();
+      if (browserApi?.storage?.local) {
+        void browserApi.storage.local.set({ [AUTO_INJECT_FIRST_TURN_KEY]: next });
       }
     } catch (error) {
       logger.error('[Settings] Failed to persist mcp_auto_inject_first_turn:', error);
@@ -535,13 +638,56 @@ const Settings: React.FC = () => {
     const next = !autoLaunchVsCode;
     setAutoLaunchVsCode(next);
     try {
-      if (typeof chrome !== 'undefined' && chrome.storage?.local) {
-        void chrome.storage.local.set({ [AUTO_LAUNCH_VSCODE_KEY]: next });
+      const browserApi = getBrowserApi();
+      if (browserApi?.storage?.local) {
+        void browserApi.storage.local.set({ [AUTO_LAUNCH_VSCODE_KEY]: next });
       }
     } catch (error) {
       logger.error('[Settings] Failed to persist mcp_auto_launch_vscode:', error);
     }
     logMessage(`[Settings] Auto-launch VS Code on panel open set to: ${next}`);
+  };
+
+  const handleAiCursorModeChange = (mode: AiCursorMode) => {
+    setAiCursorMode(mode);
+    try {
+      const browserApi = getBrowserApi();
+      if (browserApi?.storage?.local) {
+        void browserApi.storage.local.set({ [AI_CURSOR_MODE_KEY]: mode });
+      }
+    } catch (error) {
+      logger.error('[Settings] Failed to persist mcp_ai_cursor_mode:', error);
+    }
+    logMessage(`[Settings] Browser AI Cursor mode set to: ${mode}`);
+  };
+
+  const handleToggleBrowserCdp = () => {
+    if (isFirefox) return;
+    const next = !browserCdpEnabled;
+    setBrowserCdpEnabled(next);
+    try {
+      const browserApi = getBrowserApi();
+      if (browserApi?.storage?.local) {
+        void browserApi.storage.local.set({ [BROWSER_CDP_ENABLED_KEY]: next });
+      }
+    } catch (error) {
+      logger.error('[Settings] Failed to persist mcp_browser_cdp_enabled:', error);
+    }
+    logMessage(`[Settings] Trusted CDP Mouse Input set to: ${next}`);
+  };
+
+  const handleSwarmMaxWorkersChange = (raw: number | string) => {
+    const next = normalizeSwarmMaxWorkers(raw);
+    setSwarmMaxWorkers(next);
+    try {
+      const browserApi = getBrowserApi();
+      if (browserApi?.storage?.local) {
+        void browserApi.storage.local.set({ [SWARM_MAX_WORKERS_KEY]: next });
+      }
+    } catch (error) {
+      logger.error('[Settings] Failed to persist mcp_swarm_max_workers:', error);
+    }
+    logMessage(`[Settings] Max Swarm Worker Tabs set to: ${next}`);
   };
 
   const handleDisplayModeChange = (mode: SidebarDisplayMode) => {
@@ -552,8 +698,9 @@ const Settings: React.FC = () => {
 
   const handleResetOrbPosition = async () => {
     try {
-      if (typeof chrome !== 'undefined' && chrome.storage?.local) {
-        await chrome.storage.local.remove(FLOATING_ORB_POS_KEY);
+      const browserApi = getBrowserApi();
+      if (browserApi?.storage?.local) {
+        await browserApi.storage.local.remove(FLOATING_ORB_POS_KEY);
       }
       window.dispatchEvent(new CustomEvent('mcp:reset-orb-position'));
       setOrbResetFeedback(true);
@@ -587,8 +734,26 @@ const Settings: React.FC = () => {
     }
   };
 
+  const handleAutomationProfileChange = (profile: AutomationProfile) => {
+    const preset = AUTOMATION_PROFILE_PRESETS[profile];
+    updatePreferences({
+      automationProfile: profile,
+      autoExecuteDelay: preset.autoExecuteDelay,
+      autoInsertDelay: preset.autoInsertDelay,
+      autoSubmitDelay: preset.autoSubmitDelay,
+    });
+    try {
+      localStorage.setItem('mcpDelaySettings', JSON.stringify(preset));
+    } catch (error) {
+      logger.error('[Settings] Error storing preset delay settings:', error);
+    }
+    AutomationService.getInstance().updateAutomationStateOnWindow().catch(console.error);
+    logMessage(`[Settings] Automation speed preset set to: ${profile}`);
+  };
+
   const handleDelayChange = (type: 'autoInsert' | 'autoSubmit' | 'autoExecute', value: string) => {
-    const delay = Math.max(0, parseInt(value) || 0);
+    const parsed = Number.parseFloat(value);
+    const delay = Number.isFinite(parsed) ? Math.max(0, Math.round(parsed * 100) / 100) : 0;
     logger.debug(`${type} delay changed to: ${delay}`);
 
     updatePreferences({ [`${type}Delay`]: delay });
@@ -608,22 +773,6 @@ const Settings: React.FC = () => {
 
     AutomationService.getInstance().updateAutomationStateOnWindow().catch(console.error);
   };
-
-  React.useEffect(() => {
-    try {
-      const storedDelays = JSON.parse(localStorage.getItem('mcpDelaySettings') || '{}');
-      if (Object.keys(storedDelays).length === 0) {
-        updatePreferences(DEFAULT_DELAYS);
-        localStorage.setItem('mcpDelaySettings', JSON.stringify(DEFAULT_DELAYS));
-      } else {
-        updatePreferences(storedDelays);
-      }
-    } catch (error) {
-      logger.error('[Settings] Error loading stored delay settings:', error);
-      updatePreferences(DEFAULT_DELAYS);
-      localStorage.setItem('mcpDelaySettings', JSON.stringify(DEFAULT_DELAYS));
-    }
-  }, [updatePreferences]);
 
   return (
     <div className="py-1 space-y-2.5">
@@ -812,6 +961,40 @@ const Settings: React.FC = () => {
             <span className="sidebar-switch-thumb" aria-hidden="true" />
           </button>
         </div>
+
+        <div className="space-y-1.5 pt-2 border-t border-slate-200/70 dark:border-white/10">
+          <div className="flex items-center justify-between gap-2">
+            <label
+              htmlFor="swarm-max-workers"
+              className="text-xs font-medium text-slate-700 dark:text-slate-200">
+              Max Swarm Worker Tabs
+            </label>
+            <input
+              id="swarm-max-workers"
+              type="number"
+              min={SWARM_MAX_WORKERS_MIN}
+              max={SWARM_MAX_WORKERS_MAX}
+              step={1}
+              value={swarmMaxWorkers}
+              onChange={e => handleSwarmMaxWorkersChange(e.target.value)}
+              className={delayInputClass}
+            />
+          </div>
+          <input
+            type="range"
+            aria-label="Max Swarm Worker Tabs"
+            min={SWARM_MAX_WORKERS_MIN}
+            max={SWARM_MAX_WORKERS_MAX}
+            step={1}
+            value={swarmMaxWorkers}
+            onChange={e => handleSwarmMaxWorkersChange(e.target.value)}
+            className="w-full accent-indigo-600 cursor-pointer"
+          />
+          <p className="text-[11px] leading-snug text-slate-500 dark:text-slate-400">
+            Số tab worker trình duyệt tối đa chạy song song ({SWARM_MAX_WORKERS_MIN}–{SWARM_MAX_WORKERS_MAX}, mặc định{' '}
+            {DEFAULT_SWARM_MAX_WORKERS}).
+          </p>
+        </div>
       </div>
 
       {/* Browser Tools Permissions (11 Browser Tools — 1-click unlock) */}
@@ -889,6 +1072,55 @@ const Settings: React.FC = () => {
                 : 'Mở cấp quyền Trình duyệt'}
           </span>
         </button>
+
+        {/* Browser AI Cursor mode */}
+        <div className="space-y-1.5 pt-2 border-t border-slate-200/70 dark:border-white/10">
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-xs font-medium text-slate-700 dark:text-slate-200">Browser AI Cursor</div>
+            <span className="stats-chip muted">{aiCursorMode}</span>
+          </div>
+          <div className="sidebar-segment-group cols-3" role="radiogroup" aria-label="Browser AI Cursor">
+            {AI_CURSOR_MODE_OPTIONS.map(option => (
+              <button
+                key={option.mode}
+                type="button"
+                role="radio"
+                aria-checked={aiCursorMode === option.mode}
+                title={option.hint}
+                onClick={() => handleAiCursorModeChange(option.mode)}
+                className={cn('sidebar-segment-btn', aiCursorMode === option.mode && 'active')}>
+                {option.label}
+              </button>
+            ))}
+          </div>
+          <p className="text-[11px] leading-snug text-slate-500 dark:text-slate-400">
+            {AI_CURSOR_MODE_OPTIONS.find(option => option.mode === aiCursorMode)?.hint}
+          </p>
+        </div>
+
+        {/* Trusted CDP Mouse Input opt-in */}
+        <div className="space-y-1.5 pt-2 border-t border-slate-200/70 dark:border-white/10">
+          <div className="sidebar-switch-row">
+            <div className="min-w-0">
+              <div className="text-xs font-medium text-slate-700 dark:text-slate-200">Trusted CDP Mouse Input</div>
+              <p className="text-[10.5px] leading-snug text-slate-500 dark:text-slate-400">
+                {isFirefox
+                  ? 'Không hỗ trợ trên Firefox (không có debugger API); tự dùng W3C Pointer Events.'
+                  : 'Bật Chrome DevTools Protocol (debugger) để gửi sự kiện chuột isTrusted thật trên Chromium (chỉ attach khi bật).'}
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              disabled={isFirefox}
+              aria-checked={!isFirefox && browserCdpEnabled}
+              aria-label="Trusted CDP Mouse Input"
+              onClick={handleToggleBrowserCdp}
+              className={cn('sidebar-switch', isFirefox && 'opacity-50 cursor-not-allowed')}>
+              <span className="sidebar-switch-thumb" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
       </div>
 
       {/* Server Connection / URI */}
@@ -987,59 +1219,101 @@ const Settings: React.FC = () => {
         </div>
       </div>
 
-      {/* Automation delays */}
-      <div className="sidebar-glass-card space-y-2">
-        <div className={sectionLabelClass}>{t('settings.delaysSection')}</div>
-
+      {/* Automation Speed Preset & Fine-grained Delays */}
+      <div className="sidebar-glass-card space-y-2.5">
         <div className="flex items-center justify-between gap-2">
-          <div className="min-w-0">
-            <label htmlFor="auto-insert-delay" className="block text-xs font-medium text-slate-700 dark:text-slate-200">
-              {t('settings.autoInsertLabel')}
-            </label>
-            <p className="text-[11px] text-slate-500 dark:text-slate-400">{t('settings.autoInsertDesc')}</p>
-          </div>
-          <input
-            id="auto-insert-delay"
-            type="number"
-            min="0"
-            value={preferences.autoInsertDelay || 0}
-            onChange={e => handleDelayChange('autoInsert', e.target.value)}
-            className={delayInputClass}
-          />
+          <div className={sectionLabelClass}>{t('settings.delaysSection')}</div>
+          <span className={cn('stats-chip', activeProfile === 'turbo' && !isCustomDelays ? 'streaming' : 'muted')}>
+            {isCustomDelays
+              ? 'Custom'
+              : activeProfile === 'turbo'
+                ? 'Turbo'
+                : activeProfile === 'balanced'
+                  ? 'Balanced'
+                  : 'Careful'}
+          </span>
         </div>
 
-        <div className="flex items-center justify-between gap-2">
-          <div className="min-w-0">
-            <label htmlFor="auto-submit-delay" className="block text-xs font-medium text-slate-700 dark:text-slate-200">
-              {t('settings.autoSubmitLabel')}
-            </label>
-            <p className="text-[11px] text-slate-500 dark:text-slate-400">{t('settings.autoSubmitDesc')}</p>
+        <div className="space-y-1.5">
+          <div className="text-xs font-medium text-slate-700 dark:text-slate-200">Speed Preset</div>
+          <div className="sidebar-segment-group cols-3" role="radiogroup" aria-label="Speed Preset">
+            {SPEED_PRESET_OPTIONS.map(option => (
+              <button
+                key={option.profile}
+                type="button"
+                role="radio"
+                aria-checked={activeProfile === option.profile && !isCustomDelays}
+                title={option.hint}
+                onClick={() => handleAutomationProfileChange(option.profile)}
+                className={cn(
+                  'sidebar-segment-btn',
+                  activeProfile === option.profile && !isCustomDelays && 'active',
+                )}>
+                {option.label}
+              </button>
+            ))}
           </div>
-          <input
-            id="auto-submit-delay"
-            type="number"
-            min="0"
-            value={preferences.autoSubmitDelay || 0}
-            onChange={e => handleDelayChange('autoSubmit', e.target.value)}
-            className={delayInputClass}
-          />
+          <p className="text-[11px] leading-snug text-slate-500 dark:text-slate-400">
+            {isCustomDelays
+              ? 'Đang dùng độ trễ tuỳ chỉnh bên dưới — bấm một preset để áp dụng lại nhanh.'
+              : SPEED_PRESET_OPTIONS.find(option => option.profile === activeProfile)?.hint}
+          </p>
         </div>
 
-        <div className="flex items-center justify-between gap-2">
-          <div className="min-w-0">
-            <label htmlFor="auto-execute-delay" className="block text-xs font-medium text-slate-700 dark:text-slate-200">
-              {t('settings.autoExecuteLabel')}
-            </label>
-            <p className="text-[11px] text-slate-500 dark:text-slate-400">{t('settings.autoExecuteDesc')}</p>
+        <div className="space-y-2 pt-2 border-t border-slate-200/70 dark:border-white/10">
+          <div className="flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <label htmlFor="auto-insert-delay" className="block text-xs font-medium text-slate-700 dark:text-slate-200">
+                {t('settings.autoInsertLabel')}
+              </label>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">{t('settings.autoInsertDesc')}</p>
+            </div>
+            <input
+              id="auto-insert-delay"
+              type="number"
+              min="0"
+              step="0.1"
+              value={preferences.autoInsertDelay ?? 0}
+              onChange={e => handleDelayChange('autoInsert', e.target.value)}
+              className={delayInputClass}
+            />
           </div>
-          <input
-            id="auto-execute-delay"
-            type="number"
-            min="0"
-            value={preferences.autoExecuteDelay || 0}
-            onChange={e => handleDelayChange('autoExecute', e.target.value)}
-            className={delayInputClass}
-          />
+
+          <div className="flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <label htmlFor="auto-submit-delay" className="block text-xs font-medium text-slate-700 dark:text-slate-200">
+                {t('settings.autoSubmitLabel')}
+              </label>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">{t('settings.autoSubmitDesc')}</p>
+            </div>
+            <input
+              id="auto-submit-delay"
+              type="number"
+              min="0"
+              step="0.1"
+              value={preferences.autoSubmitDelay ?? 0}
+              onChange={e => handleDelayChange('autoSubmit', e.target.value)}
+              className={delayInputClass}
+            />
+          </div>
+
+          <div className="flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <label htmlFor="auto-execute-delay" className="block text-xs font-medium text-slate-700 dark:text-slate-200">
+                {t('settings.autoExecuteLabel')}
+              </label>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">{t('settings.autoExecuteDesc')}</p>
+            </div>
+            <input
+              id="auto-execute-delay"
+              type="number"
+              min="0"
+              step="0.1"
+              value={preferences.autoExecuteDelay ?? 0}
+              onChange={e => handleDelayChange('autoExecute', e.target.value)}
+              className={delayInputClass}
+            />
+          </div>
         </div>
       </div>
 

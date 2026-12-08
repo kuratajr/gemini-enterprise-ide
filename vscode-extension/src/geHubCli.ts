@@ -32,9 +32,10 @@ import {
   type SharedConfigEditor,
 } from './hubConfigStore.ts';
 import { HubAuthManager, HubHttpError, getHubStateDir } from './hubSecurity.ts';
+import { detectInstalledCliAgents } from './hubSwarmPool.ts';
 import type { McpHubOptions } from './mcpHub.ts';
 
-export const GE_HUB_CLI_VERSION = '0.6.0';
+export const GE_HUB_CLI_VERSION = '0.7.0';
 
 type DaemonCompatibleHubOptions = McpHubOptions & {
   hostMode?: 'vscode' | 'daemon';
@@ -52,7 +53,7 @@ export interface ParsedCliArgs {
 export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   const positionals: string[] = [];
   const flags = new Map<string, string | boolean>();
-  const VALUE_FLAGS = new Set(['port', 'config', 'browser', 'url']);
+  const VALUE_FLAGS = new Set(['port', 'config', 'browser', 'url', 'max-cli-workers']);
 
   for (let i = 0; i < argv.length; i++) {
     const tok = argv[i];
@@ -101,6 +102,19 @@ function getPortFlag(flags: Map<string, string | boolean>): number | undefined {
     throw new HubHttpError(400, 'Port must be 0 (ephemeral) or between 1024 and 65535', 'invalid_port');
   }
   return port;
+}
+
+function getMaxCliWorkersFlag(flags: Map<string, string | boolean>): number | undefined {
+  const raw = getStringFlag(flags, 'max-cli-workers');
+  if (raw === undefined) return undefined;
+  if (!/^\d+$/.test(raw.trim())) {
+    throw new HubHttpError(400, `Invalid --max-cli-workers value: "${raw}"`, 'invalid_max_cli_workers');
+  }
+  const n = Number.parseInt(raw.trim(), 10);
+  if (n < 1 || n > 10) {
+    throw new HubHttpError(400, '--max-cli-workers must be an integer between 1 and 10', 'invalid_max_cli_workers');
+  }
+  return n;
 }
 
 function resolveStateDirForCli(configPath?: string): string {
@@ -272,7 +286,8 @@ Usage:
   ge-hub <command> [options]
 
 Daemon Commands:
-  run [--port <n>] [--config <path>] [--no-auth]   Run MCP Hub in foreground (daemon hostMode)
+  run [--port <n>] [--config <path>] [--no-auth] [--enable-cli-workers] [--max-cli-workers <1..10>]
+                                                   Run MCP Hub in foreground (daemon hostMode)
   start [--port <n>] [--config <path>]             Start background daemon
   stop [--config <path>]                           Stop background daemon
   restart [--port <n>] [--config <path>]           Restart background daemon
@@ -287,6 +302,7 @@ Workspace & Config Commands:
   config get <key>                                 Get shared config key
   config set <key> <value>                         Set shared config key (${HUB_SHARED_CONFIG_KEYS.join(', ')})
   config list [--json]                             Print full shared config
+  (CLI swarm workers are disabled by default; enable with "ge-hub config set enableCliWorkers true" or --enable-cli-workers)
 
 Tools & Diagnostics:
   open-chat [--browser auto|chrome|edge|firefox|brave|arc] [--url <url>]
@@ -307,6 +323,8 @@ async function runForegroundDaemon(flags: Map<string, string | boolean>): Promis
   const portOverride = getPortFlag(flags);
   const targetPort = portOverride !== undefined ? portOverride : sharedConfig.port;
   const authDisabled = flags.get('no-auth') === true;
+  const cliWorkersOverride = flags.get('enable-cli-workers') === true;
+  const maxCliWorkersOverride = getMaxCliWorkersFlag(flags);
 
   const hubOptions: DaemonCompatibleHubOptions = {
     port: targetPort,
@@ -322,7 +340,8 @@ async function runForegroundDaemon(flags: Map<string, string | boolean>): Promis
     getAutoScanRoots: () => [...sharedConfig.workspaces, ...sharedConfig.autoScanRoots],
     getExtraMcpConfigPath: () => sharedConfig.extraMcpConfigPath,
     isShellToolEnabled: () => sharedConfig.enableShellTool,
-    isCliWorkersEnabled: () => sharedConfig.enableCliWorkers,
+    isCliWorkersEnabled: () => cliWorkersOverride || sharedConfig.enableCliWorkers,
+    getMaxCliSwarmWorkers: () => maxCliWorkersOverride ?? 6,
     isSensitiveReadAllowed: () => sharedConfig.allowSensitiveRead,
     isTerminalControlEnabled: () => sharedConfig.enableTerminalControl,
     isTerminalReadOnly: () => sharedConfig.terminalReadOnly,
@@ -674,6 +693,8 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         tmuxRunning = res.status === 0;
       }
 
+      const cliAgents = detectInstalledCliAgents();
+
       const report = {
         ok: nodeMajor >= 20,
         cliVersion: GE_HUB_CLI_VERSION,
@@ -689,6 +710,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
           nvim: findCommandOnPath(win ? ['nvim.exe'] : ['nvim']),
           code: findCommandOnPath(win ? ['code.cmd', 'code.exe'] : ['code']),
         },
+        cliAgents,
         supportedEditors: SUPPORTED_EDITORS,
         hub: {
           port,
@@ -706,6 +728,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
           workspacesCount: cfg.workspaces.length,
           editor: cfg.editor,
           requireHubAuth: cfg.requireHubAuth,
+          enableCliWorkers: cfg.enableCliWorkers,
         },
         extensionPaths: {
           chromium: chromeExt,
@@ -716,11 +739,13 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       if (jsonOutput) {
         console.log(JSON.stringify(report, null, 2));
       } else {
+        const cliSummary = cliAgents.map(a => `${a.engine}=${a.installed ? 'ok' : 'missing'}`).join(', ');
         console.log(`ge-hub doctor (v${GE_HUB_CLI_VERSION}) — ${report.platform}/${report.arch}`);
         console.log(`  Node.js:      ${report.nodeVersion} (${report.nodeSupported ? 'OK' : 'Upgrade to >=20'})`);
         console.log(`  Shell:        ${report.defaultShell}`);
         console.log(`  git / rg:     ${report.tools.git ?? 'missing'} | ${report.tools.rg ?? 'missing (JS fallback active)'}`);
         console.log(`  nvim / tmux:  ${report.tools.nvim ?? 'missing'} | ${report.tools.tmux ? `${report.tools.tmux.path} (active=${report.tools.tmux.serverRunning})` : 'missing'}`);
+        console.log(`  CLI Agents:   ${cliSummary} (enableCliWorkers=${report.config.enableCliWorkers})`);
         console.log(`  Hub :${port}:     ${report.hub.reachable ? `ONLINE (${String(report.hub.health?.version ?? 'unknown')})` : 'OFFLINE'} (daemon=${report.hub.daemonRunning})`);
         console.log(`  Config:       ${report.config.configPath} (${report.config.workspacesCount} workspaces, editor=${report.config.editor})`);
         console.log(`  Chrome ext:   ${report.extensionPaths.chromium.path} (exists=${report.extensionPaths.chromium.exists})`);

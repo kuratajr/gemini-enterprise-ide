@@ -67,6 +67,9 @@ import { createLogger } from '@extension/shared/lib/logger';
 // Default MCP server URLs
 
 const logger = createLogger('BACKGROUND');
+const api: any = (globalThis as any).browser ?? (globalThis as any).chrome;
+const SWARM_KEEPALIVE_PORT_NAME = 'mcp-swarm-worker-keepalive';
+type RuntimeMessageSender = Parameters<typeof handleContentReady>[0];
 
 const DEFAULT_SSE_URL = 'http://localhost:3006/sse';
 const DEFAULT_WEBSOCKET_URL = 'ws://localhost:3006/message';
@@ -110,17 +113,21 @@ export function getBrowserFamily(): 'firefox' | 'chromium' {
 }
 
 function broadcastToAllTabs(messagePayload: unknown): void {
-  if (!chrome.tabs?.query) return;
+  if (!api?.tabs?.query) return;
   try {
-    chrome.tabs.query({}, tabs => {
-      for (const tab of tabs ?? []) {
-        if (tab.id != null) {
-          Promise.resolve(chrome.tabs.sendMessage?.(tab.id, messagePayload)).catch(() => {
-            // Ignore errors for tabs that can't receive messages
-          });
+    Promise.resolve(api.tabs.query({}))
+      .then((tabs: Array<{ id?: number }>) => {
+        for (const tab of tabs ?? []) {
+          if (tab?.id != null) {
+            Promise.resolve(api.tabs.sendMessage?.(tab.id, messagePayload)).catch(() => {
+              // Ignore errors for tabs that can't receive messages
+            });
+          }
         }
-      }
-    });
+      })
+      .catch(() => {
+        // Ignore tab query errors in restricted extension contexts
+      });
   } catch {
     // Ignore tab query errors in restricted extension contexts
   }
@@ -235,7 +242,7 @@ async function pairWithLoopbackHub(targetBaseOverride?: string): Promise<{
         if (data?.ok && typeof data.token === 'string' && data.token.trim().length > 0) {
           const cleanToken = data.token.trim();
           hubAuthToken = cleanToken;
-          await chrome.storage.local.set({ [HUB_TOKEN_STORAGE_KEY]: cleanToken }).catch(() => {});
+          await api?.storage?.local?.set?.({ [HUB_TOKEN_STORAGE_KEY]: cleanToken }).catch(() => {});
           logger.debug('[Background] Auto-paired with loopback MCP Hub:', {
             version: data.version,
             port: data.port,
@@ -327,6 +334,188 @@ async function fetchLoopbackHubHealth(baseOverride?: string): Promise<{
 }
 
 /**
+ * Proxy JSON REST requests to the loopback `ge-hub` server with strict loopback gating,
+ * pairing-token Bearer + X-MCP-Token auth headers, and automatic 401 re-pair retry.
+ */
+async function fetchLoopbackHubJson(
+  pathAndQuery: string,
+  opts?: {
+    method?: 'GET' | 'POST';
+    body?: unknown;
+    timeoutMs?: number;
+    baseOverride?: string;
+  },
+): Promise<Record<string, any>> {
+  await waitForInitialization();
+
+  const targetBase = opts?.baseOverride
+    ? getLoopbackBaseUrl(opts.baseOverride)
+    : getLoopbackBaseUrl(getServerUrl()) || 'http://localhost:3006';
+
+  if (!targetBase) {
+    return { ok: false, error: 'Configured server is not a loopback Hub URL' };
+  }
+
+  if (!hubAuthToken) {
+    await pairWithLoopbackHub(targetBase).catch(() => {});
+  }
+
+  const method = opts?.method ?? 'GET';
+  const timeoutMs = opts?.timeoutMs ?? 12_000;
+  const fullUrl = `${targetBase}${pathAndQuery.startsWith('/') ? pathAndQuery : `/${pathAndQuery}`}`;
+  const serializedBody = opts?.body !== undefined ? JSON.stringify(opts.body) : undefined;
+
+  const doFetch = async (token: string | null) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const headers = buildLoopbackAuthHeaders(fullUrl, token, {
+        Accept: 'application/json',
+        ...(serializedBody !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      });
+      const cleanToken = typeof token === 'string' ? token.trim() : '';
+      if (cleanToken) {
+        headers.set('X-MCP-Token', cleanToken);
+      }
+      return await fetch(fullUrl, {
+        method,
+        cache: 'no-store',
+        headers,
+        ...(serializedBody !== undefined ? { body: serializedBody } : {}),
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  try {
+    let res = await doFetch(hubAuthToken);
+    if (res.status === 401) {
+      const paired = await pairWithLoopbackHub(targetBase);
+      if (paired.ok && paired.token) {
+        res = await doFetch(paired.token);
+      }
+    }
+
+    const rawText = await res.text().catch(() => '');
+    let parsed: Record<string, any> | null = null;
+    if (rawText.trim()) {
+      try {
+        const candidate = JSON.parse(rawText);
+        if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+          parsed = candidate as Record<string, any>;
+        }
+      } catch {
+        parsed = null;
+      }
+    }
+
+    if (!res.ok) {
+      return {
+        ...(parsed ?? {}),
+        ok: false,
+        status: res.status,
+        error:
+          (typeof parsed?.error === 'string' && parsed.error) ||
+          (typeof parsed?.message === 'string' && parsed.message) ||
+          `HTTP ${res.status}${rawText ? `: ${rawText.slice(0, 180)}` : ''}`,
+      };
+    }
+
+    if (parsed) {
+      return { ok: parsed.ok !== false, ...parsed };
+    }
+    return { ok: true, text: rawText };
+  } catch (error) {
+    return {
+      ok: false,
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
+/**
+ * Optional Hub callback invoked by `swarm_spawn_workers({ autoWorktree: true })` to provision
+ * `.worktrees/swarm-<name>` via the connected MCP Hub's `repo_worktree_manage` tool.
+ */
+async function createHubAutoWorktree(req: {
+  workerName: string;
+  dirName: string;
+  branchName: string;
+  repoPath?: string;
+}): Promise<{ ok: boolean; worktreePath?: string; branchName?: string; note?: string; error?: string }> {
+  try {
+    await waitForInitialization();
+    const loopbackBase = getLoopbackBaseUrl(getServerUrl());
+    if (!loopbackBase) {
+      return { ok: false, error: 'MCP Hub is not configured on loopback' };
+    }
+    if (!hubAuthToken) {
+      await pairWithLoopbackHub(loopbackBase).catch(() => {});
+    }
+    if (!isMcpServerConnected()) {
+      return { ok: false, error: 'MCP Hub is currently disconnected' };
+    }
+
+    const res = await Promise.race([
+      callToolWithBackwardsCompatibility(
+        getServerUrl(),
+        'repo_worktree_manage',
+        {
+          action: 'create',
+          dirName: req.dirName,
+          branchName: req.branchName,
+          ...(req.repoPath ? { repoPath: req.repoPath } : {}),
+        },
+        'swarm-auto-worktree',
+        connectionType,
+      ),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('Auto-worktree request timed out')), 12_000),
+      ),
+    ]);
+
+    const rawText = Array.isArray(res?.content)
+      ? res.content
+          .filter((c: any) => c?.type === 'text' && typeof c.text === 'string')
+          .map((c: any) => c.text)
+          .join('\n')
+      : typeof res === 'string'
+        ? res
+        : '';
+
+    let parsed: Record<string, any> | null = null;
+    if (rawText.trim().startsWith('{')) {
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        parsed = null;
+      }
+    }
+
+    if (res?.isError === true || parsed?.ok === false) {
+      return {
+        ok: false,
+        error: (typeof parsed?.error === 'string' && parsed.error) || rawText || 'repo_worktree_manage failed',
+      };
+    }
+
+    if (typeof parsed?.worktreePath === 'string' && parsed.worktreePath.trim()) {
+      return {
+        ok: true,
+        worktreePath: parsed.worktreePath.trim(),
+        branchName: typeof parsed.branchName === 'string' ? parsed.branchName : req.branchName,
+      };
+    }
+
+    return { ok: false, error: 'Hub worktree creation response did not include worktreePath' };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/**
  * Best-effort enrichment of normalized MCP tools using `/v1/bridge/info` when tools lack
  * `annotations` (e.g. over legacy SSE transport).
  */
@@ -393,12 +582,17 @@ function isDefaultLoopbackSseUrl(rawUrl: string): URL | null {
  */
 async function initializeServerConfig(): Promise<void> {
   try {
-    const result = await chrome.storage.local.get<{
+    const result = (await api?.storage?.local?.get?.([
+      'mcpServerUrl',
+      'mcpConnectionType',
+      HUB_TOKEN_STORAGE_KEY,
+      HUB_MIGRATED_V040_KEY,
+    ])) as {
       mcpServerUrl?: string;
       mcpConnectionType?: ConnectionType;
       mcpHubToken?: string;
       mcpHubUrlMigratedV040?: boolean;
-    }>(['mcpServerUrl', 'mcpConnectionType', HUB_TOKEN_STORAGE_KEY, HUB_MIGRATED_V040_KEY]);
+    };
 
     hubAuthToken =
       typeof result.mcpHubToken === 'string' && result.mcpHubToken.trim().length > 0
@@ -425,8 +619,8 @@ async function initializeServerConfig(): Promise<void> {
     } else if (legacyLoopbackSse && !result.mcpHubUrlMigratedV040) {
       connectionType = 'streamable-http';
       serverUrl = `${legacyLoopbackSse.origin}/mcp`;
-      await chrome.storage.local
-        .set({
+      await api?.storage?.local
+        ?.set?.({
           mcpServerUrl: serverUrl,
           mcpConnectionType: connectionType,
           [HUB_MIGRATED_V040_KEY]: true,
@@ -931,20 +1125,20 @@ self.addEventListener('error', event => {
 
 // --- Lifecycle Events ---
 
-chrome.runtime.onInstalled.addListener(async details => {
+api?.runtime?.onInstalled?.addListener?.(async (details: any) => {
   logger.debug('Extension installed or updated:', details.reason);
   void telemetry.installed(details.reason, details.previousVersion);
   // Both install and update: drop any uninstall URL persisted under this extension id.
   void telemetry.clearUninstallUrl();
 
-  const currentVersion = chrome.runtime.getManifest().version;
+  const currentVersion = api.runtime.getManifest().version;
   const installDate = new Date().toISOString();
 
   // Perform initial setup on first install
   if (details.reason === 'install') {
     logger.debug('Performing first-time installation setup.');
 
-    await chrome.storage.local.set({ installDate, version: currentVersion });
+    await api.storage.local.set({ installDate, version: currentVersion });
 
     // Initialize Remote Config after installation
     if (remoteConfigManager && remoteConfigManager.initialized) {
@@ -956,7 +1150,7 @@ chrome.runtime.onInstalled.addListener(async details => {
     logger.debug(`Extension updated from ${previousVersion} to ${currentVersion}`);
 
     // Store version information
-    await chrome.storage.local.set({
+    await api.storage.local.set({
       version: currentVersion,
       previousVersion: previousVersion,
       lastUpdateDate: new Date().toISOString()
@@ -984,7 +1178,7 @@ chrome.runtime.onInstalled.addListener(async details => {
   // initializeExtension().catch(err => logger.error("Error re-initializing after install:", err));
 });
 
-chrome.runtime.onStartup.addListener(() => {
+api?.runtime?.onStartup?.addListener?.(() => {
   logger.debug('Browser startup detected.');
   // Re-check connection on startup
   initializeExtension().catch(err => logger.error('Error initializing on startup:', err));
@@ -1007,30 +1201,56 @@ const telemetryTick = () =>
 void telemetryTick();
 // Clears the URL registered by older builds on every worker start; onInstalled covers updates.
 void telemetry.clearUninstallUrl();
-chrome.alarms?.get?.(TELEMETRY_ALARM)?.then?.(a => {
+api?.alarms?.get?.(TELEMETRY_ALARM)?.then?.((a: any) => {
   // Re-creating on every worker start would reset the period, so only create it once.
-  if (!a) void chrome.alarms?.create?.(TELEMETRY_ALARM, { periodInMinutes: HEARTBEAT_EVERY_MINUTES });
+  if (!a) void api?.alarms?.create?.(TELEMETRY_ALARM, { periodInMinutes: HEARTBEAT_EVERY_MINUTES });
 })?.catch?.(() => {});
-chrome.alarms?.onAlarm?.addListener?.(a => {
-  if (a.name === TELEMETRY_ALARM) void telemetryTick();
+api?.alarms?.onAlarm?.addListener?.((a: any) => {
+  if (a?.name === TELEMETRY_ALARM) void telemetryTick();
 });
 
-// Guard optional Chrome-only namespaces so Firefox MV3 background scripts stay resilient.
-const chromeOptional = chrome as typeof chrome & { sidePanel?: any; offscreen?: any };
-void chromeOptional.sidePanel?.setPanelBehavior;
-void chromeOptional.offscreen?.hasDocument;
-void (chrome.storage as unknown as { session?: unknown })?.session;
+// Guard optional Chromium-only namespaces so Firefox MV3 background scripts stay resilient.
+const optionalApi = api as { sidePanel?: any; offscreen?: any; storage?: { session?: unknown } } | undefined;
+void optionalApi?.sidePanel?.setPanelBehavior;
+void optionalApi?.offscreen?.hasDocument;
+void optionalApi?.storage?.session;
 
 logger.debug('Background script loaded');
 logger.debug("Edit 'chrome-extension/src/background/index.ts' and save to reload.");
 
 // --- Browser Bridge & Swarm wiring ---
 initCaptureFlow();
-initSwarmTools();
+initSwarmTools({ createWorktree: createHubAutoWorktree });
+
+// Keep-alive port channel for active Swarm worker tabs so Chromium/Firefox do not suspend or
+// deeply throttle background worker tabs while they are executing or streaming responses.
+const swarmKeepalivePorts = new Set<any>();
+api?.runtime?.onConnect?.addListener?.((port: any) => {
+  if (!port || port.name !== SWARM_KEEPALIVE_PORT_NAME) return;
+  swarmKeepalivePorts.add(port);
+  try {
+    port.onMessage?.addListener?.((msg: any) => {
+      try {
+        port.postMessage({
+          type: 'pong',
+          ts: Date.now(),
+          ...(typeof msg?.workerName === 'string' ? { workerName: msg.workerName } : {}),
+        });
+      } catch {
+        // Port closed before pong could be delivered
+      }
+    });
+    port.onDisconnect?.addListener?.(() => {
+      swarmKeepalivePorts.delete(port);
+    });
+  } catch {
+    swarmKeepalivePorts.delete(port);
+  }
+});
 
 // When browser-bridge settings change (e.g. tools toggled on/off), re-broadcast the
 // merged tool list so the sidebar reflects the new toggle immediately.
-chrome.storage?.onChanged?.addListener?.((changes, area) => {
+api?.storage?.onChanged?.addListener?.((changes: Record<string, any>, area: string) => {
   if (area !== 'local') return;
   if (changes[HUB_TOKEN_STORAGE_KEY]) {
     const nextTok = changes[HUB_TOKEN_STORAGE_KEY].newValue;
@@ -1053,8 +1273,8 @@ chrome.storage?.onChanged?.addListener?.((changes, area) => {
 
 // Granting browser access (from Settings or the access window) turns the AI browser tools on;
 // the user can still switch either toggle off afterwards.
-chrome.permissions?.onAdded?.addListener?.(p => {
-  if (!p.origins?.includes('<all_urls>')) return;
+api?.permissions?.onAdded?.addListener?.((p: { origins?: string[] }) => {
+  if (!p?.origins?.includes('<all_urls>')) return;
   void browserBridgeStorage.set(s => ({ ...s, browserToolsEnabled: true, browserControlEnabled: true }));
 });
 
@@ -1062,7 +1282,7 @@ let grantWindowId: number | undefined;
 
 // --- Enhanced Message Handling ---
 
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+api?.runtime?.onMessage?.addListener?.((message: any, sender: RuntimeMessageSender, sendResponse: (res?: any) => void) => {
   // Enhanced logging for debugging
   logger.debug('[Background] Received message:', {
     type: message.type || message.command,
@@ -1085,7 +1305,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const { domainDenylist } = await browserBridgeStorage.get();
       const [tabs, hasAllUrls] = await Promise.all([
         listTabsRaw(domainDenylist),
-        chrome.permissions?.contains ? chrome.permissions.contains({ origins: ['<all_urls>'] }).catch(() => false) : Promise.resolve(false),
+        api?.permissions?.contains ? api.permissions.contains({ origins: ['<all_urls>'] }).catch(() => false) : Promise.resolve(false),
       ]);
       sendResponse({ success: true, tabs, senderTabId: sender.tab?.id, hasAllUrls });
     })().catch(e => sendResponse({ success: false, error: String(e) }));
@@ -1107,13 +1327,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true; // Async response
   }
 
-  // Content scripts can't call chrome.permissions.request, so open a small extension window
-  // centered over the sender's window; one click there brings up Chrome's own prompt.
+  // Content scripts can't call permissions.request, so open a small extension window
+  // centered over the sender's window; one click there brings up the browser's own prompt.
   // Firefox only: usage statistics need the browser's data consent, which updaters were never asked for.
   if (message.type === 'telemetry:consent-needed') {
     (async () => {
-      const perms = (await chrome.permissions?.getAll?.()) as { data_collection?: string[] } | undefined;
-      const { consentPromptDismissed } = await chrome.storage.local.get('consentPromptDismissed');
+      const perms = (await api?.permissions?.getAll?.()) as { data_collection?: string[] } | undefined;
+      const { consentPromptDismissed } = (await api.storage.local.get('consentPromptDismissed')) as {
+        consentPromptDismissed?: boolean;
+      };
       const needed =
         !!perms?.data_collection &&
         !perms.data_collection.includes('technicalAndInteraction') &&
@@ -1124,7 +1346,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
   if (message.type === 'telemetry:consent-dismiss') {
-    void chrome.storage.local.set({ consentPromptDismissed: true });
+    void api.storage.local.set({ consentPromptDismissed: true });
     return false;
   }
 
@@ -1132,26 +1354,26 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const page = message.type === 'telemetry:request-consent' ? '#consent' : '#grant';
     (async () => {
       // Re-clicking "Allow access" focuses the open window instead of stacking another.
-      if (grantWindowId !== undefined && chrome.windows?.update) {
+      if (grantWindowId !== undefined && api?.windows?.update) {
         try {
-          await chrome.windows.update(grantWindowId, { focused: true });
+          await api.windows.update(grantWindowId, { focused: true });
           return;
         } catch {
           grantWindowId = undefined; // closed since
         }
       }
-      const targetUrl = chrome.runtime.getURL(`options/index.html${page}`);
+      const targetUrl = api.runtime.getURL(`options/index.html${page}`);
       const width = 420;
       const height = 280;
       const parent =
-        sender.tab?.windowId != null && chrome.windows?.get
-          ? await chrome.windows.get(sender.tab.windowId).catch(() => undefined)
+        sender.tab?.windowId != null && api?.windows?.get
+          ? await api.windows.get(sender.tab.windowId).catch(() => undefined)
           : undefined;
       const left = parent?.left !== undefined ? Math.round(parent.left + ((parent.width ?? width) - width) / 2) : undefined;
       const top = parent?.top !== undefined ? Math.round(parent.top + ((parent.height ?? height) - height) / 3) : undefined;
-      if (chrome.windows?.create) {
+      if (api?.windows?.create) {
         try {
-          const win = await chrome.windows.create({
+          const win = await api.windows.create({
             url: targetUrl,
             type: 'popup',
             width,
@@ -1166,7 +1388,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           // Fall back to opening a tab (e.g. Firefox Wayland/restricted window API)
         }
       }
-      await chrome.tabs?.create?.({ url: targetUrl, active: true });
+      await api?.tabs?.create?.({ url: targetUrl, active: true });
     })().catch(e => logger.warn('[Background] Could not open access window:', e));
     return false;
   }
@@ -1240,19 +1462,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.type === 'mcp:open-dashboard') {
     (async () => {
-      const dashboardUrl = chrome.runtime.getURL('dashboard/index.html');
-      const existingTabs = await chrome.tabs.query({});
+      const dashboardUrl = api.runtime.getURL('dashboard/index.html');
+      const existingTabs = (await api.tabs.query({})) as Array<{ id?: number; url?: string; windowId?: number }>;
       const match = existingTabs.find(t => typeof t.url === 'string' && t.url.startsWith(dashboardUrl) && t.id != null);
       if (match && match.id != null) {
-        await chrome.tabs.update(match.id, { active: true });
-        if (match.windowId != null && chrome.windows?.update) {
-          await chrome.windows.update(match.windowId, { focused: true }).catch(() => {});
+        await api.tabs.update(match.id, { active: true });
+        if (match.windowId != null && api?.windows?.update) {
+          await api.windows.update(match.windowId, { focused: true }).catch(() => {});
         }
         sendResponse({ ok: true, tabId: match.id, focusedExisting: true });
         return;
       }
-      const created = await chrome.tabs.create({ url: dashboardUrl, active: true });
-      sendResponse({ ok: true, tabId: created.id, focusedExisting: false });
+      const created = await api.tabs.create({ url: dashboardUrl, active: true });
+      sendResponse({ ok: true, tabId: created?.id, focusedExisting: false });
     })().catch(e => sendResponse({ ok: false, error: e instanceof Error ? e.message : String(e) }));
     return true;
   }
@@ -1287,7 +1509,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
-  if (message.type === 'mcp:swarm-get-state') {
+  if (message.type === 'mcp:swarm-get-state' || message.type === 'mcp:get-swarm-dashboard-state') {
     getSwarmDashboardState()
       .then(state => sendResponse(state))
       .catch(e => sendResponse({ ok: false, error: e instanceof Error ? e.message : String(e) }));
@@ -1313,6 +1535,137 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const workerName = message.name ?? message.payload?.name;
     const closeAll = Boolean(message.all ?? message.payload?.all);
     closeSwarmWorkerByName(workerName != null ? String(workerName) : undefined, closeAll)
+      .then(result => sendResponse(result))
+      .catch(e => sendResponse({ ok: false, error: e instanceof Error ? e.message : String(e) }));
+    return true;
+  }
+
+  if (message.type === 'mcp:swarm-spawn-tabs') {
+    (async () => {
+      const body = message.payload && typeof message.payload === 'object' ? message.payload : message;
+      const toolRes = await executeSwarmTool(
+        'swarm_spawn_workers',
+        {
+          workers: body.workers,
+          ...(body.dedicatedWindow !== undefined ? { dedicatedWindow: Boolean(body.dedicatedWindow) } : {}),
+          ...(body.autoWorktree !== undefined ? { autoWorktree: Boolean(body.autoWorktree) } : {}),
+          ...(typeof body.repoPath === 'string' && body.repoPath.trim() ? { repoPath: body.repoPath.trim() } : {}),
+        },
+        sender,
+      );
+      const rawText = Array.isArray(toolRes?.content)
+        ? toolRes.content
+            .filter((c: any) => c?.type === 'text' && typeof c.text === 'string')
+            .map((c: any) => c.text)
+            .join('\n')
+        : '';
+      let parsed: Record<string, any> | null = null;
+      if (rawText.trim().startsWith('{')) {
+        try {
+          parsed = JSON.parse(rawText);
+        } catch {
+          parsed = null;
+        }
+      }
+      if (parsed && typeof parsed === 'object') {
+        sendResponse({
+          ...parsed,
+          ok: toolRes?.isError !== true && parsed.ok !== false,
+        });
+        return;
+      }
+      sendResponse({
+        ok: toolRes?.isError !== true,
+        ...(toolRes?.isError ? { error: rawText || 'Failed to spawn swarm tabs' } : { result: rawText }),
+      });
+    })().catch(e => sendResponse({ ok: false, error: e instanceof Error ? e.message : String(e) }));
+    return true;
+  }
+
+  // v0.7.0 Hybrid Hub CLI Swarm Pool REST Proxy messages (loopback-only with pairing auth)
+  if (message.type === 'mcp:swarm-hub-agents') {
+    const body = message.payload && typeof message.payload === 'object' ? message.payload : message;
+    const limitNum = body.limit != null ? Number(body.limit) : NaN;
+    const qs = Number.isFinite(limitNum) && limitNum > 0 ? `?limit=${Math.floor(limitNum)}` : '';
+    fetchLoopbackHubJson(`/swarm/agents${qs}`, { method: 'GET', timeoutMs: 8_000 })
+      .then(result => sendResponse(result))
+      .catch(e => sendResponse({ ok: false, error: e instanceof Error ? e.message : String(e) }));
+    return true;
+  }
+
+  if (message.type === 'mcp:swarm-hub-spawn') {
+    const body = message.payload && typeof message.payload === 'object' ? message.payload : message;
+    if (!Array.isArray(body.workers) || body.workers.length === 0) {
+      sendResponse({ ok: false, error: 'workers must be a non-empty array' });
+      return false;
+    }
+    fetchLoopbackHubJson('/swarm/agents/spawn', {
+      method: 'POST',
+      body: { workers: body.workers },
+      timeoutMs: 30_000,
+    })
+      .then(result => sendResponse(result))
+      .catch(e => sendResponse({ ok: false, error: e instanceof Error ? e.message : String(e) }));
+    return true;
+  }
+
+  if (message.type === 'mcp:swarm-hub-logs') {
+    const body = message.payload && typeof message.payload === 'object' ? message.payload : message;
+    const runId = typeof body.runId === 'string' ? body.runId.trim() : '';
+    if (!runId) {
+      sendResponse({ ok: false, error: 'runId is required' });
+      return false;
+    }
+    const params = new URLSearchParams();
+    if (body.sinceOffset !== undefined && Number.isFinite(Number(body.sinceOffset))) {
+      params.set('sinceOffset', String(Math.max(0, Math.floor(Number(body.sinceOffset)))));
+    }
+    if (body.lastLines !== undefined && Number.isFinite(Number(body.lastLines))) {
+      params.set('lastLines', String(Math.max(1, Math.floor(Number(body.lastLines)))));
+    }
+    const qs = params.toString();
+    fetchLoopbackHubJson(`/swarm/agents/${encodeURIComponent(runId)}/logs${qs ? `?${qs}` : ''}`, {
+      method: 'GET',
+      timeoutMs: 8_000,
+    })
+      .then(result => sendResponse(result))
+      .catch(e => sendResponse({ ok: false, error: e instanceof Error ? e.message : String(e) }));
+    return true;
+  }
+
+  if (message.type === 'mcp:swarm-hub-cancel') {
+    const body = message.payload && typeof message.payload === 'object' ? message.payload : message;
+    const cancelAll = Boolean(body.all);
+    const runId = typeof body.runId === 'string' ? body.runId.trim() : '';
+    if (!cancelAll && !runId) {
+      sendResponse({ ok: false, error: 'Provide runId or all: true' });
+      return false;
+    }
+    const endpoint = cancelAll
+      ? '/swarm/agents/cancel-all'
+      : `/swarm/agents/${encodeURIComponent(runId)}/cancel`;
+    fetchLoopbackHubJson(endpoint, { method: 'POST', body: {}, timeoutMs: 10_000 })
+      .then(result => sendResponse(result))
+      .catch(e => sendResponse({ ok: false, error: e instanceof Error ? e.message : String(e) }));
+    return true;
+  }
+
+  if (message.type === 'mcp:swarm-hub-merge') {
+    const body = message.payload && typeof message.payload === 'object' ? message.payload : message;
+    const runId = typeof body.runId === 'string' ? body.runId.trim() : '';
+    if (!runId) {
+      sendResponse({ ok: false, error: 'runId is required' });
+      return false;
+    }
+    const mergePayload: Record<string, unknown> = {};
+    if (body.action !== undefined) mergePayload.action = body.action;
+    if (body.strategy !== undefined) mergePayload.strategy = body.strategy;
+    if (body.cleanup !== undefined) mergePayload.cleanup = body.cleanup;
+    fetchLoopbackHubJson(`/swarm/agents/${encodeURIComponent(runId)}/merge`, {
+      method: 'POST',
+      body: mergePayload,
+      timeoutMs: 30_000,
+    })
       .then(result => sendResponse(result))
       .catch(e => sendResponse({ ok: false, error: e instanceof Error ? e.message : String(e) }));
     return true;
@@ -1555,7 +1908,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
  */
 async function handleMcpMessage(
   message: RequestMessage, 
-  sender: chrome.runtime.MessageSender, 
+  sender: RuntimeMessageSender, 
   sendResponse: (response: ResponseMessage) => void
 ) {
   const startTime = Date.now();
@@ -1727,7 +2080,10 @@ async function handleMcpMessage(
       }
 
       case 'mcp:get-server-config': {
-        const stored = await chrome.storage.local.get<{ mcpServerUrl?: string; mcpConnectionType?: ConnectionType }>(['mcpServerUrl', 'mcpConnectionType']);
+        const stored = ((await api.storage.local.get(['mcpServerUrl', 'mcpConnectionType'])) ?? {}) as {
+          mcpServerUrl?: string;
+          mcpConnectionType?: ConnectionType;
+        };
         const defaultUrl =
           connectionType === 'websocket'
             ? DEFAULT_WEBSOCKET_URL
@@ -1767,7 +2123,7 @@ async function handleMcpMessage(
         logger.debug(`Updating server config to: ${config.uri} (${newType})`);
         
         // Update storage and background script state
-        await chrome.storage.local.set({ 
+        await api.storage.local.set({ 
           mcpServerUrl: config.uri,
           mcpConnectionType: newType,
           [HUB_MIGRATED_V040_KEY]: true,
@@ -1979,7 +2335,7 @@ function broadcastConfigUpdateToContentScripts(config: { uri: string; connection
  */
 async function handleRemoteConfigMessage(
   message: any, 
-  sender: chrome.runtime.MessageSender, 
+  sender: RuntimeMessageSender, 
   sendResponse: (response: any) => void
 ) {
   const startTime = Date.now();

@@ -70,6 +70,16 @@ import {
   queryNeovimContext,
   type SupportedEditor,
 } from './editorAdapters.ts';
+import {
+  HubSwarmAgentPool,
+  detectInstalledCliAgents,
+  type SwarmCliEngine,
+  type SwarmCliPoolSummary,
+  type SwarmCliRunRecord,
+  type SwarmCliSpawnSpec,
+  type SwarmWorktreeMergeResult,
+  type SwarmWorktreeReview,
+} from './hubSwarmPool.ts';
 
 export interface McpHubOptions {
   port: number;
@@ -79,6 +89,14 @@ export interface McpHubOptions {
   getExtraMcpConfigPath?: () => string;
   isShellToolEnabled?: () => boolean;
   isCliWorkersEnabled?: () => boolean;
+  /** Maximum concurrent CLI swarm workers in HubSwarmAgentPool (clamped 1..10, default 6). */
+  getMaxCliSwarmWorkers?: () => number;
+  /** Optional CLI command resolver override for deterministic testing of HubSwarmAgentPool. */
+  swarmResolveCliCommand?: (
+    engine: SwarmCliEngine,
+    prompt: string,
+    model?: string,
+  ) => { command: string; args: string[] };
   /** Read-only tools may read protected files (.env, keys, .git) only when this returns true. Writes are always blocked. */
   isSensitiveReadAllowed?: () => boolean;
   /** Require `Authorization: Bearer <token>` (or `?token=`) on /mcp, /sse, /message and /v1/bridge/info. Default false. */
@@ -150,6 +168,7 @@ export interface McpHubStatus {
   security?: HubSecurityMetrics;
   jobs?: McpHubJobsSummary;
   terminals?: McpHubTerminalsSummary;
+  swarmAgents?: SwarmCliPoolSummary;
   undoCount?: number;
 }
 
@@ -209,7 +228,7 @@ class PathPolicyError extends Error {
 }
 
 const HUB_SERVER_NAME = 'gemini-enterprise-ide';
-const HUB_SERVER_VERSION = '0.6.0';
+const HUB_SERVER_VERSION = '0.7.0';
 const MAX_MCP_BODY_BYTES = 8 * 1024 * 1024;
 const MAX_JSONRPC_BATCH = 64;
 const MAX_STREAMABLE_SESSIONS = 256;
@@ -223,6 +242,10 @@ const SAFE_SESSION_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 const SAFE_UNDO_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const SAFE_JOB_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const SAFE_TERMINAL_ID_RE = /^[A-Za-z0-9.%_:-]{1,128}$/;
+const SAFE_SWARM_RUN_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+const SAFE_SWARM_MODEL_RE = /^[A-Za-z0-9._:/@-]{1,120}$/;
+const MAX_SWARM_BATCH_WORKERS = 10;
+const MAX_SWARM_PROMPT_CHARS = 100_000;
 const ALLOWED_TERMINAL_SHELLS = new Set<string>(['auto', 'powershell', 'cmd', 'zsh', 'bash', 'sh']);
 const ALLOWED_TERMINAL_SIGNALS = new Set<string>(['ctrl+c', 'ctrl+d', 'enter', 'escape']);
 const SUPPORTED_EXTERNAL_EDITORS = new Set<string>([
@@ -265,7 +288,7 @@ const DEFAULT_SHELL_TIMEOUT_MS = 30_000;
 const MAX_SHELL_TIMEOUT_MS = 120_000;
 const DEFAULT_CLI_TIMEOUT_MS = 120_000;
 const MAX_CLI_TIMEOUT_MS = 240_000;
-const ALLOWED_CLI_AGENTS = new Set(['claude', 'codex', 'agy']);
+const ALLOWED_CLI_AGENTS = new Set(['claude', 'codex', 'gemini', 'agy']);
 const SAFE_GIT_IDENT_RE = /^[a-zA-Z0-9._/-]+$/;
 
 export function validateGitIdentifier(raw: unknown, label: string): string {
@@ -408,7 +431,7 @@ function parseGitWorktreePorcelain(stdout: string): Array<{
 }
 
 function resolveCliAgentCommand(
-  agent: 'claude' | 'codex' | 'agy',
+  agent: 'claude' | 'codex' | 'gemini' | 'agy',
   prompt: string,
 ): { command: string; args: string[] } {
   if (agent === 'claude') {
@@ -423,6 +446,9 @@ function resolveCliAgentCommand(
   }
   if (agent === 'codex') {
     return { command: 'codex', args: ['exec', '--full-auto', prompt] };
+  }
+  if (agent === 'gemini') {
+    return { command: 'gemini', args: ['-p', prompt] };
   }
   return { command: 'agy', args: ['-p', prompt] };
 }
@@ -1593,14 +1619,14 @@ export const HUB_TOOLS = [
     name: 'swarm_dispatch_cli',
     annotations: ANN_EXEC,
     description:
-      'Opt-in only (requires geminiIde.enableCliWorkers = true): dispatch a non-interactive task to a local CLI worker (claude, codex, or agy) inside a path-jailed directory and return stdout/stderr + git diff --stat.',
+      'Opt-in only (requires geminiIde.enableCliWorkers = true or ge-hub config set enableCliWorkers true): dispatch a non-interactive task to a local CLI worker (claude, codex, gemini, or agy) inside a path-jailed directory and return stdout/stderr + git diff --stat.',
     inputSchema: {
       type: 'object',
       properties: {
         agent: {
           type: 'string',
-          enum: ['claude', 'codex', 'agy'],
-          description: 'Allowlisted CLI worker agent: claude, codex, or agy.',
+          enum: ['claude', 'codex', 'gemini', 'agy'],
+          description: 'Allowlisted CLI worker agent: claude, codex, gemini, or agy.',
         },
         prompt: {
           type: 'string',
@@ -2017,6 +2043,196 @@ export const HUB_TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'swarm_cli_spawn',
+    annotations: ANN_EXEC,
+    description:
+      'Opt-in only (requires geminiIde.enableCliWorkers = true or ge-hub config set enableCliWorkers true): spawn 1..10 async parallel headless CLI swarm agents (claude, codex, gemini, or agy) in path-jailed directories with optional auto-created isolated git worktrees.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workers: {
+          type: 'array',
+          minItems: 1,
+          maxItems: MAX_SWARM_BATCH_WORKERS,
+          description: 'Batch of 1..10 CLI swarm worker specs to spawn in parallel.',
+          items: {
+            type: 'object',
+            properties: {
+              name: {
+                type: 'string',
+                description: 'Short human-readable worker name (e.g. "api", "tests").',
+              },
+              role: {
+                type: 'string',
+                description: 'Optional worker role label (e.g. "coder", "reviewer").',
+              },
+              engine: {
+                type: 'string',
+                enum: ['claude', 'codex', 'gemini', 'agy'],
+                description: 'Allowlisted CLI engine: claude, codex, gemini, or agy.',
+              },
+              prompt: {
+                type: 'string',
+                description: 'Self-contained task prompt passed to the CLI agent.',
+              },
+              cwd: {
+                type: 'string',
+                description: 'Optional working directory inside an allowed workspace root.',
+              },
+              model: {
+                type: 'string',
+                description: 'Optional model identifier passed to the CLI engine.',
+              },
+              worktree: {
+                type: 'boolean',
+                description: 'When true, automatically create an isolated git worktree under .worktrees/ for this worker.',
+              },
+              timeoutSec: {
+                type: 'integer',
+                minimum: 5,
+                maximum: 1800,
+                description: 'Optional per-worker timeout in seconds (default: 300, max: 1800).',
+              },
+            },
+            required: ['name', 'engine', 'prompt'],
+            additionalProperties: false,
+          },
+        },
+        workspaceId: {
+          type: 'string',
+          description: 'Optional default VS Code instance ID, workspace folder name, or repo name.',
+        },
+      },
+      required: ['workers'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'swarm_cli_wait',
+    annotations: ANN_READ,
+    description:
+      'Event-driven wait (zero polling) until any or all specified CLI swarm agents finish or timeoutSec elapses.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        runIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional list of runIds to wait on (defaults to all active runs).',
+        },
+        waitFor: {
+          type: 'string',
+          enum: ['any', 'all'],
+          description: 'Return when "any" (default) or "all" targeted runs settle.',
+        },
+        timeoutSec: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 60,
+          description: 'Maximum seconds to wait (clamped 1..60, default: 25).',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'swarm_cli_status',
+    annotations: ANN_READ,
+    description:
+      'List Hub CLI swarm pool status (maxConcurrent, queued/running/completed counts, recent runs, and locally installed CLI engines).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 100,
+          description: 'Maximum number of recent runs to return (default: 50).',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'swarm_cli_logs',
+    annotations: ANN_READ,
+    description:
+      'Read secret-redacted incremental (sinceOffset) or tail (lastLines) output logs from a CLI swarm agent run.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        runId: {
+          type: 'string',
+          description: 'Target CLI swarm runId.',
+        },
+        sinceOffset: {
+          type: 'integer',
+          minimum: 0,
+          description: 'Byte offset from a previous read to fetch only newly appended logs.',
+        },
+        lastLines: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 2000,
+          description: 'Return only the trailing N lines.',
+        },
+      },
+      required: ['runId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'swarm_cli_cancel',
+    annotations: ANN_WRITE,
+    description:
+      'Cancel a specific queued/running CLI swarm agent by runId, or cancel all active CLI swarm agents with all=true.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        runId: {
+          type: 'string',
+          description: 'Target runId to cancel (omit when all=true).',
+        },
+        all: {
+          type: 'boolean',
+          description: 'Cancel all active queued and running CLI swarm agents.',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'swarm_worktree_merge',
+    annotations: ANN_WRITE,
+    description:
+      'Review git status/diff of a CLI swarm worker worktree (action="review") or merge/squash its branch into the base repository (action="merge") with automatic conflict abort safety.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        runId: {
+          type: 'string',
+          description: 'Target CLI swarm runId spawned with worktree=true.',
+        },
+        action: {
+          type: 'string',
+          enum: ['review', 'merge'],
+          description: '"review" inspects git status/diff; "merge" merges or squashes into the base branch.',
+        },
+        strategy: {
+          type: 'string',
+          enum: ['merge', 'squash'],
+          description: 'Merge strategy when action="merge" (default: "merge").',
+        },
+        cleanup: {
+          type: 'boolean',
+          description: 'Remove the temporary worktree and branch after a clean merge (default: true).',
+        },
+      },
+      required: ['runId', 'action'],
+      additionalProperties: false,
+    },
+  },
 ] as const;
 
 export class McpHubLeader {
@@ -2032,6 +2248,8 @@ export class McpHubLeader {
   private jobQueueStopped = false;
   private terminals: TerminalSessionManager;
   private terminalsStopped = false;
+  private swarmPool: HubSwarmAgentPool;
+  private swarmPoolStopped = false;
   private readonly vscTerminalOwnerCache = new Map<string, string>();
   private emptyGitHooksDir: string | null = null;
   private tempHooksParentDir: string | null = null;
@@ -2092,6 +2310,7 @@ export class McpHubLeader {
     });
     this.jobQueue = this.createJobQueue();
     this.terminals = this.createTerminalManager();
+    this.swarmPool = this.createSwarmPool();
     this.aggregator = new McpAggregator({
       log: msg => this.logMsg(msg),
       onChange: () => {
@@ -2136,6 +2355,39 @@ export class McpHubLeader {
           // ignore mirror errors
         }
       },
+    });
+  }
+
+  private getMaxCliSwarmWorkers(): number {
+    if (this.options.getMaxCliSwarmWorkers) {
+      try {
+        return clampInt(this.options.getMaxCliSwarmWorkers(), 1, 10, 6);
+      } catch {
+        return 6;
+      }
+    }
+    return 6;
+  }
+
+  private isCliWorkersEnabled(): boolean {
+    if (this.options.isCliWorkersEnabled) {
+      try {
+        return this.options.isCliWorkersEnabled() === true;
+      } catch {
+        return false;
+      }
+    }
+    return this.refreshSharedConfigSync()?.enableCliWorkers === true;
+  }
+
+  private createSwarmPool(): HubSwarmAgentPool {
+    return new HubSwarmAgentPool({
+      maxConcurrent: this.getMaxCliSwarmWorkers(),
+      redactFn: text => redactSecrets(text, this.getLiveSecretStrings()),
+      onRedacted: n => this.audit.addRedactedSecrets(n),
+      ...(this.options.swarmResolveCliCommand
+        ? { resolveCliCommand: this.options.swarmResolveCliCommand }
+        : {}),
     });
   }
 
@@ -2214,6 +2466,7 @@ export class McpHubLeader {
       security: this.audit.getMetrics(),
       jobs: this.jobQueue.getSummary(),
       terminals: this.terminals.getSummary(),
+      swarmAgents: this.swarmPool.getSummary(),
       undoCount: this.undo.count(),
     };
   }
@@ -2261,6 +2514,10 @@ export class McpHubLeader {
       this.terminals = this.createTerminalManager();
       this.terminalsStopped = false;
     }
+    if (this.swarmPoolStopped) {
+      this.swarmPool = this.createSwarmPool();
+      this.swarmPoolStopped = false;
+    }
 
     if (this.role === 'leader' && this.httpServerV4) {
       return this.getStatus();
@@ -2297,6 +2554,8 @@ export class McpHubLeader {
     this.terminalsStopped = true;
     this.vscTerminalOwnerCache.clear();
     await this.terminals.disposeAll();
+    this.swarmPoolStopped = true;
+    await this.swarmPool.disposeAll();
     await this.undo.dispose();
     await this.aggregator.stopAll();
 
@@ -2891,6 +3150,7 @@ export class McpHubLeader {
             security: this.audit.getMetrics(),
             jobs: this.jobQueue.getSummary(),
             terminals: this.terminals.getSummary(),
+            swarmAgents: this.swarmPool.getSummary(),
             undoCount: this.undo.count(),
             extraServers: this.aggregator.getServerStatuses(),
           },
@@ -2958,11 +3218,17 @@ export class McpHubLeader {
             security: this.audit.getMetrics(),
             jobs: this.jobQueue.getSummary(),
             terminals: this.terminals.getSummary(),
+            swarmAgents: this.swarmPool.getSummary(),
             undoCount: this.undo.count(),
           },
           { 'Cache-Control': 'no-store' },
         );
         return;
+      }
+
+      if (url.pathname === '/swarm/agents' || url.pathname.startsWith('/swarm/agents/')) {
+        const handled = await this.handleSwarmRestRequest(method, url, req, res, remote);
+        if (handled) return;
       }
 
       if (url.pathname === '/mcp') {
@@ -3522,6 +3788,18 @@ export class McpHubLeader {
         return this.handleRepoRunCommand(args);
       case 'swarm_dispatch_cli':
         return this.handleSwarmDispatchCli(args);
+      case 'swarm_cli_spawn':
+        return this.handleSwarmCliSpawn(args);
+      case 'swarm_cli_wait':
+        return this.handleSwarmCliWait(args);
+      case 'swarm_cli_status':
+        return this.handleSwarmCliStatus(args);
+      case 'swarm_cli_logs':
+        return this.handleSwarmCliLogs(args);
+      case 'swarm_cli_cancel':
+        return this.handleSwarmCliCancel(args);
+      case 'swarm_worktree_merge':
+        return this.handleSwarmWorktreeMerge(args);
       default:
         if (this.aggregator.hasAggregatedTool(name)) {
           return this.aggregator.callAggregatedTool(name, args);
@@ -5356,20 +5634,20 @@ export class McpHubLeader {
   }
 
   private async handleSwarmDispatchCli(args: Record<string, unknown>): Promise<ToolResult> {
-    if (this.options.isCliWorkersEnabled?.() !== true) {
+    if (!this.isCliWorkersEnabled()) {
       return errorResult(
-        'swarm_dispatch_cli is disabled by default. Enable "geminiIde.enableCliWorkers" in VS Code Settings to allow CLI worker dispatch.',
+        'swarm_dispatch_cli is disabled by default. Enable "geminiIde.enableCliWorkers" in VS Code Settings or run "ge-hub config set enableCliWorkers true" (or pass --enable-cli-workers to ge-hub run) to allow CLI worker dispatch.',
       );
     }
 
     const agent = typeof args.agent === 'string' ? args.agent.trim() : '';
     if (!ALLOWED_CLI_AGENTS.has(agent)) {
-      return errorResult('Parameter "agent" must be one of "claude", "codex", or "agy".');
+      return errorResult('Parameter "agent" must be one of "claude", "codex", "gemini", or "agy".');
     }
     if (typeof args.prompt !== 'string' || args.prompt.trim().length === 0) {
       return errorResult('Parameter "prompt" is required and must be a non-empty string.');
     }
-    if (args.prompt.length > 100_000) {
+    if (args.prompt.length > MAX_SWARM_PROMPT_CHARS) {
       return errorResult('Parameter "prompt" exceeds maximum length of 100,000 characters.');
     }
 
@@ -5392,7 +5670,7 @@ export class McpHubLeader {
     }
 
     const { command, args: cliArgs } = resolveCliAgentCommand(
-      agent as 'claude' | 'codex' | 'agy',
+      agent as SwarmCliEngine,
       args.prompt,
     );
     const safeEnv = buildSafeSubprocessEnv();
@@ -5880,5 +6158,533 @@ export class McpHubLeader {
     const res = await this.terminals.close(tid);
     this.emitState();
     return okResult(res);
+  }
+
+  private resolveGitBaseRepoWithinRoot(safeCwd: string, matchedRoot: string): string {
+    let cursor = safeCwd;
+    const stopCmp = normalizePathForCompare(matchedRoot);
+    for (let i = 0; i < 64; i++) {
+      if (!isPathInsideRoot(cursor, matchedRoot)) break;
+      if (fs.existsSync(path.join(cursor, '.git'))) {
+        return cursor;
+      }
+      if (normalizePathForCompare(cursor) === stopCmp) break;
+      const parent = path.dirname(cursor);
+      if (parent === cursor) break;
+      cursor = parent;
+    }
+    return safeCwd;
+  }
+
+  private async parseAndSpawnSwarmBatch(args: Record<string, unknown>): Promise<SwarmCliRunRecord[]> {
+    if (!this.isCliWorkersEnabled()) {
+      throw new HubHttpError(
+        403,
+        'CLI swarm workers are disabled by default. Enable "geminiIde.enableCliWorkers" in VS Code Settings or run "ge-hub config set enableCliWorkers true" (or pass --enable-cli-workers to ge-hub run).',
+        'cli_workers_disabled',
+      );
+    }
+
+    if (!Array.isArray(args.workers) || args.workers.length === 0 || args.workers.length > MAX_SWARM_BATCH_WORKERS) {
+      throw new HubHttpError(
+        400,
+        `Parameter "workers" must be a non-empty array of 1..${MAX_SWARM_BATCH_WORKERS} worker specs.`,
+        'invalid_workers',
+      );
+    }
+
+    this.swarmPool.setMaxConcurrent(this.getMaxCliSwarmWorkers());
+    const workspaceId = typeof args.workspaceId === 'string' ? args.workspaceId : undefined;
+    const ctx = await this.getWorkspaceContext(false);
+    // eslint-disable-next-line no-control-regex
+    const ctrlRe = /[\u0000-\u001f\u007f]/;
+    const specs: SwarmCliSpawnSpec[] = [];
+
+    for (let i = 0; i < args.workers.length; i++) {
+      const raw = args.workers[i];
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        throw new HubHttpError(400, `workers[${i}] must be an object.`, 'invalid_worker');
+      }
+      const item = raw as Record<string, unknown>;
+
+      const name = typeof item.name === 'string' ? item.name.trim() : '';
+      if (name.length === 0 || name.length > 80 || ctrlRe.test(name)) {
+        throw new HubHttpError(
+          400,
+          `workers[${i}].name must be a non-empty string (<= 80 chars, no control characters).`,
+          'invalid_worker',
+        );
+      }
+
+      let role: string | undefined;
+      if (item.role !== undefined && item.role !== null) {
+        if (typeof item.role !== 'string' || item.role.trim().length > 64 || ctrlRe.test(item.role)) {
+          throw new HubHttpError(
+            400,
+            `workers[${i}].role must be a string (<= 64 chars, no control characters).`,
+            'invalid_worker',
+          );
+        }
+        const trimmedRole = item.role.trim();
+        if (trimmedRole.length > 0) role = trimmedRole;
+      }
+
+      const engine = typeof item.engine === 'string' ? item.engine.trim() : '';
+      if (!ALLOWED_CLI_AGENTS.has(engine)) {
+        throw new HubHttpError(
+          400,
+          `workers[${i}].engine must be one of "claude", "codex", "gemini", or "agy".`,
+          'invalid_engine',
+        );
+      }
+
+      if (typeof item.prompt !== 'string' || item.prompt.trim().length === 0) {
+        throw new HubHttpError(
+          400,
+          `workers[${i}].prompt is required and must be a non-empty string.`,
+          'invalid_prompt',
+        );
+      }
+      if (item.prompt.length > MAX_SWARM_PROMPT_CHARS) {
+        throw new HubHttpError(
+          400,
+          `workers[${i}].prompt exceeds maximum length of ${MAX_SWARM_PROMPT_CHARS} characters.`,
+          'invalid_prompt',
+        );
+      }
+
+      let model: string | undefined;
+      if (item.model !== undefined && item.model !== null && item.model !== '') {
+        if (typeof item.model !== 'string') {
+          throw new HubHttpError(400, `workers[${i}].model must be a string.`, 'invalid_model');
+        }
+        const trimmedModel = item.model.trim();
+        if (trimmedModel.length > 0) {
+          if (trimmedModel.startsWith('-') || !SAFE_SWARM_MODEL_RE.test(trimmedModel)) {
+            throw new HubHttpError(
+              400,
+              `workers[${i}].model contains disallowed characters or leading dash.`,
+              'invalid_model',
+            );
+          }
+          model = trimmedModel;
+        }
+      }
+
+      const worktree = item.worktree === true;
+      const timeoutSec =
+        item.timeoutSec !== undefined && item.timeoutSec !== null
+          ? clampInt(item.timeoutSec, 5, 1800, 300)
+          : undefined;
+
+      let safeCwd: string;
+      let matchedRoot: string;
+      if (typeof item.cwd === 'string' && item.cwd.trim().length > 0) {
+        const resolvedInfo = await this.resolveSecureWorkspacePath(item.cwd, ctx, workspaceId, 'stat');
+        safeCwd = resolvedInfo.resolved;
+        matchedRoot = resolvedInfo.matchedRoot;
+      } else {
+        safeCwd = resolveWorkspaceBaseDir(ctx.allowedRoots, workspaceId, ctx);
+        matchedRoot = ctx.allowedRoots.find(r => isPathInsideRoot(safeCwd, r)) ?? safeCwd;
+      }
+
+      let cwdStat: fs.Stats;
+      try {
+        cwdStat = fs.statSync(safeCwd);
+      } catch {
+        throw new HubHttpError(400, `workers[${i}].cwd directory not found: "${safeCwd}"`, 'invalid_cwd');
+      }
+      if (!cwdStat.isDirectory()) {
+        throw new HubHttpError(400, `workers[${i}].cwd is not a directory: "${safeCwd}"`, 'invalid_cwd');
+      }
+
+      const baseRepoDir = worktree ? this.resolveGitBaseRepoWithinRoot(safeCwd, matchedRoot) : undefined;
+      specs.push({
+        name,
+        ...(role !== undefined ? { role } : {}),
+        engine: engine as SwarmCliEngine,
+        prompt: item.prompt,
+        cwd: safeCwd,
+        ...(model !== undefined ? { model } : {}),
+        ...(worktree ? { worktree: true, baseRepoDir } : {}),
+        ...(timeoutSec !== undefined ? { timeoutSec } : {}),
+      });
+    }
+
+    const runs = await this.swarmPool.spawnBatch(specs);
+    this.emitState();
+    return runs;
+  }
+
+  private async reviewSwarmWorktreeRedacted(runId: string): Promise<SwarmWorktreeReview> {
+    const rev = await this.swarmPool.reviewWorktree(runId);
+    const secrets = this.getLiveSecretStrings();
+    const statusRed = redactSecrets(rev.statusShort, secrets);
+    const statRed = redactSecrets(rev.diffStat, secrets);
+    const diffRed = redactSecrets(rev.diff, secrets);
+    const totalRedacted = statusRed.count + statRed.count + diffRed.count;
+    if (totalRedacted > 0) {
+      this.audit.addRedactedSecrets(totalRedacted);
+    }
+    return {
+      ...rev,
+      statusShort: statusRed.text,
+      diffStat: statRed.text,
+      diff: diffRed.text,
+    };
+  }
+
+  private async mergeSwarmWorktreeRedacted(
+    runId: string,
+    opts: { strategy?: 'merge' | 'squash'; cleanup?: boolean },
+  ): Promise<SwarmWorktreeMergeResult> {
+    const res = await this.swarmPool.mergeWorktree(runId, opts);
+    const secrets = this.getLiveSecretStrings();
+    const msgRed = redactSecrets(res.message, secrets);
+    if (msgRed.count > 0) {
+      this.audit.addRedactedSecrets(msgRed.count);
+    }
+    this.emitState();
+    return {
+      ...res,
+      message: msgRed.text,
+    };
+  }
+
+  private async handleSwarmCliSpawn(args: Record<string, unknown>): Promise<ToolResult> {
+    const runs = await this.parseAndSpawnSwarmBatch(args);
+    return okResult({
+      ok: true,
+      spawnedCount: runs.length,
+      runs,
+      summary: this.swarmPool.getSummary(),
+    });
+  }
+
+  private async handleSwarmCliWait(args: Record<string, unknown>): Promise<ToolResult> {
+    let runIds: string[] | undefined;
+    if (args.runIds !== undefined) {
+      if (!Array.isArray(args.runIds) || args.runIds.length > 50) {
+        return errorResult('Parameter "runIds" must be an array of at most 50 valid run IDs.');
+      }
+      runIds = [];
+      for (const raw of args.runIds) {
+        if (typeof raw !== 'string' || !SAFE_SWARM_RUN_ID_RE.test(raw.trim())) {
+          return errorResult(`Invalid runId in "runIds": "${String(raw)}"`);
+        }
+        runIds.push(raw.trim());
+      }
+    }
+
+    let waitFor: 'any' | 'all' = 'any';
+    if (args.waitFor !== undefined) {
+      if (args.waitFor !== 'any' && args.waitFor !== 'all') {
+        return errorResult('Parameter "waitFor" must be "any" or "all".');
+      }
+      waitFor = args.waitFor;
+    }
+
+    const timeoutSec = clampInt(args.timeoutSec, 1, 60, 25);
+    const waitRes = await this.swarmPool.wait({
+      ...(runIds !== undefined ? { runIds } : {}),
+      waitFor,
+      timeoutSec,
+    });
+    return okResult({ ok: true, ...waitRes });
+  }
+
+  private async handleSwarmCliStatus(args: Record<string, unknown>): Promise<ToolResult> {
+    const limit = args.limit !== undefined ? clampInt(args.limit, 1, 100, 50) : undefined;
+    const summary = limit !== undefined ? this.swarmPool.list(limit) : this.swarmPool.getSummary();
+    return okResult({
+      ok: true,
+      cliWorkersEnabled: this.isCliWorkersEnabled(),
+      ...summary,
+      installedEngines: detectInstalledCliAgents(),
+    });
+  }
+
+  private async handleSwarmCliLogs(args: Record<string, unknown>): Promise<ToolResult> {
+    const runId = typeof args.runId === 'string' ? args.runId.trim() : '';
+    if (!runId || !SAFE_SWARM_RUN_ID_RE.test(runId)) {
+      return errorResult('Parameter "runId" is required and must be a valid run ID.');
+    }
+    if (!this.swarmPool.get(runId)) {
+      return errorResult(`Unknown swarm runId: "${runId}"`);
+    }
+    const sinceOffset =
+      args.sinceOffset !== undefined ? clampInt(args.sinceOffset, 0, Number.MAX_SAFE_INTEGER, 0) : undefined;
+    const lastLines =
+      args.lastLines !== undefined ? clampInt(args.lastLines, 1, 2000, 200) : undefined;
+    const logs = this.swarmPool.readLogs(runId, {
+      ...(sinceOffset !== undefined ? { sinceOffset } : {}),
+      ...(lastLines !== undefined ? { lastLines } : {}),
+    });
+    return okResult(logs);
+  }
+
+  private async handleSwarmCliCancel(args: Record<string, unknown>): Promise<ToolResult> {
+    const all = args.all === true;
+    const runId = typeof args.runId === 'string' ? args.runId.trim() : undefined;
+    if (!all && (!runId || runId.length === 0)) {
+      return errorResult('Provide either "runId" or "all": true.');
+    }
+    if (runId !== undefined && runId.length > 0 && !SAFE_SWARM_RUN_ID_RE.test(runId)) {
+      return errorResult('Parameter "runId" must be a valid run ID.');
+    }
+    const res = this.swarmPool.cancel(runId && runId.length > 0 ? runId : undefined, all);
+    this.emitState();
+    return okResult({ ...res, summary: this.swarmPool.getSummary() });
+  }
+
+  private async handleSwarmWorktreeMerge(args: Record<string, unknown>): Promise<ToolResult> {
+    const runId = typeof args.runId === 'string' ? args.runId.trim() : '';
+    if (!runId || !SAFE_SWARM_RUN_ID_RE.test(runId)) {
+      return errorResult('Parameter "runId" is required and must be a valid run ID.');
+    }
+    const action = typeof args.action === 'string' ? args.action.trim() : '';
+    if (action !== 'review' && action !== 'merge') {
+      return errorResult('Parameter "action" must be "review" or "merge".');
+    }
+    if (!this.swarmPool.get(runId)) {
+      return errorResult(`Unknown swarm runId: "${runId}"`);
+    }
+    if (action === 'review') {
+      const review = await this.reviewSwarmWorktreeRedacted(runId);
+      return okResult(review);
+    }
+
+    let strategy: 'merge' | 'squash' = 'merge';
+    if (args.strategy !== undefined) {
+      if (args.strategy !== 'merge' && args.strategy !== 'squash') {
+        return errorResult('Parameter "strategy" must be "merge" or "squash".');
+      }
+      strategy = args.strategy;
+    }
+    const cleanup = args.cleanup === undefined ? true : Boolean(args.cleanup);
+    const merged = await this.mergeSwarmWorktreeRedacted(runId, { strategy, cleanup });
+    return okResult(merged);
+  }
+
+  private sendSwarmRestError(res: ServerResponse, err: unknown): void {
+    const statusCode =
+      err instanceof PathPolicyError
+        ? err.statusCode
+        : err instanceof HubHttpError
+          ? err.statusCode
+          : 400;
+    const message = (err as Error)?.message || String(err);
+    this.sendJsonResponse(res, statusCode, { ok: false, error: message }, { 'Cache-Control': 'no-store' });
+  }
+
+  private decodeSwarmRunIdParam(rawSegment: string): string {
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(rawSegment).trim();
+    } catch {
+      throw new HubHttpError(400, 'Malformed runId URL encoding.', 'invalid_run_id');
+    }
+    if (!decoded || !SAFE_SWARM_RUN_ID_RE.test(decoded)) {
+      throw new HubHttpError(400, `Invalid runId: "${decoded}"`, 'invalid_run_id');
+    }
+    return decoded;
+  }
+
+  private async handleSwarmRestRequest(
+    method: string,
+    url: URL,
+    req: IncomingMessage,
+    res: ServerResponse,
+    remote: string,
+  ): Promise<boolean> {
+    const pathname = url.pathname;
+
+    if (method === 'GET' && pathname === '/swarm/agents') {
+      const rawLimit = url.searchParams.get('limit');
+      const summary =
+        rawLimit !== null && rawLimit.trim().length > 0
+          ? this.swarmPool.list(clampInt(rawLimit, 1, 100, 50))
+          : this.swarmPool.getSummary();
+      this.sendJsonResponse(
+        res,
+        200,
+        {
+          ok: true,
+          cliWorkersEnabled: this.isCliWorkersEnabled(),
+          ...summary,
+          installedEngines: detectInstalledCliAgents(),
+        },
+        { 'Cache-Control': 'no-store' },
+      );
+      return true;
+    }
+
+    if (method === 'POST' && pathname === '/swarm/agents/spawn') {
+      try {
+        const body = await readBoundedJsonBody(req, MAX_MCP_BODY_BYTES);
+        if (!body.parsed || typeof body.parsed !== 'object' || Array.isArray(body.parsed)) {
+          throw new HubHttpError(400, 'Request body must be a JSON object with a "workers" array.', 'invalid_body');
+        }
+        const runs = await this.parseAndSpawnSwarmBatch(body.parsed as Record<string, unknown>);
+        this.audit.record({
+          event: 'swarm_rest_spawn',
+          ok: true,
+          remote,
+          detail: { count: runs.length },
+        });
+        this.sendJsonResponse(
+          res,
+          200,
+          {
+            ok: true,
+            spawnedCount: runs.length,
+            runs,
+            summary: this.swarmPool.getSummary(),
+          },
+          { 'Cache-Control': 'no-store' },
+        );
+      } catch (err: unknown) {
+        this.audit.record({
+          event: 'swarm_rest_spawn',
+          ok: false,
+          remote,
+          detail: { error: (err as Error)?.message || String(err) },
+        });
+        this.sendSwarmRestError(res, err);
+      }
+      return true;
+    }
+
+    if (method === 'POST' && pathname === '/swarm/agents/cancel-all') {
+      const result = this.swarmPool.cancel(undefined, true);
+      this.emitState();
+      this.audit.record({
+        event: 'swarm_rest_cancel_all',
+        ok: result.ok,
+        remote,
+        detail: { cancelledCount: result.cancelled.length },
+      });
+      this.sendJsonResponse(
+        res,
+        200,
+        {
+          ...result,
+          summary: this.swarmPool.getSummary(),
+        },
+        { 'Cache-Control': 'no-store' },
+      );
+      return true;
+    }
+
+    const logsMatch = /^\/swarm\/agents\/([^/]+)\/logs$/.exec(pathname);
+    if (method === 'GET' && logsMatch) {
+      try {
+        const runId = this.decodeSwarmRunIdParam(logsMatch[1]);
+        if (!this.swarmPool.get(runId)) {
+          throw new HubHttpError(404, `Unknown swarm runId: "${runId}"`, 'run_not_found');
+        }
+        const rawSince = url.searchParams.get('sinceOffset');
+        const rawLast = url.searchParams.get('lastLines');
+        const sinceOffset =
+          rawSince !== null && rawSince.trim().length > 0
+            ? clampInt(rawSince, 0, Number.MAX_SAFE_INTEGER, 0)
+            : undefined;
+        const lastLines =
+          rawLast !== null && rawLast.trim().length > 0
+            ? clampInt(rawLast, 1, 2000, 200)
+            : undefined;
+        const logs = this.swarmPool.readLogs(runId, {
+          ...(sinceOffset !== undefined ? { sinceOffset } : {}),
+          ...(lastLines !== undefined ? { lastLines } : {}),
+        });
+        this.sendJsonResponse(res, 200, logs, { 'Cache-Control': 'no-store' });
+      } catch (err: unknown) {
+        this.sendSwarmRestError(res, err);
+      }
+      return true;
+    }
+
+    const cancelMatch = /^\/swarm\/agents\/([^/]+)\/cancel$/.exec(pathname);
+    if (method === 'POST' && cancelMatch) {
+      try {
+        const runId = this.decodeSwarmRunIdParam(cancelMatch[1]);
+        if (!this.swarmPool.get(runId)) {
+          throw new HubHttpError(404, `Unknown swarm runId: "${runId}"`, 'run_not_found');
+        }
+        const result = this.swarmPool.cancel(runId, false);
+        this.emitState();
+        this.audit.record({
+          event: 'swarm_rest_cancel',
+          ok: result.ok,
+          remote,
+          detail: { runId, cancelled: result.cancelled },
+        });
+        this.sendJsonResponse(
+          res,
+          200,
+          {
+            ...result,
+            summary: this.swarmPool.getSummary(),
+          },
+          { 'Cache-Control': 'no-store' },
+        );
+      } catch (err: unknown) {
+        this.sendSwarmRestError(res, err);
+      }
+      return true;
+    }
+
+    const mergeMatch = /^\/swarm\/agents\/([^/]+)\/merge$/.exec(pathname);
+    if (method === 'POST' && mergeMatch) {
+      try {
+        const runId = this.decodeSwarmRunIdParam(mergeMatch[1]);
+        if (!this.swarmPool.get(runId)) {
+          throw new HubHttpError(404, `Unknown swarm runId: "${runId}"`, 'run_not_found');
+        }
+        const body = await readBoundedJsonBody(req, MAX_MCP_BODY_BYTES);
+        if (!body.parsed || typeof body.parsed !== 'object' || Array.isArray(body.parsed)) {
+          throw new HubHttpError(400, 'Request body must be a JSON object.', 'invalid_body');
+        }
+        const payload = body.parsed as Record<string, unknown>;
+        const action = typeof payload.action === 'string' ? payload.action.trim() : '';
+        if (action !== 'review' && action !== 'merge') {
+          throw new HubHttpError(400, 'Parameter "action" must be "review" or "merge".', 'invalid_action');
+        }
+
+        if (action === 'review') {
+          const review = await this.reviewSwarmWorktreeRedacted(runId);
+          this.sendJsonResponse(res, 200, review, { 'Cache-Control': 'no-store' });
+          return true;
+        }
+
+        let strategy: 'merge' | 'squash' = 'merge';
+        if (payload.strategy !== undefined) {
+          if (payload.strategy !== 'merge' && payload.strategy !== 'squash') {
+            throw new HubHttpError(400, 'Parameter "strategy" must be "merge" or "squash".', 'invalid_strategy');
+          }
+          strategy = payload.strategy;
+        }
+        const cleanup = payload.cleanup === undefined ? true : Boolean(payload.cleanup);
+        const merged = await this.mergeSwarmWorktreeRedacted(runId, { strategy, cleanup });
+        this.audit.record({
+          event: 'swarm_rest_merge',
+          ok: merged.ok,
+          remote,
+          detail: { runId, strategy, cleanup, merged: merged.merged, conflict: merged.conflict },
+        });
+        this.sendJsonResponse(res, 200, merged, { 'Cache-Control': 'no-store' });
+      } catch (err: unknown) {
+        this.audit.record({
+          event: 'swarm_rest_merge',
+          ok: false,
+          remote,
+          detail: { error: (err as Error)?.message || String(err) },
+        });
+        this.sendSwarmRestError(res, err);
+      }
+      return true;
+    }
+
+    return false;
   }
 }

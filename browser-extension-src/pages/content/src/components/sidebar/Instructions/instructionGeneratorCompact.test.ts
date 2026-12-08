@@ -5,11 +5,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  BROWSER_CORE_ORDER,
+  IDE_CORE_ORDER,
   formatCompactParamSignature,
   generateInstructionReminder,
   generateInstructionsCompact,
   oneLiner,
   partitionToolsForCompactIndex,
+  splitToolNamespace,
 } from './instructionGeneratorCompact';
 import { buildRtkInstructions } from './rtkInstructions';
 import { buildWebCodexFileEditGuidance } from './webcodexInstructions';
@@ -648,4 +651,266 @@ test('Full prompt keeps WebCodex-only rules out of non-WebCodex servers even whe
   assert.ok(!full.includes('WEBCODEX RULES'));
   assert.ok(!full.includes('RTK OUTPUT COMPRESSION'));
   assert.ok(!full.includes('webcodex.'));
+});
+
+const objSchema = (properties: Record<string, unknown>, required: string[] = []) =>
+  JSON.stringify({ type: 'object', properties, ...(required.length > 0 ? { required } : {}) });
+
+const make33IdeTools = () => [
+  // Put secondary tools BEFORE core tools inside each prefix to prove IDE_CORE_ORDER promotion.
+  { name: 'repo_delete', schema: objSchema({ path: { type: 'string' } }, ['path']), description: 'Delete a file.' },
+  { name: 'repo_move', schema: objSchema({ from: { type: 'string' }, to: { type: 'string' } }, ['from', 'to']), description: 'Move a file.' },
+  { name: 'repo_stat', schema: objSchema({ path: { type: 'string' } }, ['path']), description: 'Stat a file path.' },
+  { name: 'repo_read_image', schema: objSchema({ path: { type: 'string' } }, ['path']), description: 'Read an image file.' },
+  { name: 'repo_run_command', schema: objSchema({ command: { type: 'string' } }, ['command']), description: 'Run a repository command.' },
+  { name: 'repo_undo_edit', schema: objSchema({ path: { type: 'string' } }, ['path']), description: 'Undo the last edit.' },
+  { name: 'repo_list_files', schema: objSchema({ dir: { type: 'string' } }), description: 'List files in the repository.' },
+  { name: 'repo_write_file', schema: objSchema({ path: { type: 'string' }, content: { type: 'string' } }, ['path', 'content']), description: 'Create or overwrite a file.' },
+  { name: 'repo_patch_file', schema: objSchema({ path: { type: 'string' }, patch: { type: 'string' } }, ['path', 'patch']), description: 'Patch a file in place.' },
+  { name: 'repo_search_text', schema: objSchema({ query: { type: 'string' } }, ['query']), description: 'Search text across repository files.' },
+  { name: 'repo_read_file', schema: objSchema({ path: { type: 'string' } }, ['path']), description: 'Read lines from a repository file.' },
+
+  { name: 'terminal_open', schema: objSchema({ name: { type: 'string' } }), description: 'Open a new terminal.' },
+  { name: 'terminal_list', schema: objSchema({}), description: 'List active terminals.' },
+  { name: 'terminal_close', schema: objSchema({ terminalId: { type: 'string' } }, ['terminalId']), description: 'Close a terminal.' },
+  { name: 'terminal_read_output', schema: objSchema({ terminalId: { type: 'string' } }, ['terminalId']), description: 'Read buffered terminal output.' },
+  { name: 'terminal_send_input', schema: objSchema({ terminalId: { type: 'string' }, input: { type: 'string' } }, ['terminalId', 'input']), description: 'Send input to a running terminal.' },
+  { name: 'terminal_run', schema: objSchema({ command: { type: 'string' } }, ['command']), description: 'Run a command in a managed terminal.' },
+
+  { name: 'git_log', schema: objSchema({ limit: { type: 'integer' } }), description: 'Show git commit log.' },
+  { name: 'git_diff', schema: objSchema({ path: { type: 'string' } }), description: 'Show git diff for workspace changes.' },
+  { name: 'git_status', schema: objSchema({}), description: 'Show git working tree status.' },
+
+  { name: 'project_diagnostics', schema: objSchema({ path: { type: 'string' } }), description: 'Read project compiler and lint diagnostics.' },
+  { name: 'editor_open_file', schema: objSchema({ path: { type: 'string' } }, ['path']), description: 'Open a file in the active editor.' },
+
+  { name: 'vscode_list_workspaces', schema: objSchema({}), description: 'List open VS Code workspaces.' },
+  { name: 'vscode_get_active_selection', schema: objSchema({}), description: 'Get active editor selection.' },
+  { name: 'vscode_get_diagnostics', schema: objSchema({}), description: 'Get VS Code diagnostics.' },
+  { name: 'vscode_get_open_tabs', schema: objSchema({}), description: 'List open editor tabs.' },
+  { name: 'vscode_open_file', schema: objSchema({ path: { type: 'string' } }, ['path']), description: 'Open a file in VS Code.' },
+  { name: 'vscode_apply_edit', schema: objSchema({ path: { type: 'string' } }, ['path']), description: 'Apply a VS Code WorkspaceEdit.' },
+
+  { name: 'job_submit', schema: objSchema({ tool: { type: 'string' } }, ['tool']), description: 'Submit a background job.' },
+  { name: 'job_status', schema: objSchema({ jobId: { type: 'string' } }, ['jobId']), description: 'Check background job status.' },
+  { name: 'job_wait', schema: objSchema({ jobId: { type: 'string' } }, ['jobId']), description: 'Wait for a background job.' },
+  { name: 'job_list', schema: objSchema({}), description: 'List recent background jobs.' },
+  { name: 'job_cancel', schema: objSchema({ jobId: { type: 'string' } }, ['jobId']), description: 'Cancel a background job.' },
+];
+
+const make11BrowserTools = () => [
+  { name: 'browser_list_tabs', schema: objSchema({}), description: 'List open browser tabs.' },
+  { name: 'browser_read_tab', schema: objSchema({ tabId: { type: 'number' } }, ['tabId']), description: 'Read readable text from a tab.' },
+  { name: 'browser_snapshot_tab', schema: objSchema({ tabId: { type: 'number' } }, ['tabId']), description: 'Snapshot interactive elements in a tab.' },
+  { name: 'browser_get_selection', schema: objSchema({ tabId: { type: 'number' } }), description: 'Get selected text in a tab.' },
+  { name: 'browser_wait', schema: objSchema({ tabId: { type: 'number' } }, ['tabId']), description: 'Wait for a condition in a tab.' },
+  { name: 'browser_screenshot_tab', schema: objSchema({ tabId: { type: 'number' } }), description: 'Capture a JPEG screenshot of a tab.' },
+  { name: 'browser_open_tab', schema: objSchema({ url: { type: 'string' } }, ['url']), description: 'Open a new browser tab.' },
+  { name: 'browser_navigate', schema: objSchema({ tabId: { type: 'number' } }, ['tabId']), description: 'Navigate a browser tab.' },
+  { name: 'browser_focus_tab', schema: objSchema({ tabId: { type: 'number' } }, ['tabId']), description: 'Focus a browser tab.' },
+  { name: 'browser_close_tab', schema: objSchema({ tabId: { type: 'number' } }, ['tabId']), description: 'Close a browser tab.' },
+  { name: 'browser_interact_tab', schema: objSchema({ tabId: { type: 'number' } }, ['tabId']), description: 'Click, fill, or batch actions in a tab.' },
+];
+
+const makeSwarmTools = () => [
+  { name: 'swarm_status', schema: objSchema({}), description: 'Return live swarm worker roster.' },
+  { name: 'swarm_read_board', schema: objSchema({ since: { type: 'number' } }), description: 'Read swarm board messages.' },
+  { name: 'swarm_post', schema: objSchema({ target: { type: 'string' }, message: { type: 'string' } }, ['target', 'message']), description: 'Post a message to swarm board.' },
+  { name: 'swarm_focus_worker', schema: objSchema({ name: { type: 'string' } }, ['name']), description: 'Focus a swarm worker tab.' },
+  { name: 'swarm_close_worker', schema: objSchema({ name: { type: 'string' } }), description: 'Close a swarm worker tab.' },
+  { name: 'swarm_cli_status', schema: objSchema({ runId: { type: 'string' } }), description: 'Check CLI worker status.' },
+  { name: 'swarm_cli_logs', schema: objSchema({ runId: { type: 'string' } }, ['runId']), description: 'Read CLI worker logs.' },
+  { name: 'swarm_cli_cancel', schema: objSchema({ runId: { type: 'string' } }, ['runId']), description: 'Cancel a CLI worker run.' },
+  { name: 'swarm_worktree_merge', schema: objSchema({ branch: { type: 'string' } }, ['branch']), description: 'Merge a worker git worktree.' },
+  {
+    name: 'swarm_spawn_workers',
+    schema: objSchema(
+      {
+        workers: {
+          type: 'array',
+          items: { type: 'object', required: ['name', 'role', 'brief'] },
+        },
+      },
+      ['workers'],
+    ),
+    description: 'Spawn concurrent Gemini worker tabs.',
+  },
+  {
+    name: 'swarm_wait',
+    schema: objSchema({ since: { type: 'number' }, waitFor: { type: 'string' }, timeoutSec: { type: 'number' } }),
+    description: 'Wait for swarm workers to report.',
+  },
+  {
+    name: 'swarm_cli_spawn',
+    schema: objSchema(
+      {
+        workers: {
+          type: 'array',
+          items: { type: 'object', required: ['name', 'engine', 'prompt'] },
+        },
+      },
+      ['workers'],
+    ),
+    description: 'Spawn headless parallel CLI agent workers.',
+  },
+  {
+    name: 'swarm_cli_wait',
+    schema: objSchema({ runIds: { type: 'array', items: { type: 'string' } }, waitFor: { type: 'string' }, timeoutSec: { type: 'number' } }),
+    description: 'Wait for CLI worker runs.',
+  },
+];
+
+test('splitToolNamespace recognizes dot, dunder, and all IDE/Swarm/Browser underscore prefixes', () => {
+  assert.deepEqual(splitToolNamespace('webcodex.list_projects'), { prefix: 'webcodex.', base: 'list_projects' });
+  assert.deepEqual(splitToolNamespace('mcp__webcodex__run_shell'), { prefix: 'mcp__webcodex__', base: 'run_shell' });
+  assert.deepEqual(splitToolNamespace('repo_read_file'), { prefix: 'repo_', base: 'read_file' });
+  assert.deepEqual(splitToolNamespace('terminal_run'), { prefix: 'terminal_', base: 'run' });
+  assert.deepEqual(splitToolNamespace('git_status'), { prefix: 'git_', base: 'status' });
+  assert.deepEqual(splitToolNamespace('vscode_list_workspaces'), { prefix: 'vscode_', base: 'list_workspaces' });
+  assert.deepEqual(splitToolNamespace('job_submit'), { prefix: 'job_', base: 'submit' });
+  assert.deepEqual(splitToolNamespace('swarm_spawn_workers'), { prefix: 'swarm_', base: 'spawn_workers' });
+  assert.deepEqual(splitToolNamespace('project_diagnostics'), { prefix: 'project_', base: 'diagnostics' });
+  assert.deepEqual(splitToolNamespace('editor_open_file'), { prefix: 'editor_', base: 'open_file' });
+  assert.deepEqual(splitToolNamespace('browser_snapshot_tab'), { prefix: 'browser_', base: 'snapshot_tab' });
+  assert.deepEqual(splitToolNamespace('repo_'), { prefix: '', base: 'repo_' });
+  assert.deepEqual(splitToolNamespace('list_projects'), { prefix: '', base: 'list_projects' });
+});
+
+test('partitionToolsForCompactIndex promotes all core IDE, Swarm, and real Browser tools without truncation', () => {
+  const ideTools = make33IdeTools();
+  const browserTools = make11BrowserTools();
+  const swarmTools = makeSwarmTools();
+  assert.equal(ideTools.length, 33);
+  assert.equal(browserTools.length, 11);
+
+  const allTools = [...ideTools, ...browserTools, ...swarmTools];
+  const { core, deferredGroups } = partitionToolsForCompactIndex(allTools);
+
+  assert.deepEqual(
+    core.map(t => t.name),
+    [...IDE_CORE_ORDER, ...BROWSER_CORE_ORDER],
+  );
+  assert.deepEqual(
+    [...BROWSER_CORE_ORDER],
+    [
+      'browser_list_tabs',
+      'browser_snapshot_tab',
+      'browser_interact_tab',
+      'browser_read_tab',
+      'browser_navigate',
+      'browser_screenshot_tab',
+    ],
+  );
+
+  const byPrefix = new Map(deferredGroups.map(g => [g.prefix, g.names]));
+  assert.equal(byPrefix.get('repo_')?.length, 6);
+  assert.equal(byPrefix.get('terminal_')?.length, 3);
+  assert.equal(byPrefix.get('git_')?.length, 1);
+  assert.equal(byPrefix.get('vscode_')?.length, 6);
+  assert.equal(byPrefix.get('job_')?.length, 5);
+  assert.equal(byPrefix.get('browser_')?.length, 5);
+  assert.equal(byPrefix.get('swarm_')?.length, 9);
+  assert.equal(byPrefix.has('project_'), false);
+  assert.equal(byPrefix.has('editor_'), false);
+
+  const deferredTotal = deferredGroups.reduce((sum, g) => sum + g.names.length, 0);
+  assert.equal(core.length + deferredTotal, allTools.length);
+});
+
+test('partitionToolsForCompactIndex supports server-prefixed IDE suites and browser read-only subsets', () => {
+  const prefixedIde = make33IdeTools().map(t => ({ ...t, name: `ide.${t.name}` }));
+  const { core, deferredGroups } = partitionToolsForCompactIndex(prefixedIde);
+  assert.deepEqual(
+    core.map(t => t.name),
+    [
+      'ide.repo_read_file',
+      'ide.repo_search_text',
+      'ide.repo_patch_file',
+      'ide.repo_list_files',
+      'ide.repo_write_file',
+      'ide.terminal_run',
+      'ide.terminal_send_input',
+      'ide.terminal_read_output',
+      'ide.project_diagnostics',
+      'ide.editor_open_file',
+      'ide.git_status',
+      'ide.git_diff',
+    ],
+  );
+  assert.ok(deferredGroups.some(g => g.prefix === 'ide.vscode_' && g.names.length === 6));
+  assert.ok(deferredGroups.some(g => g.prefix === 'ide.job_' && g.names.length === 5));
+
+  // 6 browser READ_TOOLS alongside 33 IDE tools must still keep browser_screenshot_tab in core.
+  const readOnlyBrowser = make11BrowserTools().slice(0, 6);
+  const combined = partitionToolsForCompactIndex([...make33IdeTools(), ...readOnlyBrowser]);
+  assert.ok(combined.core.some(t => t.name === 'browser_screenshot_tab'));
+  assert.ok(combined.core.some(t => t.name === 'browser_snapshot_tab'));
+  const browserDeferred = combined.deferredGroups.find(g => g.prefix === 'browser_');
+  assert.deepEqual(browserDeferred?.names, ['get_selection', 'wait']);
+});
+
+test('generateInstructionsCompact gives zero-lookup signatures for IDE/Browser/Swarm and batch-first parallel guidance', () => {
+  const allTools = [...make33IdeTools(), ...make11BrowserTools(), ...makeSwarmTools()];
+  const out = withHost('business.gemini.google', () => generateInstructionsCompact(allTools, '', false, false));
+
+  // Zero-lookup Turn-1 signatures for core IDE, Swarm, and Browser tools.
+  assert.ok(out.includes('- repo_read_file(path) —'));
+  assert.ok(out.includes('- repo_search_text(query) —'));
+  assert.ok(out.includes('- repo_patch_file(path, patch) —'));
+  assert.ok(out.includes('- repo_list_files() —'));
+  assert.ok(out.includes('- repo_write_file(path, content) —'));
+  assert.ok(out.includes('- terminal_run(command) —'));
+  assert.ok(out.includes('- terminal_send_input(terminalId, input) —'));
+  assert.ok(out.includes('- terminal_read_output(terminalId) —'));
+  assert.ok(out.includes('- project_diagnostics() —'));
+  assert.ok(out.includes('- editor_open_file(path) —'));
+  assert.ok(out.includes('- git_status() —'));
+  assert.ok(out.includes('- git_diff() —'));
+  assert.ok(out.includes('- swarm_spawn_workers(workers: {name, role, brief}[]) —'));
+  assert.ok(out.includes('- swarm_wait() —'));
+  assert.ok(out.includes('- swarm_cli_spawn(workers: {name, engine, prompt}[]) —'));
+  assert.ok(out.includes('- swarm_cli_wait() —'));
+  assert.ok(out.includes('- browser_list_tabs() —'));
+  assert.ok(out.includes('- browser_snapshot_tab(tabId: num) —'));
+  assert.ok(out.includes('- browser_interact_tab(tabId: num) —'));
+  assert.ok(out.includes('- browser_read_tab(tabId: num) —'));
+  assert.ok(out.includes('- browser_navigate(tabId: num) —'));
+  assert.ok(out.includes('- browser_screenshot_tab() —'));
+
+  // Secondary tools grouped cleanly by prefix.
+  assert.ok(out.includes('More repo_* (6):'));
+  assert.ok(out.includes('More terminal_* (3):'));
+  assert.ok(out.includes('More git_* (1): log'));
+  assert.ok(out.includes('More vscode_* (6):'));
+  assert.ok(out.includes('More job_* (5):'));
+  assert.ok(out.includes('More browser_* (5):'));
+  assert.ok(out.includes('More swarm_* (9):'));
+
+  // Batch-first parallel guidance present on both Gemini and Claude hosts.
+  assert.ok(out.includes('Batch-first parallel:'));
+  assert.ok(out.includes('independent read-only calls'));
+  assert.ok(out.includes('incrementing call_id'));
+  assert.ok(out.includes('concurrently'));
+
+  const claudeOut = withHost('claude.ai', () => generateInstructionsCompact(allTools, '', false, false));
+  assert.ok(claudeOut.includes('Batch-first parallel:'));
+  assert.ok(claudeOut.includes('- repo_read_file(path) —'));
+});
+
+test('generateInstructionReminder respects REMINDER_BUDGET_* with 33 IDE + 11 Browser + Swarm tools', () => {
+  const ideBrowserSwarm = [...make33IdeTools(), ...make11BrowserTools(), ...makeSwarmTools()];
+  const reminder = generateInstructionReminder(ideBrowserSwarm, false);
+  assert.ok(reminder.length < 760, `expected IDE+Browser+Swarm reminder < 760 chars, got ${reminder.length}`);
+  assert.ok(reminder.includes('repo_read_file'));
+  assert.ok(reminder.includes('repo_search_text'));
+  assert.ok(reminder.includes('terminal_run'));
+  assert.ok(reminder.includes('more via tool_lookup'));
+
+  // Combined with WebCodex tools (both with and without RTK).
+  const mixed = [...makeWebCodexTools(), ...ideBrowserSwarm];
+  const mixedNoRtk = generateInstructionReminder(mixed, false);
+  assert.ok(mixedNoRtk.length < 760, `expected mixed reminder without RTK < 760 chars, got ${mixedNoRtk.length}`);
+  const mixedWithRtk = generateInstructionReminder(mixed, true);
+  assert.ok(mixedWithRtk.length < 850, `expected mixed reminder with RTK < 850 chars, got ${mixedWithRtk.length}`);
+  assert.ok(mixedWithRtk.includes('RTK:'));
 });

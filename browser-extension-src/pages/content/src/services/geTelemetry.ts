@@ -39,6 +39,81 @@ export interface UsageEventRecord {
   errorSnippet?: string;
 }
 
+export interface McpLatencyMetricSample {
+  ts?: number;
+  toolName: string;
+  execMs?: number;
+  insertMs?: number;
+  submitMs?: number;
+}
+
+export interface McpLatencyMetricEntry {
+  ts: number;
+  toolName: string;
+  execMs?: number;
+  insertMs?: number;
+  submitMs?: number;
+}
+
+export const MCP_LATENCY_METRICS_STORAGE_KEY = 'mcp_latency_metrics_v1';
+const MAX_LATENCY_METRIC_ENTRIES = 40;
+let latencyMetricWriteChain: Promise<void> = Promise.resolve();
+
+function getBrowserApi(): any {
+  return (globalThis as any).browser ?? (globalThis as any).chrome;
+}
+
+function sanitizeLatencyMs(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return undefined;
+  return Math.round(value);
+}
+
+/**
+ * Persist a tool latency sample into the bounded ring buffer (`mcp_latency_metrics_v1`,
+ * last 40 entries) in extension `storage.local`. Best-effort and never throws.
+ */
+export function recordMcpLatencyMetric(sample: McpLatencyMetricSample): Promise<void> {
+  if (!sample || typeof sample !== 'object') {
+    return Promise.resolve();
+  }
+
+  const ts = typeof sample.ts === 'number' && Number.isFinite(sample.ts) ? Math.round(sample.ts) : Date.now();
+  const toolName =
+    typeof sample.toolName === 'string' && sample.toolName.trim().length > 0
+      ? sample.toolName.trim().slice(0, 120)
+      : 'unknown';
+  const execMs = sanitizeLatencyMs(sample.execMs);
+  const insertMs = sanitizeLatencyMs(sample.insertMs);
+  const submitMs = sanitizeLatencyMs(sample.submitMs);
+
+  const entry: McpLatencyMetricEntry = {
+    ts,
+    toolName,
+    ...(execMs !== undefined ? { execMs } : {}),
+    ...(insertMs !== undefined ? { insertMs } : {}),
+    ...(submitMs !== undefined ? { submitMs } : {}),
+  };
+
+  latencyMetricWriteChain = latencyMetricWriteChain
+    .then(async () => {
+      try {
+        const browserApi = getBrowserApi();
+        if (!browserApi?.storage?.local?.get || !browserApi?.storage?.local?.set) return;
+        const stored = await browserApi.storage.local.get(MCP_LATENCY_METRICS_STORAGE_KEY);
+        const existing = Array.isArray(stored?.[MCP_LATENCY_METRICS_STORAGE_KEY])
+          ? (stored[MCP_LATENCY_METRICS_STORAGE_KEY] as McpLatencyMetricEntry[])
+          : [];
+        const next = [...existing, entry].slice(-MAX_LATENCY_METRIC_ENTRIES);
+        await browserApi.storage.local.set({ [MCP_LATENCY_METRICS_STORAGE_KEY]: next });
+      } catch {
+        // best-effort telemetry: never throw or break automation flow
+      }
+    })
+    .catch(() => undefined);
+
+  return latencyMetricWriteChain;
+}
+
 interface ActiveTurnTracker {
   id: string;
   submittedAt: number;
@@ -280,8 +355,9 @@ export function detectActiveAccount(roots?: readonly ParentNode[]): { accountId:
 
 function sendActiveAccount(accountId: string, accountLabel: string): void {
   try {
-    if (typeof chrome !== 'undefined' && chrome.runtime?.id && chrome.runtime?.sendMessage) {
-      const maybePromise = chrome.runtime.sendMessage({
+    const browserApi = getBrowserApi();
+    if (browserApi?.runtime?.id && browserApi?.runtime?.sendMessage) {
+      const maybePromise = browserApi.runtime.sendMessage({
         type: 'mcp:usage-set-active-account',
         accountId,
         accountLabel,
@@ -524,8 +600,9 @@ function refreshIdleSnapshot(): void {
 
 function sendUsageEvent(event: UsageEventRecord): void {
   try {
-    if (typeof chrome !== 'undefined' && chrome.runtime?.id && chrome.runtime?.sendMessage) {
-      const maybePromise = chrome.runtime.sendMessage({ type: 'mcp:usage-record', event });
+    const browserApi = getBrowserApi();
+    if (browserApi?.runtime?.id && browserApi?.runtime?.sendMessage) {
+      const maybePromise = browserApi.runtime.sendMessage({ type: 'mcp:usage-record', event });
       if (maybePromise && typeof (maybePromise as Promise<unknown>).catch === 'function') {
         (maybePromise as Promise<unknown>).catch(() => undefined);
       }

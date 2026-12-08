@@ -44,13 +44,14 @@ jobs:
       - name: Build standalone ge-hub daemon bundle
         run: npm run build:daemon
 
-      - name: Run Hub, Security, Terminal, Editor Adapter & Daemon tests
+      - name: Run Hub, Security, Terminal, Editor Adapter, Swarm Pool & Daemon tests
         run: >-
           node --experimental-strip-types --test
           src/hubSecurity.test.ts
           src/hubTerminals.test.ts
           src/editorAdapters.test.ts
           src/geHubDaemon.test.ts
+          src/hubSwarmPool.test.ts
           src/mcpHub.test.ts
 
       - name: Verify standalone ge-hub.mjs CLI entrypoint
@@ -130,7 +131,7 @@ jobs:
             console.log("FIREFOX_MV3_OK", m.browser_specific_settings.gecko.id);
           '
 
-      - name: Run 12 browser extension unit test suites
+      - name: Run 14 browser extension unit test suites
         working-directory: browser-extension-src
         run: >-
           pnpm dlx tsx --test
@@ -142,9 +143,11 @@ jobs:
           pages/content/src/stores/customInstructionsCrossContext.test.ts
           chrome-extension/utils/telemetry-core.test.ts
           chrome-extension/manifest.test.ts
+          chrome-extension/src/background/browser-tools/cursorOverlay.test.ts
           pages/content/src/utils/shadowDomTraversal.test.ts
           pages/content/src/render_prescript/src/parser/jsonFunctionParser.test.ts
           pages/content/src/render_prescript/src/provenance/spaNavigation.test.ts
+          pages/content/src/render_prescript/src/renderer/execScheduler.test.ts
           packages/shared/tests/i18n.test.ts
 
       - name: Lint cross-platform installer shell script

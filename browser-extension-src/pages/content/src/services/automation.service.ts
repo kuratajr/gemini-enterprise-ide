@@ -45,10 +45,14 @@ import {
   type AistudioProvenance,
 } from '../render_prescript/src/provenance/aistudioTurnGate';
 import { createLogger } from '@extension/shared/lib/logger';
+import { recordMcpLatencyMetric } from './geTelemetry';
 
 // Store references for accessing state outside React components
 
 const logger = createLogger('AutomationService');
+
+const nowMs = (): number =>
+  typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
 
 let storeRefs: {
   getUserPreferences: (() => Promise<any>) | null;
@@ -137,6 +141,7 @@ export interface AutomationState {
   autoSubmitDelay: number;
   autoExecuteDelay: number;
   autoDiscovery: boolean; // Auto-run discovery meta-tools (get_tool_schema/tool_lookup) even when autoExecute is off
+  automationProfile?: 'turbo' | 'balanced' | 'careful';
 }
 
 /**
@@ -915,6 +920,7 @@ export class AutomationService {
         autoSubmitDelay: preferences.autoSubmitDelay || 0,
         autoExecuteDelay: preferences.autoExecuteDelay || 0,
         autoDiscovery: preferences.autoDiscovery !== false, // Default true when unset
+        automationProfile: preferences.automationProfile || 'turbo',
       };
     } catch (error) {
       logger.error('[AutomationService] Error getting automation state:', error);
@@ -1124,6 +1130,7 @@ export class AutomationService {
     originSessionId: number | null = null,
   ): Promise<boolean> {
     this.activeEffects.set(detail, 'insert');
+    const insertStartedAt = nowMs();
     try {
     const preferences = await storeRefs.getUserPreferences?.();
     const delay = preferences?.autoInsertDelay || 0;
@@ -1195,6 +1202,15 @@ export class AutomationService {
           
           if (success) {
             logger.debug('[AutomationService] File attached successfully via auto insert');
+            try {
+              void recordMcpLatencyMetric({
+                ts: Date.now(),
+                toolName: detail.functionName || 'file_attachment',
+                insertMs: Math.max(0, Math.round(nowMs() - insertStartedAt)),
+              });
+            } catch {
+              // best-effort latency telemetry
+            }
             
             // Optionally insert confirmation text if provided
             if (detail.confirmationText && insertText) {
@@ -1261,6 +1277,15 @@ export class AutomationService {
               this.submitBatchComposerSnapshot = afterWrite;
             }
             logger.debug('[AutomationService] Text inserted successfully via auto insert');
+            try {
+              void recordMcpLatencyMetric({
+                ts: Date.now(),
+                toolName: detail.functionName || 'unknown',
+                insertMs: Math.max(0, Math.round(nowMs() - insertStartedAt)),
+              });
+            } catch {
+              // best-effort latency telemetry
+            }
             return true;
           } else {
             logger.warn('[AutomationService] Text insertion failed');
@@ -1533,7 +1558,7 @@ export class AutomationService {
     }
     this.pendingSubmitTimer = window.setTimeout(() => {
       void this.runCoalescedSubmitCheck(detail, generation);
-    }, 500);
+    }, 150);
   }
 
   private async runCoalescedSubmitCheck(detail: ToolExecutionCompleteDetail, generation: number): Promise<void> {
@@ -1599,7 +1624,7 @@ export class AutomationService {
     const resultCardId = this.findCardIdForCall(detail.callId);
     if (resultCardId) this.submitBatchCardIds.add(resultCardId);
 
-    const baseDelay = 1000 + (autoSubmitDelay || 0) * 1000;
+    const baseDelay = (autoSubmitDelay || 0) <= 0 ? 250 : Math.round(autoSubmitDelay * 1000) + 250;
     this.pendingSubmitTimer = window.setTimeout(() => {
       void this.runCoalescedSubmitCheck(detail, generation);
     }, baseDelay);
@@ -1723,6 +1748,7 @@ export class AutomationService {
       return false;
     }
     this.activeEffects.set(detail, 'submit');
+    const submitStartedAt = nowMs();
     try {
     if (!(await this.isEffectContextValid(detail, 'submit'))) {
       if (generation === this.submitBatchGeneration) {
@@ -1741,8 +1767,8 @@ export class AutomationService {
       return false;
     }
 
-    // The coalesced scheduler already waited 1000ms + autoSubmitDelay before calling this stage.
-    const settleDelayMs = 800;
+    // The coalesced scheduler already waited 250ms (+ autoSubmitDelay if > 0) before calling this stage.
+    const settleDelayMs = (currentPreferences?.autoSubmitDelay || 0) <= 0 ? 120 : 350;
     logger.debug('[AutomationService] Handling auto submit', { settleDelayMs });
 
     try {
@@ -1866,6 +1892,18 @@ export class AutomationService {
 
         if (success) {
           logger.debug('[AutomationService] Form submitted successfully via auto submit');
+          try {
+            const primaryTool =
+              detail.functionName || batchDetails.find(item => item.functionName)?.functionName || 'unknown';
+            const toolName = batchDetails.length > 1 ? `${primaryTool} (+${batchDetails.length - 1})` : primaryTool;
+            void recordMcpLatencyMetric({
+              ts: Date.now(),
+              toolName,
+              submitMs: Math.max(0, Math.round(nowMs() - submitStartedAt)),
+            });
+          } catch {
+            // best-effort latency telemetry
+          }
           if (generation === this.submitBatchGeneration) {
             this.resetCoalescedSubmitState(true);
           }

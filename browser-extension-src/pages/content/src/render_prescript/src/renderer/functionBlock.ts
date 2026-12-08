@@ -54,6 +54,7 @@ import {
   observeGeminiBusinessBlock,
 } from '../provenance/geminiBusinessTurnGate';
 import { ensureRendererStylesInRoot } from './styles';
+import { ToolExecBarrierScheduler } from './execScheduler';
 import {
   isGeminiBusinessHost,
   isInsideGeminiBusinessUserMessage,
@@ -161,12 +162,12 @@ const STREAMING_DEBOUNCE_MS = 16; // ~60fps for smooth updates
 const MAX_AUTO_EXECUTE_ATTEMPTS = 3;
 const CACHE_TTL = 1000; // 1 second cache TTL
 
-// Sequential auto-execution queue. Multiple complete cards (one message with N
-// calls) would otherwise click Run in the same tick and race the insert/submit
-// path. Chaining serializes them; __mcpExecPending lets the automation service
-// hold its coalesced submit until the whole queue drains.
-// ponytail: enqueue order = card completion order = call_id order within a block; DOM order across blocks.
-let execChain: Promise<void> = Promise.resolve();
+// Parallel read / serialized write barrier auto-execution scheduler.
+// Consecutive read-only calls run concurrently (up to 6 in parallel), while
+// mutating/exec calls act as strict barriers that wait for prior calls to
+// settle and run exclusively. __mcpExecPending lets the automation service
+// hold its coalesced submit until the entire scheduler drains.
+const execScheduler = new ToolExecBarrierScheduler(6);
 const scheduledAutoExecBlocks = new Set<string>();
 const scheduledAutoExecTimers = new Map<
   string,
@@ -224,18 +225,41 @@ if (typeof document !== 'undefined' && !(document as any).__mcpCancelAutoExecLis
 
 // Resolve once a card finishes executing (success or error class set by
 // components.ts), or after a hard timeout so one stuck call can't wedge the queue.
-// ponytail: 250ms class poll, MutationObserver if it ever matters
 const waitForSettled = (blockEl: HTMLElement): Promise<void> =>
   new Promise(resolve => {
+    const isSettled = (): boolean =>
+      blockEl.classList.contains('exec-success') || blockEl.classList.contains('exec-error');
+
+    if (isSettled()) {
+      resolve();
+      return;
+    }
+
+    let finished = false;
+    let observer: MutationObserver | null = null;
     const start = Date.now();
+
+    const finish = (): void => {
+      if (finished) return;
+      finished = true;
+      clearInterval(poll);
+      observer?.disconnect();
+      resolve();
+    };
+
+    if (typeof MutationObserver !== 'undefined') {
+      observer = new MutationObserver(() => {
+        if (isSettled()) finish();
+      });
+      observer.observe(blockEl, { attributes: true, attributeFilter: ['class'] });
+    }
+
     const poll = window.setInterval(() => {
       if (
-        blockEl.classList.contains('exec-success') ||
-        blockEl.classList.contains('exec-error') ||
+        isSettled() ||
         Date.now() - start > 35000 // mcp-client tool timeout is 30s; resolve anyway past that
       ) {
-        clearInterval(poll);
-        resolve();
+        finish();
       }
     }, 250);
   });
@@ -364,10 +388,17 @@ export const STATIC_READ_ONLY_TOOLS = new Set<string>([
   'project_diagnostics',
   'swarm_status',
   'swarm_read_board',
+  'swarm_wait',
+  'swarm_cli_status',
+  'swarm_cli_logs',
+  'swarm_cli_wait',
   'browser_list_tabs',
   'browser_read_tab',
   'browser_get_active_tab',
   'browser_screenshot_tab',
+  'browser_snapshot_tab',
+  'browser_wait',
+  'browser_get_selection',
   'list_tools',
   'search_tools',
   'get_tool_details',
@@ -459,7 +490,7 @@ export const isToolReadOnly = (
   return STATIC_READ_ONLY_TOOLS.has(cleanName);
 };
 
-const getToolRiskTier = (
+export const getToolRiskTier = (
   functionName: string,
 ): { tier: 'destructive' | 'exec' | 'write'; label: string } => {
   const match = getRuntimeToolCatalog().find(t => t && t.name === functionName);
@@ -471,12 +502,17 @@ const getToolRiskTier = (
     functionName === 'job_submit' ||
     functionName === 'repo_run_command' ||
     functionName === 'swarm_dispatch_cli' ||
+    functionName === 'swarm_cli_spawn' ||
+    functionName === 'swarm_cli_cancel' ||
     functionName === 'repo_worktree_manage' ||
     functionName === 'terminal_open' ||
     functionName === 'terminal_run' ||
     functionName === 'terminal_send_input'
   ) {
     return { tier: 'exec', label: 'WRITE / EXEC' };
+  }
+  if (functionName === 'swarm_worktree_merge') {
+    return { tier: 'write', label: 'WRITE / EXEC' };
   }
   return { tier: 'write', label: 'WRITE / EXEC' };
 };
@@ -2178,40 +2214,54 @@ const AutoExecutionUtils = {
 
           const executeButton = currentBlock.querySelector<HTMLButtonElement>('.execute-button');
           if (executeButton) {
-            logger.debug(`Auto-execute: Enqueuing function ${functionDetails.functionName}`);
+            const readOnly = isToolReadOnly(functionDetails.functionName);
+            logger.debug(
+              `Auto-execute: Enqueuing function ${functionDetails.functionName} (readOnly=${readOnly})`,
+            );
             const blockToSettle = currentBlock;
             (window as any).__mcpExecPending = ((window as any).__mcpExecPending || 0) + 1;
-            execChain = execChain
-              .then(async () => {
-                try {
-                  let activeBlock: HTMLDivElement | null = blockToSettle;
-                  if (isGeminiHost() && !activeBlock.isConnected) {
-                    activeBlock = AutoExecutionUtils.findReplacementBlock(functionDetails);
-                  }
-                  // Re-check immediately before the queued click: a delayed batch, a settings
-                  // change, Disable All, navigation or a remount may have invalidated it.
-                  if (!activeBlock || !canAutoExecuteNow(activeBlock, functionDetails)) {
-                    logger.debug(`Auto-execute: eligibility changed in queue for block ${blockId}; skipping click`);
-                    releaseGeminiAutomaticInvocation(functionDetails.geminiInvocationId);
-                    return;
-                  }
-                  telemetry('auto_execute');
-                  const queuedButton = activeBlock.querySelector<HTMLButtonElement>('.execute-button');
-                  if (functionDetails.invocationId && queuedButton) {
-                    queuedButton.setAttribute('data-mcp-invocation-id', functionDetails.invocationId);
-                  }
-                  if (functionDetails.geminiInvocationId && queuedButton) {
-                    queuedButton.setAttribute('data-mcp-gemini-invocation-id', functionDetails.geminiInvocationId);
-                  }
+            void execScheduler
+              .enqueue({
+                readOnly,
+                task: async () => {
                   try {
-                    queuedButton?.click();
-                  } finally {
-                    queuedButton?.removeAttribute('data-mcp-gemini-invocation-id');
+                    let activeBlock: HTMLDivElement | null = blockToSettle;
+                    if (isGeminiHost() && !activeBlock.isConnected) {
+                      activeBlock = AutoExecutionUtils.findReplacementBlock(functionDetails);
+                    }
+                    // Re-check immediately before the queued click: a delayed batch, a settings
+                    // change, Disable All, navigation or a remount may have invalidated it.
+                    if (!activeBlock || !canAutoExecuteNow(activeBlock, functionDetails)) {
+                      logger.debug(`Auto-execute: eligibility changed in queue for block ${blockId}; skipping click`);
+                      releaseGeminiAutomaticInvocation(functionDetails.geminiInvocationId);
+                      return;
+                    }
+                    telemetry('auto_execute');
+                    const queuedButton = activeBlock.querySelector<HTMLButtonElement>('.execute-button');
+                    if (!queuedButton) {
+                      logger.debug(`Auto-execute: execute button disappeared in queue for block ${blockId}; skipping`);
+                      releaseGeminiAutomaticInvocation(functionDetails.geminiInvocationId);
+                      return;
+                    }
+                    if (functionDetails.invocationId) {
+                      queuedButton.setAttribute('data-mcp-invocation-id', functionDetails.invocationId);
+                    }
+                    if (functionDetails.geminiInvocationId) {
+                      queuedButton.setAttribute('data-mcp-gemini-invocation-id', functionDetails.geminiInvocationId);
+                    }
+                    try {
+                      queuedButton.click();
+                    } finally {
+                      queuedButton.removeAttribute('data-mcp-gemini-invocation-id');
+                    }
+                    await waitForSettled(activeBlock);
+                  } catch (e) {
+                    logger.error('Auto-execute scheduler error:', e);
                   }
-                  await waitForSettled(activeBlock);
-                } catch (e) {
-                  logger.error('Auto-execute chain error:', e);
-                }
+                },
+              })
+              .catch(e => {
+                logger.error('Auto-execute scheduler rejection:', e);
               })
               .finally(() => {
                 (window as any).__mcpExecPending = Math.max(0, ((window as any).__mcpExecPending || 1) - 1);
@@ -2234,7 +2284,7 @@ const AutoExecutionUtils = {
             executionTracker.cleanupBlock(blockId);
           }
         },
-        autoExecuteDelay + 500, // Add base delay to the configured delay
+        autoExecuteDelay === 0 ? 80 : autoExecuteDelay + 80, // Base delay (80ms in Turbo 0s mode)
       );
     };
 

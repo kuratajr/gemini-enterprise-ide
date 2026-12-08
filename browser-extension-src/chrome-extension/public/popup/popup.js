@@ -1,12 +1,13 @@
 'use strict';
 
 (function initPopup() {
-  const extApi =
+  const api =
     typeof globalThis.browser !== 'undefined' && globalThis.browser?.runtime
       ? globalThis.browser
       : globalThis.chrome;
+  const extApi = api;
   const usesPromiseApi =
-    typeof globalThis.browser !== 'undefined' && globalThis.browser?.runtime === extApi?.runtime;
+    typeof globalThis.browser !== 'undefined' && globalThis.browser?.runtime === api?.runtime;
 
   function callExtApi(fn, ...args) {
     return new Promise((resolve, reject) => {
@@ -61,6 +62,12 @@
   const STORAGE_KEY_AUTO_LAUNCH_VSCODE = 'mcp_auto_launch_vscode';
   const STORAGE_KEY_USAGE = 'mcp_ge_usage_v1';
   const STORAGE_KEY_DASHBOARD_TAB = 'mcp_dashboard_initial_tab';
+  const STORAGE_KEY_AUTOMATION_PROFILE = 'mcp_automation_profile';
+  const STORAGE_KEY_AI_CURSOR_MODE = 'mcp_ai_cursor_mode';
+  const STORAGE_KEY_SWARM_STATE = 'mcp_ge_swarm_v1';
+
+  const SPEED_ORDER = ['turbo', 'balanced', 'careful'];
+  const CURSOR_ORDER = ['fast', 'normal', 'off'];
 
   const els = {
     versionLabel: document.getElementById('version-label'),
@@ -71,6 +78,12 @@
     toggleSidebarBtn: document.getElementById('toggle-sidebar-btn'),
     openDashboardBtn: document.getElementById('open-dashboard-btn'),
     dashboardUsageBadge: document.getElementById('dashboard-usage-badge'),
+    popupSpeedPill: document.getElementById('popup-speed-pill'),
+    popupSpeedText: document.getElementById('popup-speed-text'),
+    popupCursorPill: document.getElementById('popup-cursor-pill'),
+    popupCursorText: document.getElementById('popup-cursor-text'),
+    popupSwarmPill: document.getElementById('popup-swarm-pill'),
+    popupSwarmCount: document.getElementById('popup-swarm-count'),
     ctaIconOpen: document.getElementById('cta-icon-open'),
     ctaIconCollapse: document.getElementById('cta-icon-collapse'),
     ctaLabel: document.getElementById('cta-label'),
@@ -110,6 +123,10 @@
     arch: null,
     activeEditor: null,
     browserFamily: null,
+    automationProfile: 'turbo',
+    aiCursorMode: 'fast',
+    swarmBrowserActive: 0,
+    swarmCliActive: 0,
   };
 
   /** @type {number | null} */
@@ -122,6 +139,16 @@
 
   function normalizeDisplayMode(value) {
     return value === 'always' ? 'always' : 'on-click';
+  }
+
+  function normalizeAutomationProfile(value) {
+    const raw = typeof value === 'string' ? value.trim().toLowerCase() : '';
+    return SPEED_ORDER.includes(raw) ? raw : 'turbo';
+  }
+
+  function normalizeAiCursorMode(value) {
+    const raw = typeof value === 'string' ? value.trim().toLowerCase() : '';
+    return CURSOR_ORDER.includes(raw) ? raw : 'fast';
   }
 
   function formatPlatformShort(platform) {
@@ -198,19 +225,23 @@
 
   async function readStoredPreferences() {
     try {
-      if (!extApi?.storage?.local?.get) {
+      if (!api?.storage?.local?.get) {
         return {
           displayMode: 'on-click',
           autoLaunchVsCode: false,
           accountLabel: 'Account hiện tại',
           turns5h: 0,
           todayTurns: 0,
+          automationProfile: 'turbo',
+          aiCursorMode: 'fast',
         };
       }
-      const data = await callExtApi(extApi.storage.local.get.bind(extApi.storage.local), [
+      const data = await callExtApi(api.storage.local.get.bind(api.storage.local), [
         STORAGE_KEY_DISPLAY_MODE,
         STORAGE_KEY_AUTO_LAUNCH_VSCODE,
         STORAGE_KEY_USAGE,
+        STORAGE_KEY_AUTOMATION_PROFILE,
+        STORAGE_KEY_AI_CURSOR_MODE,
       ]);
       const usageSummary = summarizeUsageStore(data?.[STORAGE_KEY_USAGE]);
       return {
@@ -219,6 +250,8 @@
         accountLabel: usageSummary.accountLabel,
         turns5h: usageSummary.turns5h,
         todayTurns: usageSummary.todayTurns,
+        automationProfile: normalizeAutomationProfile(data?.[STORAGE_KEY_AUTOMATION_PROFILE]),
+        aiCursorMode: normalizeAiCursorMode(data?.[STORAGE_KEY_AI_CURSOR_MODE]),
       };
     } catch {
       return {
@@ -227,7 +260,45 @@
         accountLabel: 'Account hiện tại',
         turns5h: 0,
         todayTurns: 0,
+        automationProfile: 'turbo',
+        aiCursorMode: 'fast',
       };
+    }
+  }
+
+  async function saveLocalPreference(key, value) {
+    try {
+      if (!api?.storage?.local?.set) return;
+      await callExtApi(api.storage.local.set.bind(api.storage.local), { [key]: value });
+    } catch {
+      // Ignore storage errors if context is unavailable.
+    }
+  }
+
+  async function loadSwarmActiveCounts() {
+    const [tabOutcome, cliOutcome] = await Promise.allSettled([
+      (async () => {
+        let res = await sendRuntimeMessage({ type: 'mcp:get-swarm-dashboard-state' });
+        if (!res || !res.ok) {
+          const fallback = await sendRuntimeMessage({ type: 'mcp:swarm-get-state' });
+          if (fallback && fallback.ok) res = fallback;
+        }
+        return res;
+      })(),
+      sendRuntimeMessage({ type: 'mcp:swarm-hub-agents' }),
+    ]);
+
+    const tabRes = tabOutcome.status === 'fulfilled' ? tabOutcome.value : null;
+    const cliRes = cliOutcome.status === 'fulfilled' ? cliOutcome.value : null;
+    const cliData = cliRes && cliRes.data && typeof cliRes.data === 'object' ? cliRes.data : cliRes;
+
+    state.swarmBrowserActive = tabRes && tabRes.ok ? Math.max(0, Number(tabRes.activeCount) || 0) : 0;
+    if (cliRes && cliRes.ok && cliData) {
+      const running = Number(cliData.running) || 0;
+      const queued = Number(cliData.queued) || 0;
+      state.swarmCliActive = Math.max(0, running + queued);
+    } else {
+      state.swarmCliActive = 0;
     }
   }
 
@@ -444,15 +515,45 @@
     if (els.dashboardUsageBadge) {
       els.dashboardUsageBadge.textContent = `${state.accountLabel} \u00b7 5h: ${state.turns5h} \u00b7 Hôm nay: ${state.todayTurns}`;
     }
+
+    // v0.7.0 Quick Pills: Speed Preset, AI Cursor, Live Swarm Agents count
+    if (els.popupSpeedPill && els.popupSpeedText) {
+      const labelMap = { turbo: 'Turbo', balanced: 'Balanced', careful: 'Careful' };
+      const label = labelMap[state.automationProfile] || 'Turbo';
+      els.popupSpeedText.textContent = `Speed: ${label}`;
+      els.popupSpeedPill.classList.toggle('is-done', state.automationProfile === 'turbo');
+      els.popupSpeedPill.title = `MCP Automation Speed: ${label} (bấm để chuyển Turbo → Balanced → Careful)`;
+    }
+
+    if (els.popupCursorPill && els.popupCursorText) {
+      const labelMap = { fast: 'Fast', normal: 'Normal', off: 'Off' };
+      const label = labelMap[state.aiCursorMode] || 'Fast';
+      els.popupCursorText.textContent = `Cursor: ${label}`;
+      els.popupCursorPill.classList.toggle('is-done', state.aiCursorMode !== 'off');
+      els.popupCursorPill.title = `AI Visual Cursor: ${label} (bấm để chuyển Fast → Normal → Off)`;
+    }
+
+    if (els.popupSwarmPill && els.popupSwarmCount) {
+      const browserCount = state.swarmBrowserActive || 0;
+      const cliCount = state.swarmCliActive || 0;
+      const total = browserCount + cliCount;
+      els.popupSwarmPill.classList.remove('status-connected', 'status-standby');
+      els.popupSwarmPill.classList.add(total > 0 ? 'status-connected' : 'status-standby');
+      els.popupSwarmCount.textContent =
+        total > 0 ? `Swarm: ${total} (${browserCount}T\u00b7${cliCount}C)` : 'Swarm: 0';
+      els.popupSwarmPill.title = `Active Swarm Agents: ${total} (${browserCount} GE Tabs + ${cliCount} Hub CLI) — Bấm để mở Swarm Console`;
+    }
   }
 
   async function refreshState() {
-    const [prefs] = await Promise.all([readStoredPreferences(), loadHubRuntimeInfo()]);
+    const [prefs] = await Promise.all([readStoredPreferences(), loadHubRuntimeInfo(), loadSwarmActiveCounts()]);
     state.displayMode = prefs.displayMode;
     state.autoLaunchVsCode = prefs.autoLaunchVsCode;
     state.accountLabel = prefs.accountLabel;
     state.turns5h = prefs.turns5h;
     state.todayTurns = prefs.todayTurns;
+    state.automationProfile = prefs.automationProfile;
+    state.aiCursorMode = prefs.aiCursorMode;
 
     activeTabId = await queryActiveTabId();
     const response = await sendToActiveTab({ type: 'mcp:popup-get-state' });
@@ -463,7 +564,25 @@
     state.accountLabel = prefs.accountLabel;
     state.turns5h = prefs.turns5h;
     state.todayTurns = prefs.todayTurns;
+    state.automationProfile = prefs.automationProfile;
+    state.aiCursorMode = prefs.aiCursorMode;
     render();
+  }
+
+  async function handleCycleSpeedPreset() {
+    const idx = SPEED_ORDER.indexOf(state.automationProfile);
+    const next = SPEED_ORDER[(idx + 1) % SPEED_ORDER.length];
+    state.automationProfile = next;
+    render();
+    await saveLocalPreference(STORAGE_KEY_AUTOMATION_PROFILE, next);
+  }
+
+  async function handleCycleAiCursor() {
+    const idx = CURSOR_ORDER.indexOf(state.aiCursorMode);
+    const next = CURSOR_ORDER[(idx + 1) % CURSOR_ORDER.length];
+    state.aiCursorMode = next;
+    render();
+    await saveLocalPreference(STORAGE_KEY_AI_CURSOR_MODE, next);
   }
 
   async function handleToggleSidebar() {
@@ -623,6 +742,9 @@
   // Wire listeners (zero inline handlers for strict MV3 CSP)
   els.toggleSidebarBtn?.addEventListener('click', handleToggleSidebar);
   els.openDashboardBtn?.addEventListener('click', () => void handleOpenDashboard());
+  els.popupSpeedPill?.addEventListener('click', () => void handleCycleSpeedPreset());
+  els.popupCursorPill?.addEventListener('click', () => void handleCycleAiCursor());
+  els.popupSwarmPill?.addEventListener('click', () => void handleOpenDashboard('swarm'));
   els.modeOnClickBtn?.addEventListener('click', () => handleSetDisplayMode('on-click'));
   els.modeAlwaysBtn?.addEventListener('click', () => handleSetDisplayMode('always'));
   els.openVsCodeLink?.addEventListener('click', handleOpenVsCodeClick);
@@ -631,7 +753,7 @@
   els.openOptionsBtn?.addEventListener('click', handleOpenOptions);
 
   try {
-    extApi?.storage?.onChanged?.addListener((changes, areaName) => {
+    api?.storage?.onChanged?.addListener((changes, areaName) => {
       if (areaName !== 'local') return;
       let changed = false;
       if (changes[STORAGE_KEY_DISPLAY_MODE]) {
@@ -642,12 +764,23 @@
         state.autoLaunchVsCode = Boolean(changes[STORAGE_KEY_AUTO_LAUNCH_VSCODE].newValue);
         changed = true;
       }
+      if (changes[STORAGE_KEY_AUTOMATION_PROFILE]) {
+        state.automationProfile = normalizeAutomationProfile(changes[STORAGE_KEY_AUTOMATION_PROFILE].newValue);
+        changed = true;
+      }
+      if (changes[STORAGE_KEY_AI_CURSOR_MODE]) {
+        state.aiCursorMode = normalizeAiCursorMode(changes[STORAGE_KEY_AI_CURSOR_MODE].newValue);
+        changed = true;
+      }
       if (changes[STORAGE_KEY_USAGE]) {
         const usageSummary = summarizeUsageStore(changes[STORAGE_KEY_USAGE].newValue);
         state.accountLabel = usageSummary.accountLabel;
         state.turns5h = usageSummary.turns5h;
         state.todayTurns = usageSummary.todayTurns;
         changed = true;
+      }
+      if (changes[STORAGE_KEY_SWARM_STATE]) {
+        void loadSwarmActiveCounts().then(render);
       }
       if (changed) {
         render();

@@ -85,6 +85,39 @@
         </button>
       </section>
 
+      <section class="glass-card orb-card" aria-labelledby="quick-pills-heading">
+        <div class="card-header">
+          <span id="quick-pills-heading" class="card-label">Speed · AI Cursor · Swarm</span>
+          <button
+            id="popup-swarm-pill"
+            type="button"
+            class="status-badge status-standby"
+            title="Số lượng Swarm Agents đang chạy (GE Tabs + CLI Pool). Bấm để mở Swarm Console"
+          >
+            <span class="status-dot" aria-hidden="true"></span>
+            <span id="popup-swarm-count" class="status-text">Swarm: 0</span>
+          </button>
+        </div>
+        <div class="orb-row">
+          <button
+            id="popup-speed-pill"
+            type="button"
+            class="orb-reset-btn is-done"
+            title="Chuyển nhanh Speed Preset: Turbo → Balanced → Careful"
+          >
+            <span id="popup-speed-text">Speed: Turbo</span>
+          </button>
+          <button
+            id="popup-cursor-pill"
+            type="button"
+            class="orb-reset-btn is-done"
+            title="Chuyển nhanh AI Cursor: Fast → Normal → Off"
+          >
+            <span id="popup-cursor-text">Cursor: Fast</span>
+          </button>
+        </div>
+      </section>
+
       <section class="glass-card" aria-labelledby="display-mode-heading">
         <div class="card-header">
           <span id="display-mode-heading" class="card-label">Chế độ mặc định</span>

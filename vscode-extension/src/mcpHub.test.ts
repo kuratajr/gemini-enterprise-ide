@@ -323,11 +323,11 @@ test('SSE MCP Hub serves /health, /sse -> /message, all 10 tools, Bearer bridge,
     assert.equal(healthRes.status, 200);
     const healthJson = (await healthRes.json()) as Record<string, unknown>;
     assert.equal(healthJson.ok, true);
-    assert.equal(healthJson.version, '0.6.0');
+    assert.equal(healthJson.version, '0.7.0');
     assert.equal(healthJson.role, 'leader');
-    assert.equal(healthJson.builtInTools, 33);
+    assert.equal(healthJson.builtInTools, 39);
     assert.equal(healthJson.aggregatedTools, 0);
-    assert.equal(healthJson.tools, 33);
+    assert.equal(healthJson.tools, 39);
     assert.equal(healthJson.platform, process.platform);
     assert.equal(healthJson.arch, process.arch);
     assert.equal(healthJson.hostMode, 'vscode');
@@ -338,6 +338,7 @@ test('SSE MCP Hub serves /health, /sse -> /message, all 10 tools, Bearer bridge,
     assert.ok(healthJson.security && typeof healthJson.security === 'object');
     assert.ok(healthJson.jobs && typeof healthJson.jobs === 'object');
     assert.ok(healthJson.terminals && typeof healthJson.terminals === 'object');
+    assert.ok(healthJson.swarmAgents && typeof healthJson.swarmAgents === 'object');
     assert.deepEqual(healthJson.extraServers, []);
 
     // Unknown sessionId returns 404
@@ -365,7 +366,7 @@ test('SSE MCP Hub serves /health, /sse -> /message, all 10 tools, Bearer bridge,
     const resourcesRes = await client.request('resources/list');
     assert.deepEqual(resourcesRes.resources, []);
 
-    // 3. tools/list -> all 33 built-in tools with MCP annotations
+    // 3. tools/list -> all 39 built-in tools with MCP annotations
     const listRes = await client.request('tools/list');
     const listedTools = listRes.tools as Array<{
       name: string;
@@ -393,7 +394,13 @@ test('SSE MCP Hub serves /health, /sse -> /message, all 10 tools, Bearer bridge,
       'repo_undo_edit',
       'repo_worktree_manage',
       'repo_write_file',
+      'swarm_cli_cancel',
+      'swarm_cli_logs',
+      'swarm_cli_spawn',
+      'swarm_cli_status',
+      'swarm_cli_wait',
       'swarm_dispatch_cli',
+      'swarm_worktree_merge',
       'terminal_close',
       'terminal_list',
       'terminal_open',
@@ -581,7 +588,7 @@ test('multi-window leader election: hub2 starts standby and promotes when hub1 s
     assert.equal(health.ok, true);
     assert.equal(health.role, 'leader');
     assert.equal(health.port, port);
-    assert.equal(health.tools, 33);
+    assert.equal(health.tools, 39);
 
     const localhostHealthRes = await fetch(`http://localhost:${port}/health`);
     assert.equal(localhostHealthRes.status, 200);
@@ -589,7 +596,7 @@ test('multi-window leader election: hub2 starts standby and promotes when hub1 s
     assert.equal(localhostHealth.ok, true);
     assert.equal(localhostHealth.role, 'leader');
     assert.equal(localhostHealth.port, port);
-    assert.equal(localhostHealth.tools, 33);
+    assert.equal(localhostHealth.tools, 39);
   } finally {
     await hub1.stop();
     if (hub2) await hub2.stop();
@@ -619,10 +626,10 @@ test('dual-stack loopback: /health and /sse work on 127.0.0.1, localhost, and [:
       assert.equal(res.status, 200, `GET ${url} should return 200`);
       const body = (await res.json()) as { ok: boolean; version: string; role: string; port: number; tools: number };
       assert.equal(body.ok, true);
-      assert.equal(body.version, '0.6.0');
+      assert.equal(body.version, '0.7.0');
       assert.equal(body.role, 'leader');
       assert.equal(body.port, port);
-      assert.equal(body.tools, 33);
+      assert.equal(body.tools, 39);
     };
 
     await checkHealth(`http://127.0.0.1:${port}/health`);
@@ -640,7 +647,7 @@ test('dual-stack loopback: /health and /sse work on 127.0.0.1, localhost, and [:
       clientInfo: { name: 'dual-stack-localhost-client', version: '1.0.0' },
     });
     assert.equal((localhostInit.serverInfo as { name: string; version: string }).name, 'gemini-enterprise-ide');
-    assert.equal((localhostInit.serverInfo as { name: string; version: string }).version, '0.6.0');
+    assert.equal((localhostInit.serverInfo as { name: string; version: string }).version, '0.7.0');
     localhostClient.close();
     localhostClient = null;
 
@@ -653,7 +660,7 @@ test('dual-stack loopback: /health and /sse work on 127.0.0.1, localhost, and [:
         clientInfo: { name: 'dual-stack-ipv6-client', version: '1.0.0' },
       });
       assert.equal((ipv6Init.serverInfo as { name: string; version: string }).name, 'gemini-enterprise-ide');
-      assert.equal((ipv6Init.serverInfo as { name: string; version: string }).version, '0.6.0');
+      assert.equal((ipv6Init.serverInfo as { name: string; version: string }).version, '0.7.0');
       ipv6Client.close();
       ipv6Client = null;
     }
@@ -843,10 +850,10 @@ test('McpAggregator connects local stdio mock server, namespaces mock.ping, isol
       extraServers: Array<{ name: string; transport: string; status: string; toolCount: number; lastError: string | null }>;
     };
     assert.equal(health.ok, true);
-    assert.equal(health.version, '0.6.0');
-    assert.equal(health.builtInTools, 33);
+    assert.equal(health.version, '0.7.0');
+    assert.equal(health.builtInTools, 39);
     assert.equal(health.aggregatedTools, 1);
-    assert.equal(health.tools, 34);
+    assert.equal(health.tools, 40);
 
     const mockStatus = health.extraServers.find(s => s.name === 'mock');
     assert.ok(mockStatus);
@@ -1268,7 +1275,7 @@ test('v0.4.0 Streamable HTTP POST /mcp & DELETE /mcp E2E (SDK Client + batch + S
 
     assert.ok(sdkTransport.sessionId, 'StreamableHTTPClientTransport should receive Mcp-Session-Id');
     const listed = await sdkClient.listTools();
-    assert.equal(listed.tools.length, 33);
+    assert.equal(listed.tools.length, 39);
     const statTool = listed.tools.find(t => t.name === 'repo_stat');
     assert.equal(statTool?.annotations?.readOnlyHint, true);
 
@@ -1437,11 +1444,11 @@ test('v0.4.0 5-Layer HTTP Security: Host guard, Origin CSRF 403, /v1/pair, Beare
     };
     assert.equal(pairJson.ok, true);
     assert.match(pairJson.token, /^[0-9a-f]{64}$/);
-    assert.equal(pairJson.version, '0.6.0');
+    assert.equal(pairJson.version, '0.7.0');
     assert.equal(pairJson.port, st.port);
     assert.equal(pairJson.authRequired, true);
 
-    // 5. Authenticated GET /v1/bridge/info returns 33 tools with readOnly/destructive/annotations + security counters
+    // 5. Authenticated GET /v1/bridge/info returns 39 tools with readOnly/destructive/annotations + security counters
     const infoRes = await fetch(`${base}/v1/bridge/info`, {
       headers: { Origin: extOrigin, Authorization: `Bearer ${pairJson.token}` },
     });
@@ -1459,13 +1466,13 @@ test('v0.4.0 5-Layer HTTP Security: Host guard, Origin CSRF 403, /v1/pair, Beare
       security: { blockedOrigins: number; blockedAuth: number };
     };
     assert.equal(infoJson.ok, true);
-    assert.equal(infoJson.version, '0.6.0');
+    assert.equal(infoJson.version, '0.7.0');
     assert.equal(infoJson.platform, process.platform);
     assert.equal(infoJson.arch, process.arch);
     assert.equal(infoJson.hostMode, 'vscode');
     assert.equal(infoJson.activeEditor, 'vscode');
-    assert.equal(infoJson.builtInTools, 33);
-    assert.equal(infoJson.toolCount, 33);
+    assert.equal(infoJson.builtInTools, 39);
+    assert.equal(infoJson.toolCount, 39);
     const readTool = infoJson.tools.find(t => t.name === 'repo_read_file');
     const delTool = infoJson.tools.find(t => t.name === 'repo_delete');
     assert.equal(readTool?.readOnly, true);
@@ -2516,24 +2523,24 @@ test('v0.6.0 daemon hostMode, shared config.json hot-reload, project_diagnostics
   try {
     const status = await hub.start();
     assert.equal(status.role, 'leader');
-    assert.equal(status.version, '0.6.0');
+    assert.equal(status.version, '0.7.0');
     assert.equal(status.hostMode, 'daemon');
     assert.equal(status.platform, process.platform);
     assert.equal(status.arch, process.arch);
 
-    // 1. GET /health & GET /v1/bridge/info expose v0.6.0 daemon metadata
+    // 1. GET /health & GET /v1/bridge/info expose v0.7.0 daemon metadata
     const health = (await (await fetch(`http://127.0.0.1:${status.port}/health`)).json()) as Record<string, unknown>;
-    assert.equal(health.version, '0.6.0');
-    assert.equal(health.builtInTools, 33);
+    assert.equal(health.version, '0.7.0');
+    assert.equal(health.builtInTools, 39);
     assert.equal(health.platform, process.platform);
     assert.equal(health.arch, process.arch);
     assert.equal(health.hostMode, 'daemon');
     assert.equal(health.activeEditor, 'nvim');
 
     const info = (await (await fetch(`http://127.0.0.1:${status.port}/v1/bridge/info`)).json()) as Record<string, unknown>;
-    assert.equal(info.version, '0.6.0');
-    assert.equal(info.builtInTools, 33);
-    assert.equal(info.toolCount, 33);
+    assert.equal(info.version, '0.7.0');
+    assert.equal(info.builtInTools, 39);
+    assert.equal(info.toolCount, 39);
     assert.equal(info.platform, process.platform);
     assert.equal(info.arch, process.arch);
     assert.equal(info.hostMode, 'daemon');
@@ -2642,6 +2649,331 @@ test('v0.6.0 daemon hostMode, shared config.json hot-reload, project_diagnostics
     const tmuxCloseRes = await callMcpTool(status.port, 'terminal_close', { terminalId: 'tmux-%0' });
     assert.equal(tmuxCloseRes.isError, true);
     assert.match(tmuxCloseRes.content[0].text, /Cannot close external tmux pane/);
+  } finally {
+    await hub.stop();
+    fs.rmSync(baseDir, { recursive: true, force: true });
+  }
+});
+
+test('v0.7.0 HubSwarmAgentPool: swarm_cli_status/spawn/wait/logs/cancel & auth-guarded /swarm/agents REST over Streamable HTTP', async () => {
+  const baseDir = makeTempDir('mcp-swarm-v070-');
+  const wsDir = path.join(baseDir, 'ws');
+  const outsideDir = path.join(baseDir, 'outside');
+  const stateDir = path.join(baseDir, 'state');
+  fs.mkdirSync(wsDir, { recursive: true });
+  fs.mkdirSync(outsideDir, { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+  const realWsDir = fs.realpathSync(wsDir);
+  const realOutsideDir = fs.realpathSync(outsideDir);
+
+  // Initialize git repo in realWsDir so worktree: true review/merge can be exercised end-to-end
+  childProcess.execFileSync('git', ['init'], { cwd: realWsDir, stdio: 'ignore' });
+  childProcess.execFileSync('git', ['config', 'user.email', 'test@example.local'], { cwd: realWsDir, stdio: 'ignore' });
+  childProcess.execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: realWsDir, stdio: 'ignore' });
+  fs.writeFileSync(path.join(realWsDir, 'base.txt'), 'base-v070\n', 'utf8');
+  childProcess.execFileSync('git', ['add', 'base.txt'], { cwd: realWsDir, stdio: 'ignore' });
+  childProcess.execFileSync('git', ['commit', '-m', 'init base'], { cwd: realWsDir, stdio: 'ignore' });
+
+  let cliEnabled = false;
+  let maxWorkers = 4;
+
+  // Deterministic cross-OS mock CLI engine resolver (zero external CLI dependency in CI)
+  const mockResolveCli = (engine: 'claude' | 'codex' | 'gemini' | 'agy', prompt: string, model?: string) => {
+    if (prompt === 'SLEEP_FOREVER') {
+      return {
+        command: process.execPath,
+        args: ['-e', 'console.log("sleeping-worker"); setInterval(() => {}, 1000);'],
+      };
+    }
+    if (prompt === 'WRITE_WT_FILE') {
+      return {
+        command: process.execPath,
+        args: [
+          '-e',
+          'const fs = require("node:fs"); fs.writeFileSync("wt-feature.txt", "from-worktree-v070\\n", "utf8"); console.log("wrote-wt-feature");',
+        ],
+      };
+    }
+    const script = [
+      `console.log(${JSON.stringify(`engine=${engine} model=${model ?? 'default'} prompt=${prompt}`)});`,
+      'console.log("secret=" + "ghp_" + "1234567890abcdefghij1234567890abcdef");',
+      'console.log("line-done");',
+    ].join('\n');
+    return { command: process.execPath, args: ['-e', script] };
+  };
+
+  const hub = new McpHubLeader({
+    port: 0,
+    registryPath: path.join(baseDir, 'empty-registry.json'),
+    securityStateDir: stateDir,
+    persistSecurityState: true,
+    requireBearerAuth: true,
+    getAutoScanRoots: () => [realWsDir],
+    isCliWorkersEnabled: () => cliEnabled,
+    getMaxCliSwarmWorkers: () => maxWorkers,
+    swarmResolveCliCommand: mockResolveCli,
+    retryIntervalMs: 100,
+  });
+
+  const extOrigin = 'chrome-extension://v070swarmtest12345678';
+
+  const callMcp = async (port: number, token: string, name: string, args: Record<string, unknown>) => {
+    const res = await fetch(`http://127.0.0.1:${port}/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: Math.floor(Math.random() * 100000),
+        method: 'tools/call',
+        params: { name, arguments: args },
+      }),
+    });
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as {
+      result?: { isError?: boolean; content: Array<{ text: string }> };
+    };
+    assert.ok(body.result, `Expected JSON-RPC result for ${name}`);
+    return body.result!;
+  };
+
+  try {
+    const st = await hub.start();
+    assert.equal(st.role, 'leader');
+    assert.equal(st.version, '0.7.0');
+    const base = `http://127.0.0.1:${st.port}`;
+
+    // 1. Pair to obtain Bearer token & verify unauthenticated REST /swarm/agents is blocked (401)
+    const unauthAgents = await fetch(`${base}/swarm/agents`);
+    assert.equal(unauthAgents.status, 401);
+
+    const pairRes = await fetch(`${base}/v1/pair`, { headers: { Origin: extOrigin } });
+    assert.equal(pairRes.status, 200);
+    const pairJson = (await pairRes.json()) as { ok: boolean; token: string; version: string };
+    assert.equal(pairJson.ok, true);
+    assert.equal(pairJson.version, '0.7.0');
+    const authHeaders = { Authorization: `Bearer ${pairJson.token}` };
+
+    // 2. GET /health includes swarmAgents summary
+    const healthJson = (await (await fetch(`${base}/health`)).json()) as {
+      version: string;
+      builtInTools: number;
+      swarmAgents: { maxConcurrent: number; queued: number; running: number; completed: number; total: number };
+    };
+    assert.equal(healthJson.version, '0.7.0');
+    assert.equal(healthJson.builtInTools, 39);
+    assert.equal(healthJson.swarmAgents.maxConcurrent, 4);
+    assert.equal(healthJson.swarmAgents.total, 0);
+
+    // 3. swarm_cli_status via POST /mcp returns pool summary + installedEngines
+    const statusCall = await callMcp(st.port, pairJson.token, 'swarm_cli_status', { limit: 10 });
+    assert.ok(!statusCall.isError, statusCall.content[0].text);
+    const statusData = JSON.parse(statusCall.content[0].text) as {
+      ok: boolean;
+      cliWorkersEnabled: boolean;
+      maxConcurrent: number;
+      total: number;
+      installedEngines: Array<{ engine: string; installed: boolean; path: string | null }>;
+    };
+    assert.equal(statusData.ok, true);
+    assert.equal(statusData.cliWorkersEnabled, false);
+    assert.equal(statusData.maxConcurrent, 4);
+    assert.deepEqual(
+      statusData.installedEngines.map(e => e.engine).sort(),
+      ['agy', 'claude', 'codex', 'gemini'],
+    );
+
+    // 4. Disabled by default: both MCP swarm_cli_spawn and REST POST /swarm/agents/spawn reject cleanly
+    const disabledSpawn = await callMcp(st.port, pairJson.token, 'swarm_cli_spawn', {
+      workers: [{ name: 'w1', engine: 'claude', prompt: 'hello' }],
+    });
+    assert.equal(disabledSpawn.isError, true);
+    assert.match(disabledSpawn.content[0].text, /geminiIde\.enableCliWorkers/);
+
+    const disabledRest = await fetch(`${base}/swarm/agents/spawn`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workers: [{ name: 'w1', engine: 'gemini', prompt: 'hello' }] }),
+    });
+    assert.equal(disabledRest.status, 403);
+
+    // 5. Enable CLI workers -> path jail still blocks outside cwd
+    cliEnabled = true;
+    const jailedSpawn = await callMcp(st.port, pairJson.token, 'swarm_cli_spawn', {
+      workers: [{ name: 'escape', engine: 'gemini', prompt: 'hi', cwd: realOutsideDir }],
+    });
+    assert.equal(jailedSpawn.isError, true);
+
+    // 6. Spawn 2 parallel CLI workers via MCP swarm_cli_spawn -> wait -> logs -> REST GET /swarm/agents
+    const spawnCall = await callMcp(st.port, pairJson.token, 'swarm_cli_spawn', {
+      workers: [
+        { name: 'alpha', role: 'coder', engine: 'claude', model: 'sonnet', prompt: 'task-alpha', cwd: realWsDir },
+        { name: 'beta', role: 'reviewer', engine: 'gemini', prompt: 'task-beta', cwd: realWsDir },
+      ],
+    });
+    assert.ok(!spawnCall.isError, spawnCall.content[0].text);
+    const spawnJson = JSON.parse(spawnCall.content[0].text) as {
+      ok: boolean;
+      spawnedCount: number;
+      runs: Array<{ runId: string; name: string; engine: string; status: string }>;
+    };
+    assert.equal(spawnJson.ok, true);
+    assert.equal(spawnJson.spawnedCount, 2);
+    const runIds = spawnJson.runs.map(r => r.runId);
+    assert.equal(runIds.length, 2);
+
+    const waitCall = await callMcp(st.port, pairJson.token, 'swarm_cli_wait', {
+      runIds,
+      waitFor: 'all',
+      timeoutSec: 15,
+    });
+    assert.ok(!waitCall.isError, waitCall.content[0].text);
+    const waitJson = JSON.parse(waitCall.content[0].text) as {
+      ok: boolean;
+      settled: boolean;
+      completedCount: number;
+      activeCount: number;
+      runs: Array<{ runId: string; status: string; exitCode: number | null }>;
+    };
+    assert.equal(waitJson.ok, true);
+    assert.equal(waitJson.settled, true);
+    assert.equal(waitJson.activeCount, 0);
+    assert.equal(waitJson.completedCount, 2);
+    for (const r of waitJson.runs) {
+      assert.equal(r.status, 'succeeded');
+      assert.equal(r.exitCode, 0);
+    }
+
+    // Read logs via MCP swarm_cli_logs -> verify output and secret redaction
+    const logsCall = await callMcp(st.port, pairJson.token, 'swarm_cli_logs', {
+      runId: runIds[0],
+      lastLines: 50,
+    });
+    assert.ok(!logsCall.isError, logsCall.content[0].text);
+    const logsJson = JSON.parse(logsCall.content[0].text) as {
+      ok: boolean;
+      runId: string;
+      status: string;
+      output: string;
+      nextOffset: number;
+    };
+    assert.equal(logsJson.ok, true);
+    assert.equal(logsJson.runId, runIds[0]);
+    assert.match(logsJson.output, /engine=claude model=sonnet prompt=task-alpha/);
+    assert.match(logsJson.output, /line-done/);
+    assert.ok(!logsJson.output.includes('ghp_' + '1234567890abcdefghij1234567890abcdef'), 'Expected secret token to be redacted');
+
+    // Verify REST GET /swarm/agents and GET /swarm/agents/:id/logs
+    const restAgentsRes = await fetch(`${base}/swarm/agents`, { headers: authHeaders });
+    assert.equal(restAgentsRes.status, 200);
+    const restAgents = (await restAgentsRes.json()) as {
+      ok: boolean;
+      total: number;
+      completed: number;
+      runs: Array<{ runId: string; engine: string }>;
+      installedEngines: Array<{ engine: string; installed: boolean }>;
+    };
+    assert.equal(restAgents.ok, true);
+    assert.equal(restAgents.total, 2);
+    assert.equal(restAgents.completed, 2);
+    assert.equal(restAgents.installedEngines.length, 4);
+
+    const restLogsRes = await fetch(
+      `${base}/swarm/agents/${encodeURIComponent(runIds[1])}/logs?lastLines=20`,
+      { headers: authHeaders },
+    );
+    assert.equal(restLogsRes.status, 200);
+    const restLogs = (await restLogsRes.json()) as { ok: boolean; output: string };
+    assert.equal(restLogs.ok, true);
+    assert.match(restLogs.output, /engine=gemini model=default prompt=task-beta/);
+
+    // 7. REST POST /swarm/agents/spawn + POST /swarm/agents/:id/cancel cleans up stuck worker
+    const restSpawnRes = await fetch(`${base}/swarm/agents/spawn`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        workers: [{ name: 'sleeper', engine: 'codex', prompt: 'SLEEP_FOREVER', cwd: realWsDir }],
+      }),
+    });
+    assert.equal(restSpawnRes.status, 200);
+    const restSpawnJson = (await restSpawnRes.json()) as {
+      ok: boolean;
+      runs: Array<{ runId: string }>;
+    };
+    const sleeperId = restSpawnJson.runs[0].runId;
+
+    const cancelRes = await fetch(`${base}/swarm/agents/${encodeURIComponent(sleeperId)}/cancel`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
+    assert.equal(cancelRes.status, 200);
+    const cancelJson = (await cancelRes.json()) as { ok: boolean; cancelled: string[] };
+    assert.equal(cancelJson.ok, true);
+    assert.ok(cancelJson.cancelled.includes(sleeperId));
+
+    // Confirm unknown runId returns 404 on REST logs/cancel/merge
+    const missingLogs = await fetch(`${base}/swarm/agents/nonexistent-id-999/logs`, { headers: authHeaders });
+    assert.equal(missingLogs.status, 404);
+
+    // 8. Auto-worktree spawn -> MCP swarm_worktree_merge (review) -> REST POST /swarm/agents/:id/merge (merge)
+    const wtSpawn = await callMcp(st.port, pairJson.token, 'swarm_cli_spawn', {
+      workers: [{ name: 'wt-feat', engine: 'agy', prompt: 'WRITE_WT_FILE', cwd: realWsDir, worktree: true }],
+    });
+    assert.ok(!wtSpawn.isError, wtSpawn.content[0].text);
+    const wtSpawnJson = JSON.parse(wtSpawn.content[0].text) as {
+      ok: boolean;
+      runs: Array<{ runId: string; worktreePath: string | null; worktreeBranch: string | null }>;
+    };
+    const wtRunId = wtSpawnJson.runs[0].runId;
+    assert.ok(wtSpawnJson.runs[0].worktreePath);
+    assert.ok(wtSpawnJson.runs[0].worktreeBranch);
+
+    const wtWait = await callMcp(st.port, pairJson.token, 'swarm_cli_wait', {
+      runIds: [wtRunId],
+      waitFor: 'all',
+      timeoutSec: 15,
+    });
+    assert.ok(!wtWait.isError, wtWait.content[0].text);
+
+    const wtReview = await callMcp(st.port, pairJson.token, 'swarm_worktree_merge', {
+      runId: wtRunId,
+      action: 'review',
+    });
+    assert.ok(!wtReview.isError, wtReview.content[0].text);
+    const wtReviewJson = JSON.parse(wtReview.content[0].text) as {
+      ok: boolean;
+      statusShort: string;
+    };
+    assert.equal(wtReviewJson.ok, true);
+    assert.match(wtReviewJson.statusShort, /wt-feature\.txt/);
+
+    const wtMergeRes = await fetch(`${base}/swarm/agents/${encodeURIComponent(wtRunId)}/merge`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'merge', strategy: 'merge', cleanup: true }),
+    });
+    assert.equal(wtMergeRes.status, 200);
+    const wtMergeJson = (await wtMergeRes.json()) as {
+      ok: boolean;
+      merged: boolean;
+      conflict: boolean;
+      cleanedUp: boolean;
+    };
+    assert.equal(wtMergeJson.ok, true);
+    assert.equal(wtMergeJson.merged, true);
+    assert.equal(wtMergeJson.conflict, false);
+    assert.equal(fs.readFileSync(path.join(realWsDir, 'wt-feature.txt'), 'utf8').trim(), 'from-worktree-v070');
+
+    // 9. REST POST /swarm/agents/cancel-all returns 200 cleanly when idle
+    const cancelAllRes = await fetch(`${base}/swarm/agents/cancel-all`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
+    assert.equal(cancelAllRes.status, 200);
+    const cancelAllJson = (await cancelAllRes.json()) as { ok: boolean; cancelled: string[] };
+    assert.equal(cancelAllJson.ok, true);
   } finally {
     await hub.stop();
     fs.rmSync(baseDir, { recursive: true, force: true });

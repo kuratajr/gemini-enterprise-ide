@@ -1,16 +1,53 @@
 /**
- * Virtual "swarm" tool server. Coordinates up to 4 concurrent Gemini Enterprise
+ * Virtual "swarm" tool server. Coordinates up to 12 concurrent Gemini Enterprise
  * worker tabs on business.gemini.google with a shared message board persisted in
- * chrome.storage.local['mcp_ge_swarm_v1'].
+ * storage.local['mcp_ge_swarm_v1'] and user-configurable concurrency limit in
+ * storage.local['mcp_swarm_max_workers'] (default 8, clamped 1..12).
  */
 import { createLogger } from '@extension/shared/lib/logger';
 
 const logger = createLogger('SwarmTools');
 
+const api: any = (globalThis as any).browser ?? (globalThis as any).chrome;
+
 export const SWARM_STORAGE_KEY = 'mcp_ge_swarm_v1';
-export const MAX_CONCURRENT_SWARM_WORKERS = 4;
+export const SWARM_MAX_WORKERS_STORAGE_KEY = 'mcp_swarm_max_workers';
+export const MAX_CONCURRENT_SWARM_WORKERS = 12;
+export const DEFAULT_SWARM_MAX_WORKERS = 8;
 const MAX_BOARD_MESSAGES = 250;
 const SWARM_WORKER_URL = 'https://business.gemini.google';
+
+export interface SwarmMessageSender {
+  tab?: {
+    id?: number;
+    windowId?: number;
+    url?: string;
+  };
+  url?: string;
+  id?: string;
+  frameId?: number;
+}
+
+export interface AutoWorktreeRequest {
+  workerName: string;
+  dirName: string;
+  branchName: string;
+  repoPath?: string;
+}
+
+export interface AutoWorktreeResult {
+  ok: boolean;
+  worktreePath?: string;
+  branchName?: string;
+  note?: string;
+  error?: string;
+}
+
+export type AutoWorktreeCreator = (req: AutoWorktreeRequest) => Promise<AutoWorktreeResult>;
+
+export interface SwarmToolsInitOptions {
+  createWorktree?: AutoWorktreeCreator;
+}
 
 export type SwarmWorkerStatus = 'spawning' | 'working' | 'waiting' | 'done' | 'error' | 'closed';
 
@@ -62,7 +99,42 @@ interface PendingAssignment {
   createdAt: number;
 }
 
+type SwarmWaitMode = 'any' | 'all' | 'message';
+
+interface SwarmWaiter {
+  since: number;
+  waitFor: SwarmWaitMode;
+  resolve: (reason: string) => void;
+}
+
 const pendingAssignmentsByTab = new Map<number, PendingAssignment>();
+const swarmWaiters = new Set<SwarmWaiter>();
+let dedicatedSwarmWindowId: number | null = null;
+let swarmTabGroupId: number | null = null;
+let autoWorktreeCreator: AutoWorktreeCreator | null = null;
+
+export function setSwarmAutoWorktreeCreator(creator: AutoWorktreeCreator | null): void {
+  autoWorktreeCreator = creator;
+}
+
+export function clampMaxSwarmWorkers(raw: unknown): number {
+  if (raw === undefined || raw === null || raw === '') return DEFAULT_SWARM_MAX_WORKERS;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return DEFAULT_SWARM_MAX_WORKERS;
+  return Math.max(1, Math.min(MAX_CONCURRENT_SWARM_WORKERS, Math.floor(n)));
+}
+
+export async function getConfiguredMaxSwarmWorkers(): Promise<number> {
+  try {
+    const stored = (await api?.storage?.local?.get?.(SWARM_MAX_WORKERS_STORAGE_KEY)) as
+      | Record<string, unknown>
+      | undefined;
+    return clampMaxSwarmWorkers(stored?.[SWARM_MAX_WORKERS_STORAGE_KEY]);
+  } catch (error) {
+    logger.warn('[SwarmTools] Failed to read mcp_swarm_max_workers, using default:', error);
+    return DEFAULT_SWARM_MAX_WORKERS;
+  }
+}
 
 const createEmptySwarmStore = (): SwarmStoreData => ({
   version: 1,
@@ -95,13 +167,13 @@ const noArgs = { type: 'object', properties: {}, additionalProperties: false } a
 const SWARM_TOOLS: SwarmTool[] = [
   defineTool(
     'swarm_spawn_workers',
-    'Spawn 1 to 4 concurrent Gemini Enterprise worker tabs on business.gemini.google and assign each worker its role, brief, optional model, and optional git worktreePath. Maximum 4 active workers are allowed at once.',
+    'Spawn 1 to 12 concurrent Gemini Enterprise worker tabs on business.gemini.google (subject to user max worker limit, default 8, hard cap 12) and assign each worker its role, brief, optional model, and optional git worktreePath. Supports opening tabs in a dedicated background window (`dedicatedWindow`) and creating isolated git worktrees via the connected Hub (`autoWorktree`).',
     {
       type: 'object',
       properties: {
         workers: {
           type: 'array',
-          description: 'List of worker definitions to spawn (1..4 active total).',
+          description: 'List of worker definitions to spawn (up to user limit, max 12 active total).',
           minItems: 1,
           maxItems: MAX_CONCURRENT_SWARM_WORKERS,
           items: {
@@ -117,8 +189,46 @@ const SWARM_TOOLS: SwarmTool[] = [
             additionalProperties: false,
           },
         },
+        dedicatedWindow: {
+          type: 'boolean',
+          description:
+            'When true, open or reuse a single dedicated background Swarm browser window so worker tabs do not clutter the main window.',
+        },
+        autoWorktree: {
+          type: 'boolean',
+          description:
+            'When true and a worker has no explicit worktreePath, request the connected Hub to create .worktrees/swarm-<name> before launching the worker tab.',
+        },
+        repoPath: {
+          type: 'string',
+          description: 'Optional repository directory path forwarded to the Hub when autoWorktree is true.',
+        },
       },
       required: ['workers'],
+      additionalProperties: false,
+    },
+  ),
+  defineTool(
+    'swarm_wait',
+    'Event-driven wait for Swarm worker reports, completions, errors, closures, or new board messages after `since` (zero polling). Returns immediately when already satisfied or wakes as soon as a worker reports or closes.',
+    {
+      type: 'object',
+      properties: {
+        since: {
+          type: 'number',
+          description: 'Last board sequence number seen by caller; wakes immediately if board headSeq is greater.',
+        },
+        waitFor: {
+          type: 'string',
+          enum: ['any', 'all', 'message'],
+          description:
+            'Wake condition: "any" (default — any worker report/error/close or new board message), "all" (all active workers settled), or "message" (any board message with seq > since).',
+        },
+        timeoutSec: {
+          type: 'number',
+          description: 'Maximum seconds to wait before returning (default 25, max 60).',
+        },
+      },
       additionalProperties: false,
     },
   ),
@@ -197,6 +307,16 @@ function sanitizeWorkerName(raw: unknown): string {
   return typeof raw === 'string' ? raw.trim().replace(/^@+/, '').slice(0, 64) : '';
 }
 
+function sanitizeWorktreeSlug(workerName: string): string {
+  const cleaned = workerName
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/-{2,}/g, '-')
+    .replace(/^[.-]+|[.-]+$/g, '')
+    .slice(0, 48);
+  return cleaned || 'worker';
+}
+
 function normalizeStore(raw: unknown): SwarmStoreData {
   if (!raw || typeof raw !== 'object') return createEmptySwarmStore();
   const obj = raw as Record<string, unknown>;
@@ -248,7 +368,7 @@ function normalizeStore(raw: unknown): SwarmStoreData {
 
 async function readSwarmRaw(): Promise<SwarmStoreData> {
   try {
-    const stored = await chrome.storage.local.get<Record<string, unknown>>(SWARM_STORAGE_KEY);
+    const stored = (await api?.storage?.local?.get?.(SWARM_STORAGE_KEY)) as Record<string, unknown> | undefined;
     return normalizeStore(stored?.[SWARM_STORAGE_KEY]);
   } catch (error) {
     logger.warn('[SwarmTools] Failed to read swarm storage, using empty defaults:', error);
@@ -260,7 +380,7 @@ async function writeSwarmRaw(data: SwarmStoreData): Promise<void> {
   if (data.messages.length > MAX_BOARD_MESSAGES) {
     data.messages = data.messages.slice(data.messages.length - MAX_BOARD_MESSAGES);
   }
-  await chrome.storage.local.set({ [SWARM_STORAGE_KEY]: data });
+  await api?.storage?.local?.set?.({ [SWARM_STORAGE_KEY]: data });
 }
 
 function appendMessage(
@@ -288,7 +408,18 @@ function appendMessage(
 
 async function tabExists(tabId: number): Promise<boolean> {
   try {
-    await chrome.tabs.get(tabId);
+    if (!api?.tabs?.get) return false;
+    await api.tabs.get(tabId);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function windowExists(windowId: number): Promise<boolean> {
+  try {
+    if (!api?.windows?.get) return false;
+    await api.windows.get(windowId);
     return true;
   } catch {
     return false;
@@ -323,20 +454,84 @@ function countActiveWorkers(data: SwarmStoreData): number {
   return Object.values(data.workers).filter(w => w.status !== 'closed').length;
 }
 
+function countInFlightWorkers(data: SwarmStoreData): number {
+  return Object.values(data.workers).filter(w => w.status === 'spawning' || w.status === 'working').length;
+}
+
+function evaluateWaitCondition(
+  data: SwarmStoreData,
+  since: number,
+  waitFor: SwarmWaitMode,
+  eventKind?: string,
+): string | null {
+  if (waitFor === 'message') {
+    return data.seq > since ? eventKind || 'new_messages' : null;
+  }
+
+  const activeCount = countActiveWorkers(data);
+  const inFlightCount = countInFlightWorkers(data);
+
+  if (waitFor === 'all') {
+    if (activeCount === 0) return eventKind || 'no_active_workers';
+    if (inFlightCount === 0) return eventKind || 'all_settled';
+    return null;
+  }
+
+  // waitFor === 'any'
+  if (eventKind === 'worker_report' || eventKind === 'worker_closed') {
+    return eventKind;
+  }
+  if (data.seq > since) {
+    return eventKind || 'new_messages';
+  }
+  return null;
+}
+
+function notifySwarmWaiters(data: SwarmStoreData, eventKind: string): void {
+  if (swarmWaiters.size === 0) return;
+  for (const waiter of [...swarmWaiters]) {
+    const reason = evaluateWaitCondition(data, waiter.since, waiter.waitFor, eventKind);
+    if (reason) {
+      swarmWaiters.delete(waiter);
+      try {
+        waiter.resolve(reason);
+      } catch {
+        // Ignore resolver errors
+      }
+    }
+  }
+}
+
+function sortWorkersForDisplay(workersMap: Record<string, SwarmWorker>): SwarmWorker[] {
+  return Object.values(workersMap).sort((a, b) => {
+    const aOpen = a.status === 'closed' ? 1 : 0;
+    const bOpen = b.status === 'closed' ? 1 : 0;
+    if (aOpen !== bOpen) return aOpen - bOpen;
+    return b.updatedAt - a.updatedAt;
+  });
+}
+
 async function handleSwarmTabRemoved(tabId: number): Promise<void> {
   pendingAssignmentsByTab.delete(tabId);
   await enqueueSwarm(async () => {
     const data = await readSwarmRaw();
-    let changed = false;
+    const closedNames: string[] = [];
     for (const worker of Object.values(data.workers)) {
       if (worker.tabId === tabId && worker.status !== 'closed') {
         worker.status = 'closed';
         worker.updatedAt = Date.now();
-        changed = true;
+        closedNames.push(worker.name);
       }
     }
-    if (changed) {
+    if (closedNames.length > 0) {
+      appendMessage(
+        data,
+        'system',
+        closedNames.join(', '),
+        `[closed] Worker tab closed (${closedNames.join(', ')}).`,
+      );
       await writeSwarmRaw(data);
+      notifySwarmWaiters(data, 'worker_closed');
     }
   });
 }
@@ -344,13 +539,22 @@ async function handleSwarmTabRemoved(tabId: number): Promise<void> {
 let tabRemovedListenerRegistered = false;
 
 /** Register lifecycle cleanup listeners once at background startup. */
-export function initSwarmTools(): void {
+export function initSwarmTools(options?: SwarmToolsInitOptions): void {
+  if (options?.createWorktree) {
+    autoWorktreeCreator = options.createWorktree;
+  }
   if (tabRemovedListenerRegistered) return;
   tabRemovedListenerRegistered = true;
-  chrome.tabs.onRemoved.addListener(tabId => {
+  api?.tabs?.onRemoved?.addListener?.((tabId: number) => {
     void handleSwarmTabRemoved(tabId).catch(err =>
       logger.warn('[SwarmTools] Error handling tab removal cleanup:', err),
     );
+  });
+  api?.windows?.onRemoved?.addListener?.((windowId: number) => {
+    if (dedicatedSwarmWindowId === windowId) {
+      dedicatedSwarmWindowId = null;
+      swarmTabGroupId = null;
+    }
   });
 }
 
@@ -362,11 +566,51 @@ interface SpawnInputWorker {
   worktreePath?: string;
 }
 
+async function applyAntiDiscard(tabId: number): Promise<void> {
+  try {
+    if (typeof api?.tabs?.update === 'function') {
+      await api.tabs.update(tabId, { autoDiscardable: false });
+    }
+  } catch {
+    // Chromium supports autoDiscardable; Firefox safely ignores
+  }
+}
+
+async function tryGroupSwarmTabs(tabIds: number[]): Promise<void> {
+  if (tabIds.length === 0 || typeof api?.tabs?.group !== 'function') return;
+  try {
+    let groupId: number | undefined;
+    if (swarmTabGroupId !== null) {
+      try {
+        groupId = await api.tabs.group({ groupId: swarmTabGroupId, tabIds });
+      } catch {
+        swarmTabGroupId = null;
+      }
+    }
+    if (typeof groupId !== 'number') {
+      groupId = await api.tabs.group({ tabIds });
+    }
+    if (typeof groupId === 'number') {
+      swarmTabGroupId = groupId;
+      if (typeof api?.tabGroups?.update === 'function') {
+        await api.tabGroups.update(groupId, { title: 'Swarm', color: 'cyan', collapsed: false }).catch(() => {});
+      }
+    }
+  } catch {
+    // Tab grouping is optional (unsupported on Firefox or restricted window modes)
+  }
+}
+
 async function spawnWorkers(args: Record<string, unknown>) {
   const rawWorkers = args.workers;
   if (!Array.isArray(rawWorkers) || rawWorkers.length === 0) {
     return textResult({ ok: false, error: 'workers must be a non-empty array of worker specs.' }, true);
   }
+
+  const dedicatedWindow = Boolean(args.dedicatedWindow);
+  const autoWorktree = Boolean(args.autoWorktree);
+  const repoPath =
+    typeof args.repoPath === 'string' && args.repoPath.trim() ? args.repoPath.trim().slice(0, 400) : undefined;
 
   const parsed: SpawnInputWorker[] = [];
   const seenNames = new Set<string>();
@@ -393,11 +637,14 @@ async function spawnWorkers(args: Record<string, unknown>) {
     parsed.push({ name, role, brief, model, worktreePath });
   }
 
-  if (parsed.length > MAX_CONCURRENT_SWARM_WORKERS) {
+  const maxWorkers = await getConfiguredMaxSwarmWorkers();
+  if (parsed.length > maxWorkers) {
     return textResult(
       {
         ok: false,
-        error: `Cannot spawn ${parsed.length} workers: maximum ${MAX_CONCURRENT_SWARM_WORKERS} concurrent active workers allowed.`,
+        error: `Cannot spawn ${parsed.length} workers: configured maximum is ${maxWorkers} concurrent active workers (hard cap ${MAX_CONCURRENT_SWARM_WORKERS}).`,
+        maxWorkers,
+        hardCap: MAX_CONCURRENT_SWARM_WORKERS,
       },
       true,
     );
@@ -408,14 +655,15 @@ async function spawnWorkers(args: Record<string, unknown>) {
     await pruneClosedTabsInPlace(data);
 
     const activeCount = countActiveWorkers(data);
-    if (activeCount + parsed.length > MAX_CONCURRENT_SWARM_WORKERS) {
+    if (activeCount + parsed.length > maxWorkers) {
       await writeSwarmRaw(data);
       return textResult(
         {
           ok: false,
-          error: `Worker limit exceeded: ${activeCount} active worker(s) already running, requested ${parsed.length}, maximum is ${MAX_CONCURRENT_SWARM_WORKERS}. Close finished workers with swarm_close_worker first.`,
+          error: `Worker limit exceeded: ${activeCount} active worker(s) already running, requested ${parsed.length}, configured maximum is ${maxWorkers} (hard cap ${MAX_CONCURRENT_SWARM_WORKERS}). Close finished workers with swarm_close_worker or raise mcp_swarm_max_workers.`,
           activeCount,
-          maxWorkers: MAX_CONCURRENT_SWARM_WORKERS,
+          maxWorkers,
+          hardCap: MAX_CONCURRENT_SWARM_WORKERS,
         },
         true,
       );
@@ -435,21 +683,101 @@ async function spawnWorkers(args: Record<string, unknown>) {
       }
     }
 
+    // Optional Auto-Worktree provisioning before launching worker tabs.
+    const worktreeNotes: Record<string, string> = {};
+    if (autoWorktree) {
+      for (const req of parsed) {
+        if (req.worktreePath) continue;
+        const slug = sanitizeWorktreeSlug(req.name);
+        const dirName = `swarm-${slug}`;
+        const branchName = `swarm/${slug}`;
+        if (!autoWorktreeCreator) {
+          worktreeNotes[req.name] =
+            `Auto-worktree skipped (no Hub worktree callback configured); expected .worktrees/${dirName}.`;
+          continue;
+        }
+        try {
+          const wtRes = await autoWorktreeCreator({
+            workerName: req.name,
+            dirName,
+            branchName,
+            ...(repoPath ? { repoPath } : {}),
+          });
+          if (wtRes?.ok && typeof wtRes.worktreePath === 'string' && wtRes.worktreePath.trim()) {
+            req.worktreePath = wtRes.worktreePath.trim().slice(0, 400);
+          } else {
+            worktreeNotes[req.name] =
+              wtRes?.note ||
+              `Auto-worktree skipped (${wtRes?.error || 'Hub returned no worktreePath'}); expected .worktrees/${dirName}.`;
+          }
+        } catch (err) {
+          const reason = err instanceof Error ? err.message : String(err);
+          worktreeNotes[req.name] = `Auto-worktree failed (${reason}); launched without isolated worktree.`;
+        }
+      }
+    }
+
     const spawned: Array<{
       name: string;
       tabId: number;
       status: 'spawning';
       worktreePath?: string;
+      worktreeNote?: string;
     }> = [];
     const createdTabIds: number[] = [];
+    let targetWindowId: number | null = null;
+    let createdNewDedicatedWindow = false;
+    let firstWindowTab: { id?: number } | null = null;
+
+    if (dedicatedWindow) {
+      if (dedicatedSwarmWindowId !== null && (await windowExists(dedicatedSwarmWindowId))) {
+        targetWindowId = dedicatedSwarmWindowId;
+      } else {
+        dedicatedSwarmWindowId = null;
+        if (typeof api?.windows?.create === 'function') {
+          try {
+            const win = await api.windows.create({
+              url: SWARM_WORKER_URL,
+              focused: false,
+              type: 'normal',
+            });
+            if (typeof win?.id === 'number') {
+              dedicatedSwarmWindowId = win.id;
+              targetWindowId = win.id;
+              createdNewDedicatedWindow = true;
+              if (Array.isArray(win.tabs) && typeof win.tabs[0]?.id === 'number') {
+                firstWindowTab = win.tabs[0];
+              }
+            }
+          } catch (winErr) {
+            logger.warn('[SwarmTools] Dedicated window creation failed, falling back to current window:', winErr);
+          }
+        }
+      }
+    }
 
     try {
-      for (const req of parsed) {
-        const tab = await chrome.tabs.create({ url: SWARM_WORKER_URL, active: false });
-        if (typeof tab.id !== 'number') {
+      for (let i = 0; i < parsed.length; i++) {
+        const req = parsed[i];
+        let tab: { id?: number } | undefined;
+        if (i === 0 && firstWindowTab && typeof firstWindowTab.id === 'number') {
+          tab = firstWindowTab;
+          firstWindowTab = null;
+        } else {
+          const createProps: Record<string, unknown> = {
+            url: SWARM_WORKER_URL,
+            active: false,
+            ...(targetWindowId !== null ? { windowId: targetWindowId } : {}),
+          };
+          tab = await api.tabs.create(createProps);
+        }
+
+        if (typeof tab?.id !== 'number') {
           throw new Error(`Browser failed to assign a tabId for worker "${req.name}".`);
         }
-        createdTabIds.push(tab.id);
+        const tabId = tab.id;
+        createdTabIds.push(tabId);
+        await applyAntiDiscard(tabId);
 
         const now = Date.now();
         const worker: SwarmWorker = {
@@ -458,14 +786,14 @@ async function spawnWorkers(args: Record<string, unknown>) {
           brief: req.brief,
           ...(req.model ? { model: req.model } : {}),
           ...(req.worktreePath ? { worktreePath: req.worktreePath } : {}),
-          tabId: tab.id,
+          tabId,
           status: 'spawning',
           createdAt: now,
           updatedAt: now,
         };
         data.workers[req.name] = worker;
 
-        pendingAssignmentsByTab.set(tab.id, {
+        pendingAssignmentsByTab.set(tabId, {
           workerName: req.name,
           role: req.role,
           brief: req.brief,
@@ -483,42 +811,173 @@ async function spawnWorkers(args: Record<string, unknown>) {
 
         spawned.push({
           name: req.name,
-          tabId: tab.id,
+          tabId,
           status: 'spawning',
           ...(req.worktreePath ? { worktreePath: req.worktreePath } : {}),
+          ...(worktreeNotes[req.name] ? { worktreeNote: worktreeNotes[req.name] } : {}),
         });
       }
 
+      await tryGroupSwarmTabs(createdTabIds);
       await writeSwarmRaw(data);
-      return textResult({ ok: true, spawned, headSeq: data.seq });
+      return textResult({
+        ok: true,
+        spawned,
+        headSeq: data.seq,
+        activeCount: countActiveWorkers(data),
+        maxWorkers,
+        ...(targetWindowId !== null ? { dedicatedWindowId: targetWindowId } : {}),
+        ...(Object.keys(worktreeNotes).length > 0 ? { worktreeNotes } : {}),
+      });
     } catch (err) {
       // Roll back any tabs created before the failure so no orphan tabs remain.
+      if (firstWindowTab && typeof firstWindowTab.id === 'number') {
+        createdTabIds.push(firstWindowTab.id);
+      }
       for (const tabId of createdTabIds) {
         pendingAssignmentsByTab.delete(tabId);
         try {
-          await chrome.tabs.remove(tabId);
+          await api?.tabs?.remove?.(tabId);
         } catch {
           // Ignore cleanup errors.
         }
+      }
+      if (createdNewDedicatedWindow) {
+        dedicatedSwarmWindowId = null;
       }
       throw err;
     }
   });
 }
 
-async function getStatus() {
+async function waitForSwarmEvents(args: Record<string, unknown>) {
+  const hasExplicitSince = args.since != null && Number.isFinite(Number(args.since));
+  const explicitSince = hasExplicitSince ? Math.max(0, Math.floor(Number(args.since))) : 0;
+  const rawWaitFor = typeof args.waitFor === 'string' ? args.waitFor.trim().toLowerCase() : 'any';
+  const waitFor: SwarmWaitMode =
+    rawWaitFor === 'all' || rawWaitFor === 'message' || rawWaitFor === 'any' ? rawWaitFor : 'any';
+  const rawTimeout = args.timeoutSec != null ? Number(args.timeoutSec) : 25;
+  const timeoutSec = Number.isFinite(rawTimeout) && rawTimeout > 0 ? Math.max(1, Math.min(60, Math.round(rawTimeout))) : 25;
+
+  let waiter: SwarmWaiter | null = null;
+  let waitPromise: Promise<string> | null = null;
+  let effectiveSince = explicitSince;
+
+  // Perform the initial check and register any event-driven waiter atomically inside enqueueSwarm
+  // so no worker report or tab-close notification can slip between the check and registration.
+  const immediate = await enqueueSwarm(async () => {
+    const data = await readSwarmRaw();
+    const changed = await pruneClosedTabsInPlace(data);
+    if (changed) await writeSwarmRaw(data);
+
+    effectiveSince = hasExplicitSince ? explicitSince : data.seq;
+
+    const activeCount = countActiveWorkers(data);
+    const inFlightCount = countInFlightWorkers(data);
+
+    let immediateReason: string | null = null;
+    if (waitFor === 'message') {
+      if (hasExplicitSince && data.seq > effectiveSince) {
+        immediateReason = 'new_messages';
+      }
+    } else if (waitFor === 'all') {
+      if (activeCount === 0) {
+        immediateReason = 'no_active_workers';
+      } else if (inFlightCount === 0) {
+        immediateReason = 'all_settled';
+      }
+    } else {
+      // waitFor === 'any'
+      if (hasExplicitSince && data.seq > effectiveSince) {
+        immediateReason = 'new_messages';
+      } else if (activeCount === 0) {
+        immediateReason = 'no_active_workers';
+      } else if (!hasExplicitSince && inFlightCount === 0) {
+        immediateReason = 'workers_settled';
+      }
+    }
+
+    if (immediateReason) {
+      const filteredMessages = data.messages.filter(m => m.seq > effectiveSince).slice(0, 50);
+      const messages =
+        filteredMessages.length > 0 || hasExplicitSince ? filteredMessages : data.messages.slice(-20);
+      return {
+        ok: true,
+        woken: true,
+        reason: immediateReason,
+        headSeq: data.seq,
+        activeCount,
+        workers: sortWorkersForDisplay(data.workers),
+        messages,
+      };
+    }
+
+    waitPromise = new Promise<string>(resolve => {
+      waiter = {
+        since: effectiveSince,
+        waitFor,
+        resolve,
+      };
+      swarmWaiters.add(waiter);
+    });
+    return null;
+  });
+
+  if (immediate) {
+    return textResult(immediate);
+  }
+
+  // Sleep without holding the swarm mutex; resolves immediately on report/close or on timeout.
+  let wakeReason = 'timeout';
+  let wokeByEvent = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    const outcome = await Promise.race([
+      (waitPromise as unknown as Promise<string>).then(reason => ({ woken: true, reason })),
+      new Promise<{ woken: false; reason: string }>(resolve => {
+        timer = setTimeout(() => resolve({ woken: false, reason: 'timeout' }), timeoutSec * 1000);
+      }),
+    ]);
+    wokeByEvent = outcome.woken;
+    wakeReason = outcome.reason;
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+    if (waiter) swarmWaiters.delete(waiter);
+  }
+
   return enqueueSwarm(async () => {
     const data = await readSwarmRaw();
     const changed = await pruneClosedTabsInPlace(data);
     if (changed) await writeSwarmRaw(data);
 
-    const workers = Object.values(data.workers).sort((a, b) => b.updatedAt - a.updatedAt);
+    const messages = data.messages.filter(m => m.seq > effectiveSince).slice(0, 50);
+    return textResult({
+      ok: true,
+      woken: wokeByEvent,
+      reason: wakeReason,
+      headSeq: data.seq,
+      activeCount: countActiveWorkers(data),
+      workers: sortWorkersForDisplay(data.workers),
+      messages,
+    });
+  });
+}
+
+async function getStatus() {
+  const maxWorkers = await getConfiguredMaxSwarmWorkers();
+  return enqueueSwarm(async () => {
+    const data = await readSwarmRaw();
+    const changed = await pruneClosedTabsInPlace(data);
+    if (changed) await writeSwarmRaw(data);
+
+    const workers = sortWorkersForDisplay(data.workers);
     const activeCount = countActiveWorkers(data);
     return textResult({
       ok: true,
       headSeq: data.seq,
       activeCount,
-      maxWorkers: MAX_CONCURRENT_SWARM_WORKERS,
+      maxWorkers,
+      hardCap: MAX_CONCURRENT_SWARM_WORKERS,
       workers,
     });
   });
@@ -573,7 +1032,7 @@ async function postToBoard(args: Record<string, unknown>) {
     for (const worker of targetsToDeliver) {
       const tabId = worker.tabId as number;
       try {
-        await chrome.tabs.sendMessage(tabId, {
+        await api.tabs.sendMessage(tabId, {
           type: 'mcp:swarm-deliver-prompt',
           workerName: worker.name,
           prompt: message,
@@ -592,6 +1051,7 @@ async function postToBoard(args: Record<string, unknown>) {
     }
 
     await writeSwarmRaw(data);
+    notifySwarmWaiters(data, 'board_message');
     return textResult({
       ok: true,
       seq: entry.seq,
@@ -621,16 +1081,17 @@ export async function focusSwarmWorkerByName(rawName: string): Promise<{ ok: boo
     }
 
     try {
-      const tab = await chrome.tabs.get(worker.tabId);
-      await chrome.tabs.update(worker.tabId, { active: true });
-      if (tab.windowId != null) {
-        await chrome.windows.update(tab.windowId, { focused: true });
+      const tab = await api.tabs.get(worker.tabId);
+      await api.tabs.update(worker.tabId, { active: true });
+      if (tab?.windowId != null && api?.windows?.update) {
+        await api.windows.update(tab.windowId, { focused: true });
       }
       return { ok: true, name: worker.name, tabId: worker.tabId };
     } catch {
       worker.status = 'closed';
       worker.updatedAt = Date.now();
       await writeSwarmRaw(data);
+      notifySwarmWaiters(data, 'worker_closed');
       return { ok: false, error: `Worker "${name}" tab is no longer open.` };
     }
   });
@@ -665,7 +1126,7 @@ export async function closeSwarmWorkerByName(
       if (worker.tabId !== null) {
         pendingAssignmentsByTab.delete(worker.tabId);
         try {
-          await chrome.tabs.remove(worker.tabId);
+          await api?.tabs?.remove?.(worker.tabId);
         } catch {
           // Tab already closed.
         }
@@ -686,7 +1147,14 @@ export async function closeSwarmWorkerByName(
       );
     }
 
+    if (countActiveWorkers(data) === 0) {
+      swarmTabGroupId = null;
+    }
+
     await writeSwarmRaw(data);
+    if (closed.length > 0) {
+      notifySwarmWaiters(data, 'worker_closed');
+    }
     return { ok: true, closed, closedCount: closed.length };
   });
 }
@@ -694,12 +1162,14 @@ export async function closeSwarmWorkerByName(
 export async function executeSwarmTool(
   toolName: string,
   args: Record<string, unknown>,
-  _sender: chrome.runtime.MessageSender,
+  _sender: SwarmMessageSender,
 ) {
   try {
     switch (toolName) {
       case 'swarm_spawn_workers':
         return await spawnWorkers(args);
+      case 'swarm_wait':
+        return await waitForSwarmEvents(args);
       case 'swarm_status':
         return await getStatus();
       case 'swarm_read_board':
@@ -728,7 +1198,7 @@ export async function executeSwarmTool(
 }
 
 /** Called when a content script on business.gemini.google activates and asks if it is a spawned worker. */
-export async function handleSwarmWorkerReady(sender: chrome.runtime.MessageSender): Promise<
+export async function handleSwarmWorkerReady(sender: SwarmMessageSender): Promise<
   | {
       assigned: true;
       workerName: string;
@@ -739,7 +1209,7 @@ export async function handleSwarmWorkerReady(sender: chrome.runtime.MessageSende
     }
   | { assigned: false }
 > {
-  const tabId = sender.tab?.id;
+  const tabId = sender?.tab?.id;
   if (typeof tabId !== 'number') return { assigned: false };
 
   return enqueueSwarm(async () => {
@@ -777,12 +1247,12 @@ export async function handleSwarmWorkerReady(sender: chrome.runtime.MessageSende
 /** Called by a worker tab content script when it completes a response or hits an error. */
 export async function handleSwarmWorkerReport(
   payload: { workerName?: string; text?: string; isDone?: boolean; error?: string },
-  sender: chrome.runtime.MessageSender,
+  sender: SwarmMessageSender,
 ): Promise<{ ok: boolean; seq?: number; status?: SwarmWorkerStatus; workerName?: string; error?: string }> {
   return enqueueSwarm(async () => {
     const data = await readSwarmRaw();
     let workerName = sanitizeWorkerName(payload.workerName);
-    if (!workerName && typeof sender.tab?.id === 'number') {
+    if (!workerName && typeof sender?.tab?.id === 'number') {
       const byTab = Object.values(data.workers).find(w => w.tabId === sender.tab?.id && w.status !== 'closed');
       if (byTab) workerName = byTab.name;
     }
@@ -814,6 +1284,7 @@ export async function handleSwarmWorkerReport(
     }
 
     await writeSwarmRaw(data);
+    notifySwarmWaiters(data, 'worker_report');
     return { ok: true, seq: entry.seq, status: nextStatus, workerName };
   });
 }
@@ -827,23 +1298,19 @@ export async function getSwarmDashboardState(): Promise<{
   workers: SwarmWorker[];
   messages: SwarmMessage[];
 }> {
+  const maxWorkers = await getConfiguredMaxSwarmWorkers();
   return enqueueSwarm(async () => {
     const data = await readSwarmRaw();
     const changed = await pruneClosedTabsInPlace(data);
     if (changed) await writeSwarmRaw(data);
 
-    const workers = Object.values(data.workers).sort((a, b) => {
-      const aOpen = a.status === 'closed' ? 1 : 0;
-      const bOpen = b.status === 'closed' ? 1 : 0;
-      if (aOpen !== bOpen) return aOpen - bOpen;
-      return b.updatedAt - a.updatedAt;
-    });
+    const workers = sortWorkersForDisplay(data.workers);
 
     return {
       ok: true,
       seq: data.seq,
       activeCount: countActiveWorkers(data),
-      maxWorkers: MAX_CONCURRENT_SWARM_WORKERS,
+      maxWorkers,
       workers,
       messages: data.messages.slice(-50),
     };

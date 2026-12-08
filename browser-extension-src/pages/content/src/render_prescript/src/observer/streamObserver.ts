@@ -91,27 +91,72 @@ const completionStabilityTracker = new Map<
 >();
 
 // Minimum time between completion checks to ensure stability
-const COMPLETION_STABILITY_THRESHOLD = 200; // 200ms
-const REQUIRED_STABLE_CHECKS = 2; // Require 2 consecutive stable checks
+const COMPLETION_STABILITY_THRESHOLD = 60; // 60ms for cleanly-closed blocks
+const INCOMPLETE_STABILITY_THRESHOLD = 200; // 200ms fallback guard against jitter on incomplete streams
+const REQUIRED_STABLE_CHECKS = 1; // 1 stable check suffices once closed markup is confirmed
+const INCOMPLETE_REQUIRED_STABLE_CHECKS = 2; // Require 2 consecutive checks when markup is not cleanly closed
 
 /**
- * Check if completion state is stable to prevent jitter
+ * Detect whether a streamed block contains cleanly closed XML or JSONL function-call markup
+ * with no dangling unclosed invocations/parameters.
  */
-const isCompletionStable = (blockId: string): boolean => {
+export const hasCleanlyClosedMarkup = (content: string): boolean => {
+  if (!content) return false;
+
+  const xmlStarts = (content.match(/<function_calls>/g) || []).length;
+  const xmlEnds = (content.match(/<\/function_calls>/g) || []).length;
+  if (xmlEnds > 0 && xmlStarts <= xmlEnds) {
+    const invokeStarts = (content.match(/<invoke\b[^>]*>/g) || []).length;
+    const invokeEnds = (content.match(/<\/invoke>/g) || []).length;
+    const paramStarts = (content.match(/<parameter\b[^>]*>/g) || []).length;
+    const paramEnds = (content.match(/<\/parameter>/g) || []).length;
+    if (invokeStarts <= invokeEnds && paramStarts <= paramEnds) {
+      return true;
+    }
+  }
+
+  const jsonStarts = (content.match(/"type"\s*:\s*"function_call_start"/g) || []).length;
+  const jsonEnds = (content.match(/\{[^{}]*"type"\s*:\s*"function_call_end"[^{}]*\}/g) || []).length;
+  if (jsonStarts > 0 && jsonEnds >= jsonStarts) {
+    return true;
+  }
+
+  return false;
+};
+
+/**
+ * Check if completion state is stable to prevent jitter.
+ * Cleanly-closed blocks stabilize after 60ms and 1 check; unclosed/incomplete streams retain
+ * the conservative 200ms / 2-check guard against premature firing.
+ */
+export const isCompletionStable = (blockId: string, content?: string): boolean => {
   const now = Date.now();
+  const hasClosedMarkup = typeof content === 'string' && hasCleanlyClosedMarkup(content);
+  const threshold = hasClosedMarkup ? COMPLETION_STABILITY_THRESHOLD : INCOMPLETE_STABILITY_THRESHOLD;
+  const requiredChecks = hasClosedMarkup ? REQUIRED_STABLE_CHECKS : INCOMPLETE_REQUIRED_STABLE_CHECKS;
   const tracker = completionStabilityTracker.get(blockId);
 
   if (!tracker) {
+    const lastUpdated = streamingLastUpdated.get(blockId);
+    if (hasClosedMarkup && lastUpdated !== undefined && now - lastUpdated >= threshold) {
+      completionStabilityTracker.set(blockId, {
+        lastCheckTime: now,
+        isStable: true,
+        consecutiveCompletionChecks: requiredChecks,
+      });
+      return true;
+    }
+
     completionStabilityTracker.set(blockId, {
       lastCheckTime: now,
       isStable: false,
-      consecutiveCompletionChecks: 1,
+      consecutiveCompletionChecks: hasClosedMarkup ? 0 : 1,
     });
     return false;
   }
 
   // Check if enough time has passed since last check
-  if (now - tracker.lastCheckTime < COMPLETION_STABILITY_THRESHOLD) {
+  if (now - tracker.lastCheckTime < threshold) {
     return false; // Too soon, not stable
   }
 
@@ -120,7 +165,7 @@ const isCompletionStable = (blockId: string): boolean => {
   tracker.lastCheckTime = now;
 
   // Consider stable after required number of checks
-  if (tracker.consecutiveCompletionChecks >= REQUIRED_STABLE_CHECKS) {
+  if (tracker.consecutiveCompletionChecks >= requiredChecks) {
     tracker.isStable = true;
     return true;
   }
@@ -135,7 +180,7 @@ const PATTERN_CACHE = {
 
 // Debounced rendering to prevent rapid-fire updates
 const renderingDebouncer = new Map<string, ReturnType<typeof setTimeout>>();
-const RENDER_DEBOUNCE_MS = 50; // 50ms debounce for smooth rendering
+const RENDER_DEBOUNCE_MS = 25; // 25ms debounce for responsive streaming rendering
 
 // Make resyncingBlocks globally accessible to prevent re-rendering during resync
 if (typeof window !== 'undefined') {
@@ -401,6 +446,7 @@ export const monitorNode = (node: HTMLElement, blockId: string): void => {
 
       // Update the last updated timestamp when content changes
       streamingLastUpdated.set(blockId, Date.now());
+      completionStabilityTracker.delete(blockId);
 
       // Remove from abruptly ended if it was previously marked
       if (abruptlyEndedStreams.has(blockId)) {
@@ -533,6 +579,7 @@ const performSeamlessCompletion = (blockId: string, finalContent: string): void 
 
       // Mark as completed
       completedStreams.set(blockId, true);
+      completionStabilityTracker.delete(blockId);
     });
   });
 };
@@ -648,11 +695,25 @@ export const resyncWithOriginalContent = (blockId: string): void => {
 
     // Only transition to complete state if there were actual content changes and we're not already complete
     if (hasContentChanges && isCurrentlyLoading && !isAlreadyComplete) {
-      // Use the seamless completion function
-      performSeamlessCompletion(blockId, originalContent);
+      if (isCompletionStable(blockId, originalContent)) {
+        // Use the seamless completion function
+        performSeamlessCompletion(blockId, originalContent);
+      } else {
+        const retryDelay = hasCleanlyClosedMarkup(originalContent)
+          ? COMPLETION_STABILITY_THRESHOLD
+          : INCOMPLETE_STABILITY_THRESHOLD;
+        setTimeout(() => {
+          if (completedStreams.has(blockId)) return;
+          const latestContent = (originalPre.textContent || originalContent).trim();
+          if (isCompletionStable(blockId, latestContent)) {
+            performSeamlessCompletion(blockId, latestContent);
+          }
+        }, retryDelay + 5);
+      }
     } else if (isAlreadyComplete || !isCurrentlyLoading) {
       // Already in a stable state, just clean up
       completedStreams.set(blockId, true);
+      completionStabilityTracker.delete(blockId);
     }
 
     // Always clean up the resync state quickly
