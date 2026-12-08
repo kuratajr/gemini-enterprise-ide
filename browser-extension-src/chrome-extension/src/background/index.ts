@@ -1550,6 +1550,9 @@ api?.runtime?.onMessage?.addListener?.((message: any, sender: RuntimeMessageSend
           ...(body.dedicatedWindow !== undefined ? { dedicatedWindow: Boolean(body.dedicatedWindow) } : {}),
           ...(body.autoWorktree !== undefined ? { autoWorktree: Boolean(body.autoWorktree) } : {}),
           ...(typeof body.repoPath === 'string' && body.repoPath.trim() ? { repoPath: body.repoPath.trim() } : {}),
+          ...(typeof body.targetSite === 'string' && body.targetSite.trim()
+            ? { targetSite: body.targetSite.trim() }
+            : {}),
         },
         sender,
       );

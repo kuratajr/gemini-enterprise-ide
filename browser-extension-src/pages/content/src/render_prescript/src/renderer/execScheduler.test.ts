@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   ToolExecBarrierScheduler,
+  consumeSpeculative,
   getActiveCount,
   getPendingCount,
+  speculateRead,
 } from './execScheduler';
 
 interface Deferred<T> {
@@ -66,11 +68,11 @@ test('consecutive readOnly tasks truly overlap in parallel and return exact valu
   assert.equal(scheduler.getPendingCount(), 0);
 });
 
-test('enforces default maxReadConcurrency of 6 and drains queued reads as slots free', async () => {
+test('enforces default maxReadConcurrency of 10 and drains queued reads as slots free', async () => {
   const scheduler = new ToolExecBarrierScheduler();
-  assert.equal(scheduler.getMaxReadConcurrency(), 6);
+  assert.equal(scheduler.getMaxReadConcurrency(), 10);
 
-  const gates = Array.from({ length: 10 }, () => createDeferred<number>());
+  const gates = Array.from({ length: 14 }, () => createDeferred<number>());
   const started: number[] = [];
   let maxObservedActive = 0;
 
@@ -85,18 +87,18 @@ test('enforces default maxReadConcurrency of 6 and drains queued reads as slots 
     }),
   );
 
-  assert.deepEqual(started, [0, 1, 2, 3, 4, 5]);
-  assert.equal(maxObservedActive, 6);
-  assert.equal(scheduler.getActiveCount(), 6);
+  assert.deepEqual(started, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  assert.equal(maxObservedActive, 10);
+  assert.equal(scheduler.getActiveCount(), 10);
   assert.equal(scheduler.getPendingCount(), 4);
 
-  // Free 2 slots -> tasks 6 and 7 should immediately start, keeping active at 6.
+  // Free 2 slots -> tasks 10 and 11 should immediately start, keeping active at 10.
   gates[1].resolve(1);
   gates[4].resolve(4);
   await flushMicrotasks();
 
-  assert.deepEqual(started, [0, 1, 2, 3, 4, 5, 6, 7]);
-  assert.equal(scheduler.getActiveCount(), 6);
+  assert.deepEqual(started, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+  assert.equal(scheduler.getActiveCount(), 10);
   assert.equal(scheduler.getPendingCount(), 2);
 
   // Resolve remaining gates.
@@ -107,13 +109,13 @@ test('enforces default maxReadConcurrency of 6 and drains queued reads as slots 
   }
 
   const results = await Promise.all(promises);
-  assert.deepEqual(results, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
-  assert.equal(maxObservedActive, 6);
+  assert.deepEqual(results, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+  assert.equal(maxObservedActive, 10);
   assert.equal(scheduler.getActiveCount(), 0);
   assert.equal(scheduler.getPendingCount(), 0);
 });
 
-test('respects custom maxReadConcurrency (number, options object, and invalid-value clamping)', async () => {
+test('respects custom maxReadConcurrency (number, options object, and 1..16 clamping)', async () => {
   const byNumber = new ToolExecBarrierScheduler(3);
   assert.equal(byNumber.getMaxReadConcurrency(), 3);
 
@@ -126,8 +128,14 @@ test('respects custom maxReadConcurrency (number, options object, and invalid-va
   const clampedNegative = new ToolExecBarrierScheduler(-10);
   assert.equal(clampedNegative.getMaxReadConcurrency(), 1);
 
+  const clampedHigh = new ToolExecBarrierScheduler(64);
+  assert.equal(clampedHigh.getMaxReadConcurrency(), 16);
+
+  const clampedHighOptions = new ToolExecBarrierScheduler({ maxReadConcurrency: 99 });
+  assert.equal(clampedHighOptions.getMaxReadConcurrency(), 16);
+
   const fallbackNaN = new ToolExecBarrierScheduler(Number.NaN);
-  assert.equal(fallbackNaN.getMaxReadConcurrency(), 6);
+  assert.equal(fallbackNaN.getMaxReadConcurrency(), 10);
 
   const gates = Array.from({ length: 5 }, () => createDeferred<void>());
   let maxObservedActive = 0;
@@ -398,4 +406,155 @@ test('re-entrant enqueue inside a running task preserves barrier ordering and ze
   // Immediately after last await settles, counts must already be zero.
   assert.equal(scheduler.getActiveCount(), 0);
   assert.equal(scheduler.getPendingCount(), 0);
+});
+
+test('speculateRead and consumeSpeculative return hit immediately and consume one-shot', async () => {
+  const scheduler = new ToolExecBarrierScheduler();
+  let calls = 0;
+
+  const p = scheduler.speculateRead('read:src/a.ts', async () => {
+    calls += 1;
+    return { content: 'hello-world' };
+  });
+
+  // Let speculative read settle before card renders.
+  const preValue = await p;
+  assert.deepEqual(preValue, { content: 'hello-world' });
+  assert.equal(calls, 1);
+  assert.equal(scheduler.getSpeculativeCount(), 1);
+
+  // First consume returns the already-resolved promise.
+  const hit = scheduler.consumeSpeculative<{ content: string }>('read:src/a.ts');
+  assert.ok(hit !== null);
+  assert.equal(hit, p);
+  assert.deepEqual(await hit, { content: 'hello-world' });
+  assert.equal(calls, 1);
+
+  // Second consume is a miss (one-shot semantics).
+  assert.equal(scheduler.consumeSpeculative('read:src/a.ts'), null);
+  assert.equal(scheduler.consumeSpeculative('read:missing.ts'), null);
+});
+
+test('speculateRead deduplicates concurrent/repeated keys without re-running task', async () => {
+  const scheduler = new ToolExecBarrierScheduler();
+  const gate = createDeferred<string>();
+  let executions = 0;
+
+  const p1 = scheduler.speculateRead('dedupe:key', () => {
+    executions += 1;
+    return gate.promise;
+  });
+  const p2 = scheduler.speculateRead('dedupe:key', () => {
+    executions += 1;
+    return Promise.resolve('should-not-run');
+  });
+
+  assert.equal(p1, p2);
+  assert.equal(executions, 1);
+  assert.equal(scheduler.getActiveCount(), 1);
+
+  const consumed = scheduler.consumeSpeculative<string>('dedupe:key');
+  assert.equal(consumed, p1);
+  gate.resolve('shared-result');
+  assert.equal(await consumed, 'shared-result');
+  assert.equal(executions, 1);
+  assert.equal(scheduler.getActiveCount(), 0);
+});
+
+test('speculateRead enforces 30s default TTL and 64-entry capacity bound', async () => {
+  let fakeNow = 1_000_000;
+  const scheduler = new ToolExecBarrierScheduler({ now: () => fakeNow });
+
+  await scheduler.speculateRead('ttl:key', async () => 'fresh');
+  // Just before 30s TTL: still valid.
+  fakeNow += 29_999;
+  assert.equal(scheduler.getSpeculativeCount(), 1);
+
+  // At 30s TTL: expired and evicted.
+  fakeNow += 1;
+  assert.equal(scheduler.consumeSpeculative('ttl:key'), null);
+  assert.equal(scheduler.getSpeculativeCount(), 0);
+
+  // Subsequent speculateRead for expired key runs fresh.
+  let rerunCount = 0;
+  await scheduler.speculateRead('ttl:key', async () => {
+    rerunCount += 1;
+    return 'refreshed';
+  });
+  assert.equal(rerunCount, 1);
+  assert.equal(await scheduler.consumeSpeculative<string>('ttl:key'), 'refreshed');
+
+  // Capacity bound: inserting 70 entries retains only the newest 64.
+  for (let i = 0; i < 70; i++) {
+    await scheduler.speculateRead(`cap:${i}`, async () => i);
+  }
+  assert.equal(scheduler.getSpeculativeCount(), 64);
+  assert.equal(scheduler.consumeSpeculative('cap:0'), null);
+  assert.equal(scheduler.consumeSpeculative('cap:5'), null);
+  assert.equal(await scheduler.consumeSpeculative<number>('cap:6'), 6);
+  assert.equal(await scheduler.consumeSpeculative<number>('cap:69'), 69);
+});
+
+test('speculateRead error isolation: async rejection and sync throw evict key without stalling peers', async () => {
+  const scheduler = new ToolExecBarrierScheduler();
+  const healthyGate = createDeferred<string>();
+
+  const pAsyncFail = scheduler.speculateRead('fail:async', async () => {
+    throw new Error('speculative-async-boom');
+  });
+  const pSyncFail = scheduler.speculateRead('fail:sync', () => {
+    throw new Error('speculative-sync-boom');
+  });
+  const pHealthy = scheduler.speculateRead('healthy:peer', () => healthyGate.promise);
+
+  await assert.rejects(pAsyncFail, /speculative-async-boom/);
+  await assert.rejects(pSyncFail, /speculative-sync-boom/);
+  await flushMicrotasks();
+
+  // Failed speculative keys are automatically evicted so consume returns null and retry runs cleanly.
+  assert.equal(scheduler.consumeSpeculative('fail:async'), null);
+  assert.equal(scheduler.consumeSpeculative('fail:sync'), null);
+
+  let retried = 0;
+  await scheduler.speculateRead('fail:async', async () => {
+    retried += 1;
+    return 'recovered';
+  });
+  assert.equal(retried, 1);
+  assert.equal(await scheduler.consumeSpeculative<string>('fail:async'), 'recovered');
+
+  healthyGate.resolve('peer-ok');
+  assert.equal(await scheduler.consumeSpeculative<string>('healthy:peer'), 'peer-ok');
+  assert.equal(scheduler.getActiveCount(), 0);
+  assert.equal(scheduler.getPendingCount(), 0);
+});
+
+test('write barrier invalidates pre-write speculative entries and module-level helpers work', async () => {
+  const scheduler = new ToolExecBarrierScheduler();
+  await scheduler.speculateRead('pre-write', async () => 'stale-v1');
+  assert.equal(scheduler.getSpeculativeCount(), 1);
+
+  await scheduler.enqueue({
+    readOnly: false,
+    task: async () => 'wrote-v2',
+  });
+  assert.equal(scheduler.consumeSpeculative('pre-write'), null);
+
+  // Module-level speculateRead / consumeSpeculative exports
+  const uniqueKey = `standalone:${Date.now()}:${Math.random()}`;
+  let standaloneRuns = 0;
+  const p1 = speculateRead(uniqueKey, async () => {
+    standaloneRuns += 1;
+    return 42;
+  });
+  const p2 = speculateRead(uniqueKey, async () => {
+    standaloneRuns += 1;
+    return 99;
+  });
+  assert.equal(p1, p2);
+  const consumed = consumeSpeculative<number>(uniqueKey);
+  assert.equal(consumed, p1);
+  assert.equal(await consumed, 42);
+  assert.equal(standaloneRuns, 1);
+  assert.equal(consumeSpeculative(uniqueKey), null);
 });

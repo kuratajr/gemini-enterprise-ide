@@ -30,6 +30,7 @@ import {
   subscribeLiveTelemetry,
   type LiveSessionTelemetry,
 } from '../../services/geTelemetry';
+import { ChatLayoutController } from '../../services/chatLayoutOptimizer';
 
 /**
  * Lit reactive element interface for `<ucs-search-bar>` on business.gemini.google.
@@ -136,6 +137,7 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
   private injectedStyleElements = new Set<HTMLStyleElement>();
   private storeUnsubscribers: Array<() => void> = [];
   private telemetryUnsubscriber: (() => void) | null = null;
+  private readonly chatLayout = new ChatLayoutController();
 
   // Swarm Worker Tab Runner state (in-memory per worker tab)
   private swarmWorker: SwarmWorkerAssignment | null = null;
@@ -232,6 +234,7 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
     this.setupTelemetrySubscription();
     this.setupSwarmWorkerRunner();
     this.setupDiagnosticsWindowListeners();
+    this.chatLayout.start('business');
 
     this.context.eventBus.emit('adapter:activated', {
       pluginName: this.name,
@@ -257,6 +260,7 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
     this.cleanupDOMObservers();
     this.cleanupUIIntegration();
     this.removeInjectedStyles();
+    this.chatLayout.stop();
     this.cleanupStoreEventListeners();
     inputChips.teardown();
 
@@ -282,6 +286,7 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
     this.cleanupDOMObservers();
     this.cleanupUIIntegration();
     this.removeInjectedStyles();
+    this.chatLayout.stop();
     this.cleanupStoreEventListeners();
     inputChips.teardown();
 

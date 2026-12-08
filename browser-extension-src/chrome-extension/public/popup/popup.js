@@ -8,6 +8,14 @@
   const extApi = api;
   const usesPromiseApi =
     typeof globalThis.browser !== 'undefined' && globalThis.browser?.runtime === api?.runtime;
+  const i18n = globalThis.GeUiI18n || null;
+
+  function t(key, vars) {
+    if (i18n && typeof i18n.t === 'function') {
+      return i18n.t(key, vars);
+    }
+    return String(key);
+  }
 
   function callExtApi(fn, ...args) {
     return new Promise((resolve, reject) => {
@@ -63,14 +71,17 @@
   const STORAGE_KEY_USAGE = 'mcp_ge_usage_v1';
   const STORAGE_KEY_DASHBOARD_TAB = 'mcp_dashboard_initial_tab';
   const STORAGE_KEY_AUTOMATION_PROFILE = 'mcp_automation_profile';
+  const STORAGE_KEY_CHAT_LAYOUT_MODE = 'mcp_chat_layout_mode';
   const STORAGE_KEY_AI_CURSOR_MODE = 'mcp_ai_cursor_mode';
   const STORAGE_KEY_SWARM_STATE = 'mcp_ge_swarm_v1';
 
-  const SPEED_ORDER = ['turbo', 'balanced', 'careful'];
+  const SPEED_ORDER = ['hyper', 'turbo', 'balanced', 'careful'];
+  const LAYOUT_ORDER = ['pro-wide', 'ultra-wide', 'native'];
   const CURSOR_ORDER = ['fast', 'normal', 'off'];
 
   const els = {
     versionLabel: document.getElementById('version-label'),
+    popupLangToggle: document.getElementById('popup-lang-toggle'),
     statusBadge: document.getElementById('status-badge'),
     statusText: document.getElementById('status-text'),
     contextBar: document.getElementById('context-bar'),
@@ -78,8 +89,12 @@
     toggleSidebarBtn: document.getElementById('toggle-sidebar-btn'),
     openDashboardBtn: document.getElementById('open-dashboard-btn'),
     dashboardUsageBadge: document.getElementById('dashboard-usage-badge'),
+    openBusinessGeminiBtn: document.getElementById('open-business-gemini-btn'),
+    openPublicGeminiBtn: document.getElementById('open-public-gemini-btn'),
     popupSpeedPill: document.getElementById('popup-speed-pill'),
     popupSpeedText: document.getElementById('popup-speed-text'),
+    popupLayoutPill: document.getElementById('popup-layout-pill'),
+    popupLayoutText: document.getElementById('popup-layout-text'),
     popupCursorPill: document.getElementById('popup-cursor-pill'),
     popupCursorText: document.getElementById('popup-cursor-text'),
     popupSwarmPill: document.getElementById('popup-swarm-pill'),
@@ -105,7 +120,6 @@
     openOptionsBtn: document.getElementById('open-options-btn'),
   };
 
-  /** @type {{ supported: boolean, host: string, sidebarVisible: boolean, displayMode: 'always' | 'on-click', autoLaunchVsCode: boolean, serverStatus: string, enabledTools: number, totalTools: number, accountLabel: string, turns5h: number, todayTurns: number, hostMode: string | null, platform: string | null, arch: string | null, activeEditor: string | null, browserFamily: string | null }} */
   let state = {
     supported: false,
     host: '',
@@ -115,7 +129,7 @@
     serverStatus: 'standby',
     enabledTools: 0,
     totalTools: 0,
-    accountLabel: 'Account hiện tại',
+    accountLabel: '',
     turns5h: 0,
     todayTurns: 0,
     hostMode: null,
@@ -123,7 +137,8 @@
     arch: null,
     activeEditor: null,
     browserFamily: null,
-    automationProfile: 'turbo',
+    automationProfile: 'hyper',
+    chatLayoutMode: 'pro-wide',
     aiCursorMode: 'fast',
     swarmBrowserActive: 0,
     swarmCliActive: 0,
@@ -143,7 +158,12 @@
 
   function normalizeAutomationProfile(value) {
     const raw = typeof value === 'string' ? value.trim().toLowerCase() : '';
-    return SPEED_ORDER.includes(raw) ? raw : 'turbo';
+    return SPEED_ORDER.includes(raw) ? raw : 'hyper';
+  }
+
+  function normalizeChatLayoutMode(value) {
+    const raw = typeof value === 'string' ? value.trim().toLowerCase() : '';
+    return LAYOUT_ORDER.includes(raw) ? raw : 'pro-wide';
   }
 
   function normalizeAiCursorMode(value) {
@@ -196,12 +216,11 @@
     }
 
     if (!targetAccountId) {
-      return { accountLabel: 'Account hiện tại', turns5h: 0, todayTurns: 0 };
+      return { accountLabel: '', turns5h: 0, todayTurns: 0 };
     }
 
     const accountLabel =
-      (typeof accounts[targetAccountId]?.label === 'string' && accounts[targetAccountId].label.trim()) ||
-      'Account hiện tại';
+      (typeof accounts[targetAccountId]?.label === 'string' && accounts[targetAccountId].label.trim()) || '';
 
     const events = Array.isArray(raw?.events) ? raw.events : [];
     const now = Date.now();
@@ -224,23 +243,26 @@
   }
 
   async function readStoredPreferences() {
+    const defaults = {
+      displayMode: 'on-click',
+      autoLaunchVsCode: false,
+      accountLabel: '',
+      turns5h: 0,
+      todayTurns: 0,
+      automationProfile: 'hyper',
+      chatLayoutMode: 'pro-wide',
+      aiCursorMode: 'fast',
+    };
     try {
       if (!api?.storage?.local?.get) {
-        return {
-          displayMode: 'on-click',
-          autoLaunchVsCode: false,
-          accountLabel: 'Account hiện tại',
-          turns5h: 0,
-          todayTurns: 0,
-          automationProfile: 'turbo',
-          aiCursorMode: 'fast',
-        };
+        return defaults;
       }
       const data = await callExtApi(api.storage.local.get.bind(api.storage.local), [
         STORAGE_KEY_DISPLAY_MODE,
         STORAGE_KEY_AUTO_LAUNCH_VSCODE,
         STORAGE_KEY_USAGE,
         STORAGE_KEY_AUTOMATION_PROFILE,
+        STORAGE_KEY_CHAT_LAYOUT_MODE,
         STORAGE_KEY_AI_CURSOR_MODE,
       ]);
       const usageSummary = summarizeUsageStore(data?.[STORAGE_KEY_USAGE]);
@@ -251,18 +273,11 @@
         turns5h: usageSummary.turns5h,
         todayTurns: usageSummary.todayTurns,
         automationProfile: normalizeAutomationProfile(data?.[STORAGE_KEY_AUTOMATION_PROFILE]),
+        chatLayoutMode: normalizeChatLayoutMode(data?.[STORAGE_KEY_CHAT_LAYOUT_MODE]),
         aiCursorMode: normalizeAiCursorMode(data?.[STORAGE_KEY_AI_CURSOR_MODE]),
       };
     } catch {
-      return {
-        displayMode: 'on-click',
-        autoLaunchVsCode: false,
-        accountLabel: 'Account hiện tại',
-        turns5h: 0,
-        todayTurns: 0,
-        automationProfile: 'turbo',
-        aiCursorMode: 'fast',
-      };
+      return defaults;
     }
   }
 
@@ -405,7 +420,7 @@
 
     if (!state.supported) {
       badge.classList.add('status-standby');
-      text.textContent = 'Standby';
+      text.textContent = t('popup.statusStandby');
       return;
     }
 
@@ -413,13 +428,14 @@
     if (normalized === 'connected') {
       badge.classList.add('status-connected');
       const count = state.totalTools > 0 ? state.enabledTools : 0;
-      text.textContent = state.totalTools > 0 ? `Connected \u00b7 ${count}` : 'Connected';
+      text.textContent =
+        state.totalTools > 0 ? t('popup.statusConnectedTools', { count }) : t('popup.statusConnected');
     } else if (normalized === 'connecting' || normalized === 'reconnecting' || normalized === 'initializing') {
       badge.classList.add('status-connecting');
-      text.textContent = 'Connecting';
+      text.textContent = t('popup.statusConnecting');
     } else {
       badge.classList.add('status-disconnected');
-      text.textContent = 'Disconnected';
+      text.textContent = t('popup.statusDisconnected');
     }
   }
 
@@ -433,7 +449,7 @@
       const pillParts = [hostLabel, osShort].filter(Boolean);
       els.hostOsBadge.textContent = pillParts.length > 0 ? pillParts.join(' \u00b7 ') : `Hub :3006 \u00b7 ${browserLabel}`;
       const tooltipParts = [
-        hostLabel ? `Host: ${hostLabel}` : 'Host: chưa kết nối',
+        hostLabel ? `Host: ${hostLabel}` : t('popup.hubHostNotConnected'),
         osShort ? `OS: ${osShort}${state.arch ? ` (${state.arch})` : ''}` : null,
         state.activeEditor ? `Editor: ${state.activeEditor}` : null,
         `Browser: ${browserLabel}`,
@@ -442,41 +458,45 @@
     }
 
     if (els.vscodeHeading) {
-      els.vscodeHeading.textContent = isDaemon ? 'Hub Daemon' : 'VS Code Hub';
+      els.vscodeHeading.textContent = isDaemon ? t('popup.hubHeadingDaemon') : t('popup.hubHeadingVscode');
     }
     if (els.hubModeHint) {
-      els.hubModeHint.textContent = isDaemon
-        ? 'Đang chạy độc lập (ge-hub) :3006'
-        : 'Khởi chạy cầu nối MCP :3006';
+      els.hubModeHint.textContent = isDaemon ? t('popup.hubHintDaemon') : t('popup.hubHintVscode');
     }
     if (els.openVsCodeLink && els.openVsCodeLabel && vsCodeFeedbackTimer === null) {
       if (isDaemon) {
         els.openVsCodeLink.removeAttribute('target');
         els.openVsCodeLink.setAttribute('href', '#servers');
-        els.openVsCodeLink.title = 'Mở Powertools Dashboard (tab Servers & Terminals)';
-        els.openVsCodeLabel.textContent = 'Hub Daemon';
+        els.openVsCodeLink.title = t('popup.hubOpenDaemonTitle');
+        els.openVsCodeLabel.textContent = t('popup.hubHeadingDaemon');
       } else {
         els.openVsCodeLink.setAttribute('target', '_blank');
         els.openVsCodeLink.setAttribute('href', 'vscode://');
-        els.openVsCodeLink.title = 'Mở VS Code để kích hoạt MCP Hub';
-        els.openVsCodeLabel.textContent = 'Mở VS Code';
+        els.openVsCodeLink.title = t('popup.hubOpenVscodeTitle');
+        els.openVsCodeLabel.textContent = t('popup.hubOpenVscode');
       }
     }
   }
 
   function render() {
+    i18n?.applyTranslations?.(document);
     renderStatusBadge();
     renderHostOsSummary();
+
+    if (els.popupLangToggle) {
+      els.popupLangToggle.textContent = t('popup.langToggleLabel');
+      els.popupLangToggle.title = t('popup.langToggleTitle');
+    }
 
     // Context bar
     if (els.contextBar && els.contextText) {
       els.contextBar.classList.toggle('context-active', state.supported);
       els.contextBar.classList.toggle('context-inactive', !state.supported);
       if (state.supported) {
-        const panelStateLabel = state.sidebarVisible ? 'Đang mở bảng' : 'Icon nổi';
+        const panelStateLabel = state.sidebarVisible ? t('popup.contextPanelOpen') : t('popup.contextOrb');
         els.contextText.textContent = state.host ? `${state.host} \u00b7 ${panelStateLabel}` : panelStateLabel;
       } else {
-        els.contextText.textContent = 'Chỉ hoạt động trên business.gemini.google';
+        els.contextText.textContent = t('popup.contextUnsupported');
       }
     }
 
@@ -487,50 +507,76 @@
       els.toggleSidebarBtn.setAttribute('aria-pressed', String(state.supported && state.sidebarVisible));
 
       if (state.supported && state.sidebarVisible) {
-        els.ctaLabel.textContent = 'Thu gọn về Icon nổi';
+        els.ctaLabel.textContent = t('popup.ctaCollapse');
         els.ctaPill.textContent = 'OPEN';
         els.ctaIconOpen.classList.add('is-hidden');
         els.ctaIconCollapse.classList.remove('is-hidden');
       } else {
-        els.ctaLabel.textContent = 'Mở bảng điều khiển';
+        els.ctaLabel.textContent = t('popup.ctaOpen');
         els.ctaPill.textContent = state.supported ? 'ORB' : '--';
         els.ctaIconOpen.classList.remove('is-hidden');
         els.ctaIconCollapse.classList.add('is-hidden');
       }
     }
 
-    // Persistent Display Mode segmented control (always enabled!)
+    // Persistent Display Mode segmented control
     if (els.modeOnClickBtn && els.modeAlwaysBtn) {
       const isOnClick = state.displayMode === 'on-click';
       els.modeOnClickBtn.setAttribute('aria-checked', String(isOnClick));
       els.modeAlwaysBtn.setAttribute('aria-checked', String(!isOnClick));
     }
 
-    // Persistent Auto-Launch VS Code switch (always enabled!)
+    // Persistent Auto-Launch VS Code switch
     if (els.autoLaunchVsCodeBtn) {
       els.autoLaunchVsCodeBtn.setAttribute('aria-checked', String(state.autoLaunchVsCode));
     }
 
     // Powertools Dashboard per-account live summary badge
     if (els.dashboardUsageBadge) {
-      els.dashboardUsageBadge.textContent = `${state.accountLabel} \u00b7 5h: ${state.turns5h} \u00b7 Hôm nay: ${state.todayTurns}`;
+      const accountDisplay = state.accountLabel || t('topbar.accountCurrent');
+      els.dashboardUsageBadge.textContent = t('popup.dashboardUsage', {
+        account: accountDisplay,
+        turns5h: state.turns5h,
+        today: state.todayTurns,
+      });
     }
 
-    // v0.7.0 Quick Pills: Speed Preset, AI Cursor, Live Swarm Agents count
+    // v0.8.0 Quick Pills: Speed (Hyper/Turbo/Balanced/Careful), Pro Chat Layout, AI Cursor, Swarm count
     if (els.popupSpeedPill && els.popupSpeedText) {
-      const labelMap = { turbo: 'Turbo', balanced: 'Balanced', careful: 'Careful' };
-      const label = labelMap[state.automationProfile] || 'Turbo';
-      els.popupSpeedText.textContent = `Speed: ${label}`;
-      els.popupSpeedPill.classList.toggle('is-done', state.automationProfile === 'turbo');
-      els.popupSpeedPill.title = `MCP Automation Speed: ${label} (bấm để chuyển Turbo → Balanced → Careful)`;
+      const labelMap = { hyper: 'Hyper', turbo: 'Turbo', balanced: 'Balanced', careful: 'Careful' };
+      const label = labelMap[state.automationProfile] || 'Hyper';
+      els.popupSpeedText.textContent = label;
+      els.popupSpeedPill.classList.toggle(
+        'is-done',
+        state.automationProfile === 'hyper' || state.automationProfile === 'turbo',
+      );
+      els.popupSpeedPill.title = t('popup.speedTitle', { label });
+    }
+
+    if (els.popupLayoutPill && els.popupLayoutText) {
+      const shortMap = {
+        'pro-wide': t('popup.layoutShortProWide'),
+        'ultra-wide': t('popup.layoutShortUltra'),
+        native: t('popup.layoutShortNative'),
+      };
+      const fullMap = {
+        'pro-wide': t('controls.layoutProWide'),
+        'ultra-wide': t('controls.layoutUltraWide'),
+        native: t('controls.layoutNative'),
+      };
+      const shortLabel = shortMap[state.chatLayoutMode] || t('popup.layoutShortProWide');
+      const fullLabel = fullMap[state.chatLayoutMode] || t('controls.layoutProWide');
+      els.popupLayoutText.textContent = shortLabel;
+      els.popupLayoutPill.classList.toggle('is-done', state.chatLayoutMode !== 'native');
+      els.popupLayoutPill.title = t('popup.layoutTitle', { label: fullLabel });
     }
 
     if (els.popupCursorPill && els.popupCursorText) {
       const labelMap = { fast: 'Fast', normal: 'Normal', off: 'Off' };
       const label = labelMap[state.aiCursorMode] || 'Fast';
-      els.popupCursorText.textContent = `Cursor: ${label}`;
+      els.popupCursorText.textContent = t('popup.cursorShort', { label });
       els.popupCursorPill.classList.toggle('is-done', state.aiCursorMode !== 'off');
-      els.popupCursorPill.title = `AI Visual Cursor: ${label} (bấm để chuyển Fast → Normal → Off)`;
+      els.popupCursorPill.title = t('popup.cursorTitle', { label });
     }
 
     if (els.popupSwarmPill && els.popupSwarmCount) {
@@ -541,7 +587,11 @@
       els.popupSwarmPill.classList.add(total > 0 ? 'status-connected' : 'status-standby');
       els.popupSwarmCount.textContent =
         total > 0 ? `Swarm: ${total} (${browserCount}T\u00b7${cliCount}C)` : 'Swarm: 0';
-      els.popupSwarmPill.title = `Active Swarm Agents: ${total} (${browserCount} GE Tabs + ${cliCount} Hub CLI) — Bấm để mở Swarm Console`;
+      els.popupSwarmPill.title = t('popup.swarmTitle', { total, tabs: browserCount, cli: cliCount });
+    }
+
+    if (els.resetOrbLabel && resetFeedbackTimer === null) {
+      els.resetOrbLabel.textContent = t('popup.orbResetBtn');
     }
   }
 
@@ -553,6 +603,7 @@
     state.turns5h = prefs.turns5h;
     state.todayTurns = prefs.todayTurns;
     state.automationProfile = prefs.automationProfile;
+    state.chatLayoutMode = prefs.chatLayoutMode;
     state.aiCursorMode = prefs.aiCursorMode;
 
     activeTabId = await queryActiveTabId();
@@ -565,7 +616,15 @@
     state.turns5h = prefs.turns5h;
     state.todayTurns = prefs.todayTurns;
     state.automationProfile = prefs.automationProfile;
+    state.chatLayoutMode = prefs.chatLayoutMode;
     state.aiCursorMode = prefs.aiCursorMode;
+    render();
+  }
+
+  async function handleToggleLanguage() {
+    const current = i18n?.getLocale?.() || 'en';
+    const next = current === 'vi' ? 'en' : 'vi';
+    await i18n?.setLocale?.(next);
     render();
   }
 
@@ -577,12 +636,57 @@
     await saveLocalPreference(STORAGE_KEY_AUTOMATION_PROFILE, next);
   }
 
+  async function handleCycleChatLayout() {
+    const idx = LAYOUT_ORDER.indexOf(state.chatLayoutMode);
+    const next = LAYOUT_ORDER[(idx + 1) % LAYOUT_ORDER.length];
+    state.chatLayoutMode = next;
+    render();
+    await saveLocalPreference(STORAGE_KEY_CHAT_LAYOUT_MODE, next);
+  }
+
   async function handleCycleAiCursor() {
     const idx = CURSOR_ORDER.indexOf(state.aiCursorMode);
     const next = CURSOR_ORDER[(idx + 1) % CURSOR_ORDER.length];
     state.aiCursorMode = next;
     render();
     await saveLocalPreference(STORAGE_KEY_AI_CURSOR_MODE, next);
+  }
+
+  async function handleOpenGeminiSite(site) {
+    const isBusiness = site === 'business';
+    const targetUrl = isBusiness ? 'https://business.gemini.google/' : 'https://gemini.google.com/app';
+    const matchHost = isBusiness ? 'business.gemini.google' : 'gemini.google.com';
+    try {
+      if (extApi?.tabs?.query) {
+        const allTabs = await callExtApi(extApi.tabs.query.bind(extApi.tabs), {});
+        const existing = Array.isArray(allTabs)
+          ? allTabs.find(tab => {
+              if (typeof tab?.id !== 'number' || typeof tab?.url !== 'string') return false;
+              try {
+                return new URL(tab.url).hostname === matchHost;
+              } catch {
+                return false;
+              }
+            })
+          : null;
+        if (existing && typeof existing.id === 'number') {
+          await callExtApi(extApi.tabs.update.bind(extApi.tabs), existing.id, { active: true });
+          if (typeof existing.windowId === 'number' && extApi.windows?.update) {
+            await callExtApi(extApi.windows.update.bind(extApi.windows), existing.windowId, { focused: true }).catch(
+              () => undefined,
+            );
+          }
+          window.close();
+          return;
+        }
+      }
+      if (extApi?.tabs?.create) {
+        await callExtApi(extApi.tabs.create.bind(extApi.tabs), { url: targetUrl });
+        window.close();
+      }
+    } catch {
+      // Ignore if tab cannot be created.
+    }
   }
 
   async function handleToggleSidebar() {
@@ -642,7 +746,7 @@
     els.openVsCodeLink.classList.add('is-done');
     els.vscodeIconDefault.classList.add('is-hidden');
     els.vscodeIconDone.classList.remove('is-hidden');
-    els.openVsCodeLabel.textContent = 'Đang mở…';
+    els.openVsCodeLabel.textContent = t('popup.hubOpening');
 
     if (vsCodeFeedbackTimer !== null) {
       clearTimeout(vsCodeFeedbackTimer);
@@ -669,7 +773,7 @@
       els.resetOrbPosBtn.classList.add('is-done');
       els.resetIconDefault.classList.add('is-hidden');
       els.resetIconDone.classList.remove('is-hidden');
-      els.resetOrbLabel.textContent = 'Đã đặt lại';
+      els.resetOrbLabel.textContent = t('popup.orbResetDone');
 
       if (resetFeedbackTimer !== null) {
         clearTimeout(resetFeedbackTimer);
@@ -680,7 +784,7 @@
         els.resetIconDefault?.classList.remove('is-hidden');
         els.resetIconDone?.classList.add('is-hidden');
         if (els.resetOrbLabel) {
-          els.resetOrbLabel.textContent = 'Đặt lại vị trí';
+          els.resetOrbLabel.textContent = t('popup.orbResetBtn');
         }
       }, 1600);
     }
@@ -699,7 +803,7 @@
       const targetUrl = targetTabName ? `${baseDashboardUrl}#${targetTabName}` : baseDashboardUrl;
       const allTabs = await callExtApi(extApi.tabs.query.bind(extApi.tabs), {});
       const targetTab = Array.isArray(allTabs)
-        ? allTabs.find(t => typeof t?.url === 'string' && t.url.startsWith(baseDashboardUrl) && typeof t.id === 'number')
+        ? allTabs.find(tab => typeof tab?.url === 'string' && tab.url.startsWith(baseDashboardUrl) && typeof tab.id === 'number')
         : null;
       if (targetTab && typeof targetTab.id === 'number') {
         await callExtApi(extApi.tabs.update.bind(extApi.tabs), targetTab.id, { active: true });
@@ -732,17 +836,22 @@
     if (!els.versionLabel) return;
     try {
       const manifest = extApi?.runtime?.getManifest?.();
-      const version = manifest?.version_name || (manifest?.version ? `v${manifest.version}` : '');
+      const rawVer = manifest?.version ? String(manifest.version).trim().replace(/^v/i, '') : '';
+      const version = rawVer ? `v${rawVer}` : manifest?.version_name || 'v0.8.0';
       els.versionLabel.textContent = version;
     } catch {
-      els.versionLabel.textContent = '';
+      els.versionLabel.textContent = 'v0.8.0';
     }
   }
 
   // Wire listeners (zero inline handlers for strict MV3 CSP)
+  els.popupLangToggle?.addEventListener('click', () => void handleToggleLanguage());
   els.toggleSidebarBtn?.addEventListener('click', handleToggleSidebar);
   els.openDashboardBtn?.addEventListener('click', () => void handleOpenDashboard());
+  els.openBusinessGeminiBtn?.addEventListener('click', () => void handleOpenGeminiSite('business'));
+  els.openPublicGeminiBtn?.addEventListener('click', () => void handleOpenGeminiSite('gemini'));
   els.popupSpeedPill?.addEventListener('click', () => void handleCycleSpeedPreset());
+  els.popupLayoutPill?.addEventListener('click', () => void handleCycleChatLayout());
   els.popupCursorPill?.addEventListener('click', () => void handleCycleAiCursor());
   els.popupSwarmPill?.addEventListener('click', () => void handleOpenDashboard('swarm'));
   els.modeOnClickBtn?.addEventListener('click', () => handleSetDisplayMode('on-click'));
@@ -751,6 +860,12 @@
   els.autoLaunchVsCodeBtn?.addEventListener('click', handleToggleAutoLaunchVsCode);
   els.resetOrbPosBtn?.addEventListener('click', handleResetOrbPosition);
   els.openOptionsBtn?.addEventListener('click', handleOpenOptions);
+
+  if (i18n && typeof i18n.onChange === 'function') {
+    i18n.onChange(() => {
+      render();
+    });
+  }
 
   try {
     api?.storage?.onChanged?.addListener((changes, areaName) => {
@@ -766,6 +881,10 @@
       }
       if (changes[STORAGE_KEY_AUTOMATION_PROFILE]) {
         state.automationProfile = normalizeAutomationProfile(changes[STORAGE_KEY_AUTOMATION_PROFILE].newValue);
+        changed = true;
+      }
+      if (changes[STORAGE_KEY_CHAT_LAYOUT_MODE]) {
+        state.chatLayoutMode = normalizeChatLayoutMode(changes[STORAGE_KEY_CHAT_LAYOUT_MODE].newValue);
         changed = true;
       }
       if (changes[STORAGE_KEY_AI_CURSOR_MODE]) {
@@ -792,5 +911,8 @@
 
   hydrateVersion();
   render();
+  if (i18n && typeof i18n.ready === 'function') {
+    void i18n.ready().then(() => render());
+  }
   void refreshState();
 })();

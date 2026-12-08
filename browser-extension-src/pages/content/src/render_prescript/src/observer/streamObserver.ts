@@ -91,13 +91,104 @@ const completionStabilityTracker = new Map<
 >();
 
 // Minimum time between completion checks to ensure stability
-const COMPLETION_STABILITY_THRESHOLD = 60; // 60ms for cleanly-closed blocks
+const COMPLETION_STABILITY_THRESHOLD_CLOSED = 25; // 25ms for cleanly-closed blocks (Hyper fast-path)
 const INCOMPLETE_STABILITY_THRESHOLD = 200; // 200ms fallback guard against jitter on incomplete streams
 const REQUIRED_STABLE_CHECKS = 1; // 1 stable check suffices once closed markup is confirmed
 const INCOMPLETE_REQUIRED_STABLE_CHECKS = 2; // Require 2 consecutive checks when markup is not cleanly closed
 
+const COMPACT_CALL_KEY_PATTERN = /"(?:tool|call)"\s*:/;
+
 /**
- * Detect whether a streamed block contains cleanly closed XML or JSONL function-call markup
+ * Scan single-line compact JSON calls (`{"tool":...}` / `{"call":...}`), allowing optional
+ * language/copy-code prefixes and mixed complete legacy JSONL lines while strictly rejecting
+ * any unclosed JSON object or trailing incomplete line.
+ */
+const hasCleanlyClosedCompactCalls = (content: string): boolean => {
+  if (!COMPACT_CALL_KEY_PATTERN.test(content)) return false;
+
+  const cleaned = content.replace(/\r\n?/g, '\n').trim().replace(/\n?```\s*$/, '').trim();
+  const firstBrace = cleaned.indexOf('{');
+  if (firstBrace === -1) return false;
+
+  let i = firstBrace;
+  let compactCallCount = 0;
+  let legacyStarts = 0;
+  let legacyEnds = 0;
+
+  while (i < cleaned.length) {
+    while (i < cleaned.length && /\s/.test(cleaned[i])) i++;
+    if (i >= cleaned.length) break;
+
+    if (cleaned[i] !== '{') {
+      return false;
+    }
+
+    const start = i;
+    let depth = 0;
+    let inString = false;
+    let escapeNext = false;
+
+    while (i < cleaned.length) {
+      const ch = cleaned[i];
+      if (escapeNext) {
+        escapeNext = false;
+      } else if (inString) {
+        if (ch === '\\') escapeNext = true;
+        else if (ch === '"') inString = false;
+      } else {
+        if (ch === '"') inString = true;
+        else if (ch === '{') depth++;
+        else if (ch === '}') {
+          depth--;
+          if (depth === 0) {
+            i++;
+            break;
+          }
+        }
+      }
+      i++;
+    }
+
+    if (depth !== 0 || inString) {
+      return false;
+    }
+
+    const slice = cleaned.slice(start, i);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(slice);
+    } catch {
+      return false;
+    }
+
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return false;
+    }
+
+    const obj = parsed as Record<string, unknown>;
+    if (typeof obj.type === 'string') {
+      if (obj.type === 'function_call_start') legacyStarts++;
+      else if (obj.type === 'function_call_end') legacyEnds++;
+    } else {
+      const toolName =
+        typeof obj.tool === 'string'
+          ? obj.tool.trim()
+          : typeof obj.call === 'string'
+            ? obj.call.trim()
+            : '';
+      if (!toolName) {
+        return false;
+      }
+      compactCallCount++;
+    }
+  }
+
+  return compactCallCount > 0 && legacyEnds >= legacyStarts;
+};
+
+/**
+ * Detect whether a streamed block contains cleanly closed XML, JSONL (`function_call_end`),
+ * or single-line compact (`{"tool":...}` / `{"call":...}`) function-call markup
  * with no dangling unclosed invocations/parameters.
  */
 export const hasCleanlyClosedMarkup = (content: string): boolean => {
@@ -115,9 +206,14 @@ export const hasCleanlyClosedMarkup = (content: string): boolean => {
     }
   }
 
+  const hasCompactHint = COMPACT_CALL_KEY_PATTERN.test(content);
   const jsonStarts = (content.match(/"type"\s*:\s*"function_call_start"/g) || []).length;
   const jsonEnds = (content.match(/\{[^{}]*"type"\s*:\s*"function_call_end"[^{}]*\}/g) || []).length;
-  if (jsonStarts > 0 && jsonEnds >= jsonStarts) {
+  if (!hasCompactHint && jsonStarts > 0 && jsonEnds >= jsonStarts) {
+    return true;
+  }
+
+  if (hasCompactHint && hasCleanlyClosedCompactCalls(content)) {
     return true;
   }
 
@@ -126,13 +222,13 @@ export const hasCleanlyClosedMarkup = (content: string): boolean => {
 
 /**
  * Check if completion state is stable to prevent jitter.
- * Cleanly-closed blocks stabilize after 60ms and 1 check; unclosed/incomplete streams retain
+ * Cleanly-closed blocks stabilize after 25ms and 1 check; unclosed/incomplete streams retain
  * the conservative 200ms / 2-check guard against premature firing.
  */
 export const isCompletionStable = (blockId: string, content?: string): boolean => {
   const now = Date.now();
   const hasClosedMarkup = typeof content === 'string' && hasCleanlyClosedMarkup(content);
-  const threshold = hasClosedMarkup ? COMPLETION_STABILITY_THRESHOLD : INCOMPLETE_STABILITY_THRESHOLD;
+  const threshold = hasClosedMarkup ? COMPLETION_STABILITY_THRESHOLD_CLOSED : INCOMPLETE_STABILITY_THRESHOLD;
   const requiredChecks = hasClosedMarkup ? REQUIRED_STABLE_CHECKS : INCOMPLETE_REQUIRED_STABLE_CHECKS;
   const tracker = completionStabilityTracker.get(blockId);
 
@@ -180,7 +276,7 @@ const PATTERN_CACHE = {
 
 // Debounced rendering to prevent rapid-fire updates
 const renderingDebouncer = new Map<string, ReturnType<typeof setTimeout>>();
-const RENDER_DEBOUNCE_MS = 25; // 25ms debounce for responsive streaming rendering
+const RENDER_DEBOUNCE_MS = 16; // 16ms debounce (~1 frame at 60Hz) for responsive streaming rendering
 
 // Make resyncingBlocks globally accessible to prevent re-rendering during resync
 if (typeof window !== 'undefined') {
@@ -196,7 +292,8 @@ const parameterContentCache = new Map<string, Map<string, string>>(); // blockId
 const cacheParameterContent = (blockId: string, content: string): void => {
   // Detect format
   const isJSON =
-    content.includes('"type"') && (content.includes('function_call_start') || content.includes('parameter'));
+    (content.includes('"type"') && (content.includes('function_call_start') || content.includes('parameter'))) ||
+    COMPACT_CALL_KEY_PATTERN.test(content);
 
   let params;
   if (isJSON) {
@@ -285,7 +382,7 @@ export const monitorNode = (node: HTMLElement, blockId: string): void => {
   if (streamingObservers.has(blockId)) return;
 
   const content = getEffectiveNodeText(node).substring(0, 100);
-  const isJSON = content.includes('"type"');
+  const isJSON = content.includes('"type"') || COMPACT_CALL_KEY_PATTERN.test(content);
 
   if (CONFIG.debug) {
     logger.debug(
@@ -329,11 +426,13 @@ export const monitorNode = (node: HTMLElement, blockId: string): void => {
     const hasOpenParameterTags =
       (currentContent.match(/<parameter[^>]*>/g) || []).length > (currentContent.match(/<\/parameter>/g) || []).length;
 
-    // Check for incomplete JSON — count starts vs ends so a stalled SECOND call is
-    // still detected once the first call's function_call_end already exists.
+    // Check for incomplete JSON — count starts vs ends for legacy JSONL, and verify
+    // single-line compact calls (`{"tool":...}` / `{"call":...}`) have no unclosed object.
     const jsonStarts = (currentContent.match(/function_call_start/g) || []).length;
     const jsonEnds = (currentContent.match(/function_call_end/g) || []).length;
-    const hasIncompleteJSON = jsonStarts > jsonEnds;
+    const hasIncompleteCompactJSON =
+      COMPACT_CALL_KEY_PATTERN.test(currentContent) && !hasCleanlyClosedCompactCalls(currentContent);
+    const hasIncompleteJSON = jsonStarts > jsonEnds || hasIncompleteCompactJSON;
 
     const isIncomplete = hasOpenFunctionCallsTag || hasOpenInvokeTag || hasOpenParameterTags || hasIncompleteJSON;
     if (isIncomplete && currentLength === lastContentLength) {
@@ -414,8 +513,9 @@ export const monitorNode = (node: HTMLElement, blockId: string): void => {
           PATTERN_CACHE.allFunctionPatterns.lastIndex = 0;
           const hasXMLPattern = PATTERN_CACHE.allFunctionPatterns.test(textContent);
           const hasJSONPattern =
-            textContent.includes('"type"') &&
-            (textContent.includes('function_call') || textContent.includes('parameter'));
+            (textContent.includes('"type"') &&
+              (textContent.includes('function_call') || textContent.includes('parameter'))) ||
+            COMPACT_CALL_KEY_PATTERN.test(textContent);
           functionCallPattern = hasXMLPattern || hasJSONPattern;
         }
 
@@ -700,7 +800,7 @@ export const resyncWithOriginalContent = (blockId: string): void => {
         performSeamlessCompletion(blockId, originalContent);
       } else {
         const retryDelay = hasCleanlyClosedMarkup(originalContent)
-          ? COMPLETION_STABILITY_THRESHOLD
+          ? COMPLETION_STABILITY_THRESHOLD_CLOSED
           : INCOMPLETE_STABILITY_THRESHOLD;
         setTimeout(() => {
           if (completedStreams.has(blockId)) return;

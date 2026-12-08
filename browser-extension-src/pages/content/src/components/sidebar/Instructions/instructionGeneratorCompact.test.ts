@@ -8,6 +8,7 @@ import {
   BROWSER_CORE_ORDER,
   IDE_CORE_ORDER,
   formatCompactParamSignature,
+  generateBrowserPrimer,
   generateInstructionReminder,
   generateInstructionsCompact,
   oneLiner,
@@ -776,6 +777,12 @@ test('splitToolNamespace recognizes dot, dunder, and all IDE/Swarm/Browser under
   assert.deepEqual(splitToolNamespace('list_projects'), { prefix: '', base: 'list_projects' });
 });
 
+const makeRepoReadFilesTool = () => ({
+  name: 'repo_read_files',
+  schema: objSchema({ paths: { type: 'array', items: { type: 'string' } } }, ['paths']),
+  description: 'Read multiple repository files in a single batch call.',
+});
+
 test('partitionToolsForCompactIndex promotes all core IDE, Swarm, and real Browser tools without truncation', () => {
   const ideTools = make33IdeTools();
   const browserTools = make11BrowserTools();
@@ -783,9 +790,10 @@ test('partitionToolsForCompactIndex promotes all core IDE, Swarm, and real Brows
   assert.equal(ideTools.length, 33);
   assert.equal(browserTools.length, 11);
 
-  const allTools = [...ideTools, ...browserTools, ...swarmTools];
+  const allTools = [...ideTools, makeRepoReadFilesTool(), ...browserTools, ...swarmTools];
   const { core, deferredGroups } = partitionToolsForCompactIndex(allTools);
 
+  assert.equal(IDE_CORE_ORDER[0], 'repo_read_files');
   assert.deepEqual(
     core.map(t => t.name),
     [...IDE_CORE_ORDER, ...BROWSER_CORE_ORDER],
@@ -913,4 +921,42 @@ test('generateInstructionReminder respects REMINDER_BUDGET_* with 33 IDE + 11 Br
   const mixedWithRtk = generateInstructionReminder(mixed, true);
   assert.ok(mixedWithRtk.length < 850, `expected mixed reminder with RTK < 850 chars, got ${mixedWithRtk.length}`);
   assert.ok(mixedWithRtk.includes('RTK:'));
+});
+
+test('compact prompt, reminder, and browser primer teach Single-Line Compact Call format with repo_read_files priority', () => {
+  const compactExample = '{"tool":"TOOL_NAME","id":1,"args":{"PARAM":"VALUE"}}';
+  const ideWithBatchRead = [...make33IdeTools(), makeRepoReadFilesTool(), ...make11BrowserTools(), ...makeSwarmTools()];
+
+  // Gemini compact prompt
+  const geminiPrompt = withHost('gemini.google.com', () =>
+    generateInstructionsCompact(makeWebCodexTools(), '', false, false),
+  );
+  assert.ok(geminiPrompt.includes(compactExample), 'compact prompt must teach single-line compact format');
+  assert.ok(!geminiPrompt.includes('function_call_start'), 'compact prompt must not emit legacy 4-line format');
+  assert.ok(!geminiPrompt.includes('"type": "description"'), 'compact prompt must have zero wasted description line');
+  assert.ok(geminiPrompt.length < 3020, `expected Gemini compact prompt < 3020 chars, got ${geminiPrompt.length}`);
+
+  // Claude compact prompt with repo_read_files promoted first in IDE_CORE_ORDER
+  const claudeIdePrompt = withHost('claude.ai', () =>
+    generateInstructionsCompact(ideWithBatchRead, '', false, false),
+  );
+  assert.ok(claudeIdePrompt.includes(compactExample));
+  assert.ok(!claudeIdePrompt.includes('function_call_start'));
+  assert.ok(claudeIdePrompt.includes('- repo_read_files(paths: string[]) —'));
+  assert.ok(
+    claudeIdePrompt.indexOf('- repo_read_files(') < claudeIdePrompt.indexOf('- repo_read_file('),
+    'repo_read_files must appear ahead of repo_read_file in core index',
+  );
+
+  // Mid-conversation reminder uses single-line format and stays strictly within REMINDER_BUDGET_*
+  const reminder = generateInstructionReminder(ideWithBatchRead, false);
+  assert.ok(reminder.includes(compactExample), 'reminder must teach single-line compact format');
+  assert.ok(!reminder.includes('function_call_start'), 'reminder must not emit legacy 4-line format');
+  assert.ok(reminder.includes('repo_read_files'));
+  assert.ok(reminder.length < 760, `expected reminder < 760 chars, got ${reminder.length}`);
+
+  // Browser primer inherits single-line compact CALL_FORMAT
+  const primer = withHost('gemini.google.com', () => generateBrowserPrimer(make11BrowserTools()));
+  assert.ok(primer.includes(compactExample), 'browser primer must use single-line compact CALL_FORMAT');
+  assert.ok(!primer.includes('function_call_start'));
 });

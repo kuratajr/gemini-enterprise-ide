@@ -5,6 +5,16 @@ import { createLogger } from '@extension/shared/lib/logger';
 import { inputChips } from '../../services/input-chips';
 import { notifyGeminiSubmission } from '../../render_prescript/src/provenance/geminiTurnGate';
 import { isFirstTurnIdMigration, isSameConversationHref } from '../../render_prescript/src/provenance/conversationRoute';
+import { useConnectionStore } from '../../stores/connection.store';
+import { useToolStore } from '../../stores/tool.store';
+import { useUIStore } from '../../stores/ui.store';
+import { generateInstructionsForPreferences } from '../../components/sidebar/Instructions/instructionPipeline';
+import {
+  CHAT_LAYOUT_STORAGE_KEY,
+  ChatLayoutController,
+  normalizeChatLayoutMode,
+  type ChatLayoutMode,
+} from '../../services/chatLayoutOptimizer';
 
 /**
  * Gemini Adapter for Google Gemini (gemini.google.com)
@@ -23,7 +33,32 @@ const SUBMIT_READY_TIMEOUT_MS = 4000;
 /** Bound for waiting on Gemini's Stop control to clear when a tool finishes before streaming ends. */
 const STOP_CLEAR_TIMEOUT_MS = 15000;
 /** Re-evaluation cadence while waiting for the composer to settle. */
-const SUBMIT_POLL_INTERVAL_MS = 120;
+const SUBMIT_POLL_INTERVAL_MS = 50;
+
+export const AUTO_INJECT_FIRST_TURN_KEY = 'mcp_auto_inject_first_turn';
+const TELEMETRY_PILL_ID = 'mcp-gemini-telemetry-pill';
+const SWARM_WORKER_BADGE_ID = 'mcp-swarm-worker-badge';
+const SWARM_SETTLE_MS = 600;
+const SWARM_POLL_INTERVAL_MS = 150;
+const SWARM_REPORT_MAX_CHARS = 12000;
+const SWARM_KEEPALIVE_PORT_NAME = 'mcp-swarm-worker-keepalive';
+const SWARM_KEEPALIVE_PING_MS = 20_000;
+const AUTO_INJECT_SELECTION_SYNC_MS = 20;
+const AUTO_INJECT_RECONCILE_DELAY_MS = 60;
+const AUTO_INJECT_SUBMIT_WAIT_MS = 600;
+const OBSERVER_REINJECT_DEBOUNCE_MS = 150;
+
+function getBrowserApi(): any {
+  return (globalThis as any).browser ?? (globalThis as any).chrome;
+}
+
+interface SwarmWorkerAssignment {
+  workerName: string;
+  role?: string;
+  brief: string;
+  model?: string;
+  worktreePath?: string;
+}
 
 /**
  * Words that mean a control is NOT the send action. Checked before any send hint so a control
@@ -75,8 +110,50 @@ export class GeminiAdapter extends BaseAdapterPlugin {
 
   // State management integration
   private mcpPopoverContainer: HTMLElement | null = null;
+  private telemetryPillElement: HTMLButtonElement | null = null;
+  private popoverRoot: { unmount: () => void } | null = null;
   private mutationObserver: MutationObserver | null = null;
   private popoverCheckInterval: NodeJS.Timeout | null = null;
+  private observerDebounceTimeoutId: ReturnType<typeof setTimeout> | null = null;
+  private storeUnsubscribers: Array<() => void> = [];
+  private layoutStorageChangeHandler:
+    | ((changes: Record<string, { oldValue?: unknown; newValue?: unknown }>, areaName: string) => void)
+    | null = null;
+
+  // Pro Chat Layout optimizer controller
+  private readonly chatLayout = new ChatLayoutController();
+
+  // First-turn MCP auto-inject state & capture listeners
+  private autoInjectFirstTurn: boolean = true;
+  private isAutoInjectingFirstTurn: boolean = false;
+  private injectedFirstTurnUrl: string | null = null;
+  private injectedComposerElement: HTMLElement | null = null;
+  private firstTurnListenersSetup: boolean = false;
+  private firstTurnKeydownHandler: ((event: KeyboardEvent) => void) | null = null;
+  private firstTurnClickHandler: ((event: MouseEvent) => void) | null = null;
+  private firstTurnStorageChangeHandler:
+    | ((changes: Record<string, { oldValue?: unknown; newValue?: unknown }>, areaName: string) => void)
+    | null = null;
+
+  // Swarm Worker Tab Runner state (in-memory per worker tab)
+  private swarmWorker: SwarmWorkerAssignment | null = null;
+  private swarmWorkerBadge: HTMLElement | null = null;
+  private swarmTaskQueue: Promise<void> = Promise.resolve();
+  private swarmCancelled: boolean = false;
+  private swarmKeepalivePort: {
+    postMessage?: (msg: unknown) => void;
+    disconnect?: () => void;
+    onDisconnect?: { addListener?: (fn: () => void) => void };
+  } | null = null;
+  private swarmKeepaliveTimer: ReturnType<typeof setInterval> | null = null;
+  private swarmKeepaliveReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private swarmRuntimeMessageHandler:
+    | ((
+        message: any,
+        sender: any,
+        sendResponse: (response?: any) => void,
+      ) => boolean | void)
+    | null = null;
   
   // Setup state tracking
   private storeEventListenersSetup: boolean = false;
@@ -136,12 +213,23 @@ export class GeminiAdapter extends BaseAdapterPlugin {
     await super.activate();
     this.context.logger.debug(`Activating Gemini adapter instance #${this.instanceId}...`);
 
-    // Inject Gemini-specific button styles
+    // Ensure tracking & store listeners are running (supports re-activation after deactivate())
+    this.lastUrl = window.location.href;
+    this.setupUrlTracking();
+    this.setupStoreEventListeners();
+
+    // Start Pro Chat Layout optimizer for gemini.google.com
+    this.chatLayout.start('gemini');
+
+    // Inject Gemini-specific button & telemetry pill styles
     this.injectGeminiButtonStyles();
 
-    // Set up DOM observers and UI integration
+    // Set up DOM observers, UI integration, telemetry subscriptions, first-turn auto-inject & Swarm runner
     this.setupDOMObservers();
     this.setupUIIntegration();
+    this.setupTelemetrySubscriptions();
+    this.setupFirstTurnAutoInject();
+    this.setupSwarmWorkerRunner();
 
     // Emit activation event for store synchronization
     this.context.eventBus.emit('adapter:activated', {
@@ -160,7 +248,11 @@ export class GeminiAdapter extends BaseAdapterPlugin {
     await super.deactivate();
     this.context.logger.debug('Deactivating Gemini adapter...');
 
-    // Clean up UI integration
+    // Clean up layout, Swarm runner, first-turn auto-inject, telemetry & UI integration
+    this.chatLayout.stop();
+    this.cleanupSwarmWorkerRunner();
+    this.cleanupFirstTurnAutoInject();
+    this.cleanupTelemetrySubscriptions();
     this.cleanupUIIntegration();
     this.cleanupDOMObservers();
     inputChips.teardown();
@@ -194,6 +286,10 @@ export class GeminiAdapter extends BaseAdapterPlugin {
     }
 
     // Final cleanup
+    this.chatLayout.stop();
+    this.cleanupSwarmWorkerRunner();
+    this.cleanupFirstTurnAutoInject();
+    this.cleanupTelemetrySubscriptions();
     this.cleanupUIIntegration();
     this.cleanupDOMObservers();
     inputChips.teardown();
@@ -1088,6 +1184,151 @@ export class GeminiAdapter extends BaseAdapterPlugin {
         text-align: left;
         flex: 1;
       }
+
+      /* Compact Telemetry & Layout Pill next to MCP button */
+      .mcp-gemini-telemetry-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        height: 32px;
+        padding: 0 11px;
+        margin: 0 4px 0 2px;
+        border: 1px solid rgba(60, 64, 67, 0.16);
+        border-radius: 9999px;
+        background: rgba(248, 250, 252, 0.88);
+        color: #3c4043;
+        font-family: 'Google Sans', Roboto, Arial, sans-serif;
+        font-size: 12px;
+        font-weight: 500;
+        line-height: 1;
+        white-space: nowrap;
+        cursor: pointer;
+        user-select: none;
+        transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease, transform 0.12s ease;
+        position: relative;
+        z-index: 1;
+        flex-shrink: 0;
+      }
+
+      .mcp-gemini-telemetry-pill:hover {
+        background: rgba(241, 245, 249, 0.98);
+        border-color: rgba(26, 115, 232, 0.38);
+        color: #1f1f1f;
+      }
+
+      .mcp-gemini-telemetry-pill:active {
+        transform: scale(0.97);
+      }
+
+      .mcp-gemini-telemetry-pill:focus-visible {
+        outline: 2px solid #1a73e8;
+        outline-offset: 2px;
+      }
+
+      .mcp-gemini-telemetry-pill .mcp-gemini-pill-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 9999px;
+        background: #94a3b8;
+        flex-shrink: 0;
+        transition: background-color 0.16s ease, box-shadow 0.16s ease;
+      }
+
+      .mcp-gemini-telemetry-pill.state-connected .mcp-gemini-pill-dot {
+        background: #059669;
+        box-shadow: 0 0 0 2px rgba(5, 150, 105, 0.18);
+      }
+
+      .mcp-gemini-telemetry-pill.state-connecting .mcp-gemini-pill-dot {
+        background: #d97706;
+        box-shadow: 0 0 0 2px rgba(217, 119, 6, 0.2);
+      }
+
+      .mcp-gemini-telemetry-pill.state-disconnected .mcp-gemini-pill-dot {
+        background: #e11d48;
+      }
+
+      .mcp-gemini-telemetry-pill.state-disabled .mcp-gemini-pill-dot {
+        background: #94a3b8;
+      }
+
+      .mcp-gemini-telemetry-pill .mcp-gemini-pill-sep {
+        opacity: 0.45;
+      }
+
+      .mcp-gemini-telemetry-pill .mcp-gemini-pill-layout {
+        color: #5f6368;
+        font-weight: 500;
+      }
+
+      @media (prefers-color-scheme: dark) {
+        .mcp-gemini-telemetry-pill {
+          background: rgba(30, 34, 45, 0.86);
+          border-color: rgba(255, 255, 255, 0.14);
+          color: #e2e8f0;
+        }
+
+        .mcp-gemini-telemetry-pill:hover {
+          background: rgba(40, 46, 60, 0.96);
+          border-color: rgba(52, 211, 153, 0.44);
+          color: #f8fafc;
+        }
+
+        .mcp-gemini-telemetry-pill.state-connected .mcp-gemini-pill-dot {
+          background: #34d399;
+          box-shadow: 0 0 0 2px rgba(52, 211, 153, 0.22);
+        }
+
+        .mcp-gemini-telemetry-pill.state-connecting .mcp-gemini-pill-dot {
+          background: #fbbf24;
+        }
+
+        .mcp-gemini-telemetry-pill.state-disconnected .mcp-gemini-pill-dot {
+          background: #fb7185;
+        }
+
+        .mcp-gemini-telemetry-pill .mcp-gemini-pill-layout {
+          color: #94a3b8;
+        }
+      }
+
+      body.dark-theme .mcp-gemini-telemetry-pill {
+        background: rgba(30, 34, 45, 0.86);
+        border-color: rgba(255, 255, 255, 0.14);
+        color: #e2e8f0;
+      }
+
+      body.dark-theme .mcp-gemini-telemetry-pill:hover {
+        background: rgba(40, 46, 60, 0.96);
+        border-color: rgba(52, 211, 153, 0.44);
+        color: #f8fafc;
+      }
+
+      body.dark-theme .mcp-gemini-telemetry-pill.state-connected .mcp-gemini-pill-dot {
+        background: #34d399;
+        box-shadow: 0 0 0 2px rgba(52, 211, 153, 0.22);
+      }
+
+      body.dark-theme .mcp-gemini-telemetry-pill.state-connecting .mcp-gemini-pill-dot {
+        background: #fbbf24;
+      }
+
+      body.dark-theme .mcp-gemini-telemetry-pill.state-disconnected .mcp-gemini-pill-dot {
+        background: #fb7185;
+      }
+
+      body.dark-theme .mcp-gemini-telemetry-pill .mcp-gemini-pill-layout {
+        color: #94a3b8;
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .mcp-gemini-telemetry-pill {
+          transition: none;
+        }
+        .mcp-gemini-telemetry-pill:active {
+          transform: none;
+        }
+      }
     `;
   }
 
@@ -1174,22 +1415,18 @@ export class GeminiAdapter extends BaseAdapterPlugin {
     this.mutationObserver = new MutationObserver((mutations) => {
       let shouldReinject = false;
 
-      mutations.forEach((mutation) => {
+      for (const mutation of mutations) {
         if (mutation.type === 'childList') {
-          // Check if our MCP popover was removed
-          if (!document.getElementById('mcp-popover-container')) {
+          // Check if our MCP popover or telemetry pill was removed by Angular re-render
+          if (!document.getElementById('mcp-popover-container') || !this.isTelemetryPillInjected()) {
             shouldReinject = true;
+            break;
           }
         }
-      });
+      }
 
       if (shouldReinject) {
-        // Only attempt re-injection if we can find an insertion point
-        const insertionPoint = this.findButtonInsertionPoint();
-        if (insertionPoint) {
-          this.context.logger.debug('MCP popover removed, attempting to re-inject');
-          this.setupUIIntegration();
-        }
+        this.scheduleDebouncedReinjection();
       }
     });
 
@@ -1200,6 +1437,23 @@ export class GeminiAdapter extends BaseAdapterPlugin {
     });
     
     this.domObserversSetup = true;
+  }
+
+  private scheduleDebouncedReinjection(): void {
+    if (this.observerDebounceTimeoutId) return;
+    this.observerDebounceTimeoutId = setTimeout(() => {
+      this.observerDebounceTimeoutId = null;
+      if (this.currentStatus !== 'active') return;
+      const insertionPoint = this.findButtonInsertionPoint();
+      if (!insertionPoint) return;
+
+      if (!document.getElementById('mcp-popover-container')) {
+        this.context.logger.debug('MCP popover removed, attempting to re-inject');
+        this.injectMCPPopover(insertionPoint);
+      } else if (!this.isTelemetryPillInjected()) {
+        this.injectTelemetryPill(insertionPoint);
+      }
+    }, OBSERVER_REINJECT_DEBOUNCE_MS);
   }
 
   private setupUIIntegration(): void {
@@ -1260,6 +1514,12 @@ export class GeminiAdapter extends BaseAdapterPlugin {
       // Check if popover already exists
       if (document.getElementById('mcp-popover-container')) {
         this.context.logger.debug('MCP popover already exists');
+        if (!this.isTelemetryPillInjected()) {
+          const insertionPoint = this.findButtonInsertionPoint();
+          if (insertionPoint) {
+            this.injectTelemetryPill(insertionPoint);
+          }
+        }
         return;
       }
 
@@ -1298,14 +1558,32 @@ export class GeminiAdapter extends BaseAdapterPlugin {
   private cleanupDOMObservers(): void {
     this.context.logger.debug('Cleaning up DOM observers for Gemini adapter');
 
+    if (this.observerDebounceTimeoutId) {
+      clearTimeout(this.observerDebounceTimeoutId);
+      this.observerDebounceTimeoutId = null;
+    }
+
     if (this.mutationObserver) {
       this.mutationObserver.disconnect();
       this.mutationObserver = null;
     }
   }
 
+  private unmountPopoverRoot(): void {
+    if (!this.popoverRoot) return;
+    try {
+      this.popoverRoot.unmount();
+    } catch {
+      // ignore unmount error if host root was already detached
+    }
+    this.popoverRoot = null;
+  }
+
   private cleanupUIIntegration(): void {
     this.context.logger.debug('Cleaning up UI integration for Gemini adapter');
+
+    this.unmountPopoverRoot();
+    this.cleanupTelemetryPill();
 
     // Remove MCP popover if it exists
     const popoverContainer = document.getElementById('mcp-popover-container');
@@ -1402,6 +1680,9 @@ export class GeminiAdapter extends BaseAdapterPlugin {
       // Render the React MCP Popover using the new architecture
       this.renderMCPPopover(reactContainer);
 
+      // Inject lightweight Telemetry & Layout Pill beside the MCP button
+      this.injectTelemetryPill(insertionPoint);
+
       this.context.logger.debug('MCP popover injected and rendered successfully');
     } catch (error) {
       this.context.logger.error('Failed to inject MCP popover:', error);
@@ -1427,8 +1708,15 @@ export class GeminiAdapter extends BaseAdapterPlugin {
               activeClassName: 'mcp-button-active'
             };
 
+            // Guard against adapter deactivation or container detachment during dynamic import
+            if (this.currentStatus !== 'active' || !container.isConnected) {
+              return;
+            }
+
             // Create React root and render
+            this.unmountPopoverRoot();
             const root = ReactDOM.createRoot(container);
+            this.popoverRoot = root;
             root.render(
               React.createElement(MCPPopover, {
                 toggleStateManager: toggleStateManager,
@@ -1454,34 +1742,38 @@ export class GeminiAdapter extends BaseAdapterPlugin {
 
   private createToggleStateManager() {
     const context = this.context;
+    const getUIStore = () =>
+      typeof context.stores.ui?.getState === 'function'
+        ? context.stores.ui.getState()
+        : useUIStore.getState();
 
     // Create the state manager object
     const stateManager = {
       getState: () => {
         try {
-          // Get state from UI store - MCP enabled state should be the persistent MCP toggle state
-          const uiState = context.stores.ui;
-          
-          // Get the persistent MCP enabled state and other preferences
+          const uiState = getUIStore();
           const mcpEnabled = uiState?.mcpEnabled ?? false;
-          const autoSubmitEnabled = uiState?.preferences?.autoSubmit ?? false;
+          const autoInsert = uiState?.preferences?.autoInsert ?? false;
+          const autoSubmit = uiState?.preferences?.autoSubmit ?? false;
+          const autoExecute = uiState?.preferences?.autoExecute ?? false;
 
-          context.logger.debug(`Getting MCP toggle state: mcpEnabled=${mcpEnabled}, autoSubmit=${autoSubmitEnabled}`);
+          context.logger.debug(
+            `Getting MCP toggle state: mcpEnabled=${mcpEnabled}, autoInsert=${autoInsert}, autoSubmit=${autoSubmit}, autoExecute=${autoExecute}`
+          );
 
           return {
-            mcpEnabled: mcpEnabled, // Use the persistent MCP state
-            autoInsert: autoSubmitEnabled,
-            autoSubmit: autoSubmitEnabled,
-            autoExecute: false // Default for now, can be extended
+            mcpEnabled,
+            autoInsert,
+            autoSubmit,
+            autoExecute,
           };
         } catch (error) {
           context.logger.error('Error getting toggle state:', error);
-          // Return safe defaults in case of error
           return {
             mcpEnabled: false,
             autoInsert: false,
             autoSubmit: false,
-            autoExecute: false
+            autoExecute: false,
           };
         }
       },
@@ -1490,71 +1782,59 @@ export class GeminiAdapter extends BaseAdapterPlugin {
         context.logger.debug(`Setting MCP ${enabled ? 'enabled' : 'disabled'} - controlling sidebar visibility via MCP state`);
 
         try {
-          // Primary method: Control MCP state through UI store (which will automatically control sidebar)
-          if (context.stores.ui?.setMCPEnabled) {
-            context.stores.ui.setMCPEnabled(enabled, 'mcp-popover-toggle');
-            context.logger.debug(`MCP state set to: ${enabled} via UI store`);
-          } else {
-            context.logger.warn('UI store setMCPEnabled method not available');
-            
-            // Fallback: Control sidebar visibility directly if MCP state setter not available
-            if (context.stores.ui?.setSidebarVisibility) {
-              context.stores.ui.setSidebarVisibility(enabled, 'mcp-popover-toggle-fallback');
-              context.logger.debug(`Sidebar visibility set to: ${enabled} via UI store fallback`);
+          const uiState = getUIStore();
+          if (uiState?.setMCPEnabled) {
+            if (uiState.mcpEnabled !== enabled) {
+              uiState.setMCPEnabled(enabled, 'mcp-popover-toggle');
             }
+          } else if (uiState?.setSidebarVisibility) {
+            uiState.setSidebarVisibility(enabled, 'mcp-popover-toggle-fallback');
           }
 
-          // Secondary method: Control through global sidebar manager as additional safeguard
           const sidebarManager = (window as any).activeSidebarManager;
           if (sidebarManager) {
             if (enabled) {
-              context.logger.debug('Showing sidebar via activeSidebarManager');
               sidebarManager.show().catch((error: any) => {
                 context.logger.error('Error showing sidebar:', error);
               });
             } else {
-              context.logger.debug('Hiding sidebar via activeSidebarManager');
-              sidebarManager.hide().catch((error: any) => {
+              Promise.resolve(sidebarManager.hide()).catch((error: any) => {
                 context.logger.error('Error hiding sidebar:', error);
               });
             }
-          } else {
-            context.logger.warn('activeSidebarManager not available on window - will rely on UI store only');
           }
-
-          context.logger.debug(`MCP toggle completed: MCP ${enabled ? 'enabled' : 'disabled'}, sidebar ${enabled ? 'shown' : 'hidden'}`);
         } catch (error) {
           context.logger.error('Error in setMCPEnabled:', error);
         }
 
         stateManager.updateUI();
+        this.updateTelemetryPill();
       },
 
       setAutoInsert: (enabled: boolean) => {
         context.logger.debug(`Setting Auto Insert ${enabled ? 'enabled' : 'disabled'}`);
-
-        // Update preferences through store
-        if (context.stores.ui?.updatePreferences) {
-          context.stores.ui.updatePreferences({ autoSubmit: enabled });
+        const uiState = getUIStore();
+        if (uiState?.updatePreferences && uiState?.preferences?.autoInsert !== enabled) {
+          uiState.updatePreferences({ autoInsert: enabled });
         }
-
         stateManager.updateUI();
       },
 
       setAutoSubmit: (enabled: boolean) => {
         context.logger.debug(`Setting Auto Submit ${enabled ? 'enabled' : 'disabled'}`);
-
-        // Update preferences through store
-        if (context.stores.ui?.updatePreferences) {
-          context.stores.ui.updatePreferences({ autoSubmit: enabled });
+        const uiState = getUIStore();
+        if (uiState?.updatePreferences && uiState?.preferences?.autoSubmit !== enabled) {
+          uiState.updatePreferences({ autoSubmit: enabled });
         }
-
         stateManager.updateUI();
       },
 
       setAutoExecute: (enabled: boolean) => {
         context.logger.debug(`Setting Auto Execute ${enabled ? 'enabled' : 'disabled'}`);
-        // Can be extended to handle auto execute functionality
+        const uiState = getUIStore();
+        if (uiState?.updatePreferences && uiState?.preferences?.autoExecute !== enabled) {
+          uiState.updatePreferences({ autoExecute: enabled });
+        }
         stateManager.updateUI();
       },
 
@@ -1787,15 +2067,1217 @@ export class GeminiAdapter extends BaseAdapterPlugin {
         this.injectMCPPopoverWithRetry(3);
       } else {
         this.context.logger.debug('MCP popover is still present after navigation');
+        if (!this.isTelemetryPillInjected()) {
+          const insertionPoint = this.findButtonInsertionPoint();
+          if (insertionPoint) {
+            this.injectTelemetryPill(insertionPoint);
+          }
+        } else {
+          this.updateTelemetryPill();
+        }
       }
     } catch (error) {
       this.context.logger.error('Error ensuring MCP popover connection:', error);
     }
   }
 
+  // --- Lightweight Telemetry & Layout Pill (#mcp-gemini-telemetry-pill) ---
+
+  private isTelemetryPillInjected(): boolean {
+    if (this.telemetryPillElement?.isConnected) return true;
+    return Boolean(document.getElementById(TELEMETRY_PILL_ID));
+  }
+
+  private setupTelemetrySubscriptions(): void {
+    this.cleanupTelemetrySubscriptions();
+
+    try {
+      this.storeUnsubscribers.push(
+        useConnectionStore.subscribe(() => {
+          this.updateTelemetryPill();
+        }),
+      );
+      this.storeUnsubscribers.push(
+        useToolStore.subscribe(() => {
+          this.updateTelemetryPill();
+        }),
+      );
+      this.storeUnsubscribers.push(
+        useUIStore.subscribe(() => {
+          this.updateTelemetryPill();
+        }),
+      );
+    } catch {
+      // ignore if store subscription fails during teardown
+    }
+
+    const browserApi = getBrowserApi();
+    if (browserApi?.storage?.onChanged?.addListener) {
+      this.layoutStorageChangeHandler = (changes, areaName) => {
+        if (areaName === 'local' && changes?.[CHAT_LAYOUT_STORAGE_KEY]) {
+          this.updateTelemetryPill();
+        }
+      };
+      try {
+        browserApi.storage.onChanged.addListener(this.layoutStorageChangeHandler);
+      } catch {
+        this.layoutStorageChangeHandler = null;
+      }
+    }
+
+    this.updateTelemetryPill();
+  }
+
+  private cleanupTelemetrySubscriptions(): void {
+    for (const unsub of this.storeUnsubscribers) {
+      try {
+        unsub();
+      } catch {
+        // ignore
+      }
+    }
+    this.storeUnsubscribers = [];
+
+    if (this.layoutStorageChangeHandler) {
+      const browserApi = getBrowserApi();
+      try {
+        browserApi?.storage?.onChanged?.removeListener?.(this.layoutStorageChangeHandler);
+      } catch {
+        // ignore invalidated extension context
+      }
+      this.layoutStorageChangeHandler = null;
+    }
+  }
+
+  private openSidebarFallback(toggle: boolean): void {
+    try {
+      const uiState = useUIStore.getState();
+      const targetVisible = toggle ? !uiState.sidebar.isVisible : true;
+      uiState.setSidebarVisibility(targetVisible, 'telemetry-pill');
+
+      const sidebarManager = (window as any).activeSidebarManager;
+      if (sidebarManager) {
+        if (targetVisible) {
+          Promise.resolve(sidebarManager.show?.()).catch(() => undefined);
+        } else {
+          Promise.resolve(sidebarManager.hide?.()).catch(() => undefined);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  private cycleChatLayoutMode(): void {
+    const order: ChatLayoutMode[] = ['pro-wide', 'ultra-wide', 'native'];
+    const current = normalizeChatLayoutMode(this.chatLayout.getMode());
+    const next = order[(order.indexOf(current) + 1) % order.length];
+    this.chatLayout.setMode(next);
+
+    try {
+      const browserApi = getBrowserApi();
+      const maybePromise = browserApi?.storage?.local?.set?.({ [CHAT_LAYOUT_STORAGE_KEY]: next });
+      if (maybePromise && typeof maybePromise.catch === 'function') {
+        maybePromise.catch(() => undefined);
+      }
+    } catch {
+      // ignore invalidated context
+    }
+
+    this.updateTelemetryPill();
+  }
+
+  private injectTelemetryPill(insertionPoint: { container: Element; insertAfter: Element | null }): void {
+    if (this.currentStatus !== 'active') return;
+    if (this.isTelemetryPillInjected()) return;
+
+    try {
+      const pill = document.createElement('button');
+      pill.id = TELEMETRY_PILL_ID;
+      pill.type = 'button';
+      pill.className = 'mcp-gemini-telemetry-pill state-disconnected';
+      pill.setAttribute('aria-label', 'MCP Hub status & Pro Chat Layout (open Powertools Dashboard)');
+
+      const dot = document.createElement('span');
+      dot.className = 'mcp-gemini-pill-dot';
+      dot.setAttribute('aria-hidden', 'true');
+
+      const statusSpan = document.createElement('span');
+      statusSpan.className = 'mcp-gemini-pill-status';
+      statusSpan.textContent = 'Hub';
+
+      const sepSpan = document.createElement('span');
+      sepSpan.className = 'mcp-gemini-pill-sep';
+      sepSpan.setAttribute('aria-hidden', 'true');
+      sepSpan.textContent = '·';
+
+      const layoutSpan = document.createElement('span');
+      layoutSpan.className = 'mcp-gemini-pill-layout';
+      layoutSpan.textContent = 'Wide';
+
+      pill.appendChild(dot);
+      pill.appendChild(statusSpan);
+      pill.appendChild(sepSpan);
+      pill.appendChild(layoutSpan);
+
+      pill.addEventListener('click', event => {
+        event.preventDefault();
+        event.stopPropagation();
+
+        if (event.altKey) {
+          this.cycleChatLayoutMode();
+          return;
+        }
+        if (event.shiftKey) {
+          this.openSidebarFallback(true);
+          return;
+        }
+
+        const browserApi = getBrowserApi();
+        try {
+          if (browserApi?.runtime?.id && typeof browserApi.runtime.sendMessage === 'function') {
+            const p = browserApi.runtime.sendMessage({ type: 'mcp:open-dashboard' });
+            if (p && typeof (p as Promise<unknown>).catch === 'function') {
+              (p as Promise<unknown>).catch(() => {
+                this.openSidebarFallback(false);
+              });
+            }
+            return;
+          }
+        } catch {
+          // fall through to sidebar fallback
+        }
+        this.openSidebarFallback(false);
+      });
+
+      const popover = this.mcpPopoverContainer?.isConnected
+        ? this.mcpPopoverContainer
+        : document.getElementById('mcp-popover-container');
+      if (popover && popover.parentNode) {
+        popover.parentNode.insertBefore(pill, popover.nextSibling);
+      } else {
+        const { container, insertAfter } = insertionPoint;
+        if (insertAfter && insertAfter.parentNode === container) {
+          container.insertBefore(pill, insertAfter.nextSibling);
+        } else {
+          container.appendChild(pill);
+        }
+      }
+
+      this.telemetryPillElement = pill;
+      this.updateTelemetryPill();
+    } catch (error) {
+      this.context.logger.debug('Failed to inject Gemini telemetry pill:', error);
+    }
+  }
+
+  private updateTelemetryPill(): void {
+    const pill = this.telemetryPillElement?.isConnected
+      ? this.telemetryPillElement
+      : (document.getElementById(TELEMETRY_PILL_ID) as HTMLButtonElement | null);
+    if (!pill) return;
+    this.telemetryPillElement = pill;
+
+    const connStatus = useConnectionStore.getState().status;
+    const toolState = useToolStore.getState();
+    const enabledCount = toolState.availableTools.filter(t => toolState.enabledTools.has(t.name)).length;
+    const uiState = useUIStore.getState();
+    const mcpEnabled = uiState.mcpEnabled;
+    const speedProfile = uiState.preferences?.automationProfile ?? 'hyper';
+    const layoutMode = normalizeChatLayoutMode(this.chatLayout.getMode());
+
+    pill.classList.remove('state-connected', 'state-connecting', 'state-disconnected', 'state-disabled');
+
+    let statusShort: string;
+    let statusDetail: string;
+    if (!mcpEnabled) {
+      pill.classList.add('state-disabled');
+      statusShort = 'MCP Off';
+      statusDetail = 'MCP Disabled';
+    } else if (connStatus === 'connected') {
+      pill.classList.add('state-connected');
+      statusShort = enabledCount > 0 ? `Hub · ${enabledCount}` : 'Hub';
+      statusDetail = `Hub Connected (${enabledCount} tools)`;
+    } else if (connStatus === 'connecting' || connStatus === 'reconnecting') {
+      pill.classList.add('state-connecting');
+      statusShort = 'Hub…';
+      statusDetail = 'Hub Connecting…';
+    } else {
+      pill.classList.add('state-disconnected');
+      statusShort = 'Hub Off';
+      statusDetail = 'Hub Disconnected';
+    }
+
+    const layoutShort = layoutMode === 'ultra-wide' ? 'Ultra' : layoutMode === 'native' ? 'Native' : 'Wide';
+    const layoutDetail =
+      layoutMode === 'ultra-wide'
+        ? 'Ultra Wide (1440px)'
+        : layoutMode === 'native'
+          ? 'Native'
+          : 'Pro Wide (1120px)';
+
+    const statusSpan = pill.querySelector<HTMLElement>('.mcp-gemini-pill-status');
+    if (statusSpan) statusSpan.textContent = statusShort;
+
+    const layoutSpan = pill.querySelector<HTMLElement>('.mcp-gemini-pill-layout');
+    if (layoutSpan) layoutSpan.textContent = layoutShort;
+
+    pill.title = `${statusDetail} · Speed: ${speedProfile} · Layout: ${layoutDetail}\nClick: Open Dashboard · Shift+Click: Toggle Sidebar · Alt+Click: Cycle Layout`;
+  }
+
+  private cleanupTelemetryPill(): void {
+    if (this.telemetryPillElement) {
+      try {
+        this.telemetryPillElement.remove();
+      } catch {
+        // ignore
+      }
+      this.telemetryPillElement = null;
+    }
+
+    const strayPill = document.getElementById(TELEMETRY_PILL_ID);
+    if (strayPill) strayPill.remove();
+  }
+
+  // --- First-turn MCP auto-inject ---
+
+  private setupFirstTurnAutoInject(): void {
+    if (this.firstTurnListenersSetup) return;
+
+    const browserApi = getBrowserApi();
+    try {
+      if (browserApi?.storage?.local?.get) {
+        const maybePromise = browserApi.storage.local.get(AUTO_INJECT_FIRST_TURN_KEY);
+        if (maybePromise && typeof maybePromise.then === 'function') {
+          void maybePromise
+            .then((result: Record<string, unknown> | undefined) => {
+              this.autoInjectFirstTurn = result?.[AUTO_INJECT_FIRST_TURN_KEY] !== false;
+            })
+            .catch(() => {
+              this.autoInjectFirstTurn = true;
+            });
+        }
+      }
+    } catch {
+      this.autoInjectFirstTurn = true;
+    }
+
+    if (browserApi?.storage?.onChanged?.addListener) {
+      this.firstTurnStorageChangeHandler = (changes, areaName) => {
+        if (areaName === 'local' && changes?.[AUTO_INJECT_FIRST_TURN_KEY]) {
+          this.autoInjectFirstTurn = changes[AUTO_INJECT_FIRST_TURN_KEY].newValue !== false;
+        }
+      };
+      try {
+        browserApi.storage.onChanged.addListener(this.firstTurnStorageChangeHandler);
+      } catch {
+        this.firstTurnStorageChangeHandler = null;
+      }
+    }
+
+    this.firstTurnKeydownHandler = (event: KeyboardEvent) => {
+      if (
+        event.key !== 'Enter' ||
+        event.shiftKey ||
+        event.ctrlKey ||
+        event.altKey ||
+        event.metaKey ||
+        event.isComposing ||
+        event.keyCode === 229
+      ) {
+        return;
+      }
+
+      const composer = this.resolveComposerContext();
+      if (!composer) return;
+
+      const path = typeof event.composedPath === 'function' ? event.composedPath() : [event.target];
+      const inComposer = path.some(
+        node => node === composer.input || (node instanceof Node && composer.input.contains(node)),
+      );
+      if (!inComposer) return;
+
+      this.maybeInterceptFirstTurnSend(event, composer.input);
+    };
+
+    this.firstTurnClickHandler = (event: MouseEvent) => {
+      if (event.button !== 0 || !event.isTrusted) return;
+
+      const path = typeof event.composedPath === 'function' ? event.composedPath() : [event.target];
+      const button = path.find(node => node instanceof HTMLButtonElement) ?? event.target;
+      if (!this.matchesNativeSendControl(button)) return;
+
+      const composer = this.resolveComposerContext();
+      if (!composer) return;
+
+      this.maybeInterceptFirstTurnSend(event, composer.input);
+    };
+
+    document.addEventListener('keydown', this.firstTurnKeydownHandler, true);
+    document.addEventListener('click', this.firstTurnClickHandler, true);
+    this.firstTurnListenersSetup = true;
+    this.context.logger.debug('First-turn MCP auto-inject capture listeners attached');
+  }
+
+  private cleanupFirstTurnAutoInject(): void {
+    if (this.firstTurnKeydownHandler) {
+      document.removeEventListener('keydown', this.firstTurnKeydownHandler, true);
+      this.firstTurnKeydownHandler = null;
+    }
+    if (this.firstTurnClickHandler) {
+      document.removeEventListener('click', this.firstTurnClickHandler, true);
+      this.firstTurnClickHandler = null;
+    }
+    if (this.firstTurnStorageChangeHandler) {
+      const browserApi = getBrowserApi();
+      try {
+        browserApi?.storage?.onChanged?.removeListener?.(this.firstTurnStorageChangeHandler);
+      } catch {
+        // ignore invalidated extension context
+      }
+      this.firstTurnStorageChangeHandler = null;
+    }
+    this.firstTurnListenersSetup = false;
+    this.isAutoInjectingFirstTurn = false;
+    this.injectedFirstTurnUrl = null;
+    this.injectedComposerElement = null;
+  }
+
+  private hasAlreadyInjectedCurrentSession(): boolean {
+    if (!this.injectedFirstTurnUrl) return false;
+    if (!isSameConversationHref(this.injectedFirstTurnUrl, window.location.href)) {
+      return false;
+    }
+    if (this.injectedComposerElement && !this.injectedComposerElement.isConnected) {
+      return false;
+    }
+    return true;
+  }
+
+  private isFirstTurnChat(): boolean {
+    if (this.hasAlreadyInjectedCurrentSession()) {
+      return false;
+    }
+    return document.querySelectorAll('user-query, model-response').length === 0;
+  }
+
+  private getComposerText(editor: HTMLElement): string {
+    const raw =
+      editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT'
+        ? (editor as HTMLTextAreaElement).value
+        : typeof editor.innerText === 'string' && editor.innerText.length > 0
+          ? editor.innerText
+          : editor.textContent ?? '';
+    return raw.replace(/\u200B/g, '').trim();
+  }
+
+  private hasExistingMcpInstructions(text: string): boolean {
+    return (
+      text.includes('[SuperAssistant tools') ||
+      text.includes('<system>') ||
+      text.includes('[SuperAssistant Operational Instructions]')
+    );
+  }
+
+  private hasInstructionsAtStart(text: string): boolean {
+    return (
+      text.startsWith('[SuperAssistant tools') ||
+      text.startsWith('[SuperAssistant Operational Instructions]') ||
+      text.startsWith('<system>')
+    );
+  }
+
+  private buildCurrentMcpInstructions(): string {
+    const toolState = useToolStore.getState();
+    const enabledTools = toolState.availableTools
+      .filter(tool => toolState.enabledTools.has(tool.name))
+      .map(tool => {
+        const rawSchema = (tool as unknown as { schema?: unknown }).schema;
+        return {
+          name: tool.name,
+          description: tool.description || '',
+          schema:
+            typeof rawSchema === 'string' ? rawSchema : JSON.stringify(tool.input_schema || rawSchema || {}),
+        };
+      });
+
+    if (enabledTools.length === 0) {
+      return '';
+    }
+
+    const prefs = useUIStore.getState().preferences;
+    return generateInstructionsForPreferences(
+      {
+        promptMode: prefs.promptMode || 'compact',
+        customInstructions: prefs.customInstructions,
+        customInstructionsEnabled: prefs.customInstructionsEnabled,
+        useRtkWithWebCodex: prefs.useRtkWithWebCodex || false,
+      },
+      enabledTools,
+    ).trim();
+  }
+
+  private maybeInterceptFirstTurnSend(event: Event, editor: HTMLElement): void {
+    if (this.currentStatus !== 'active' || this.isAutoInjectingFirstTurn || this.submitInFlight) {
+      return;
+    }
+
+    if (this.isGenerating()) {
+      return;
+    }
+
+    // Defer to inputChips if user already queued chips (prevents double-inject or losing chips)
+    if (document.getElementById('mcp-input-chips-host')) {
+      return;
+    }
+
+    const existingUserText = this.getComposerText(editor);
+    if (!existingUserText) {
+      return;
+    }
+
+    // Condition 1: user preference enabled (default true) & MCP enabled
+    if (this.autoInjectFirstTurn === false || useUIStore.getState().mcpEnabled === false) {
+      return;
+    }
+
+    // Condition 2: MCP Hub connected AND at least 1 tool enabled
+    if (useConnectionStore.getState().status !== 'connected') {
+      return;
+    }
+    const toolState = useToolStore.getState();
+    const enabledCount = toolState.availableTools.filter(t => toolState.enabledTools.has(t.name)).length;
+    if (enabledCount === 0) {
+      return;
+    }
+
+    // Condition 3: first turn of this conversation & not already injected in this session
+    if (!this.isFirstTurnChat()) {
+      return;
+    }
+
+    // Condition 4: prompt does not already contain MCP instructions
+    if (this.hasExistingMcpInstructions(existingUserText)) {
+      return;
+    }
+
+    const instructions = this.buildCurrentMcpInstructions();
+    if (!instructions) {
+      return;
+    }
+
+    event.preventDefault();
+    event.stopImmediatePropagation();
+
+    const combinedText = `${instructions}\n\n${existingUserText}`;
+    void this.performFirstTurnAutoInjectAndSend(editor, combinedText);
+  }
+
+  private selectAllContent(element: HTMLElement): void {
+    element.focus();
+    const selection = window.getSelection();
+    if (!selection) return;
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    selection.removeAllRanges();
+    selection.addRange(range);
+  }
+
+  private writeQuillLines(editorRoot: HTMLElement, text: string): void {
+    editorRoot.focus();
+    if (editorRoot.tagName === 'TEXTAREA' || editorRoot.tagName === 'INPUT') {
+      (editorRoot as HTMLTextAreaElement).value = text;
+    } else if (editorRoot.classList.contains('ql-editor')) {
+      const frag = document.createDocumentFragment();
+      const lines = text.split('\n');
+      for (const line of lines) {
+        const p = document.createElement('p');
+        if (line.length === 0) {
+          p.appendChild(document.createElement('br'));
+        } else {
+          p.textContent = line;
+        }
+        frag.appendChild(p);
+      }
+      editorRoot.replaceChildren(frag);
+      editorRoot.classList.remove('ql-blank');
+    } else {
+      editorRoot.textContent = text;
+    }
+
+    editorRoot.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+    editorRoot.dispatchEvent(new Event('change', { bubbles: true }));
+    editorRoot.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true }));
+    editorRoot.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
+  }
+
+  private async replaceEditorContent(
+    editor: HTMLElement,
+    text: string,
+    verify: (content: string) => boolean,
+  ): Promise<boolean> {
+    const editorRoot = (editor.closest('.ql-editor') as HTMLElement | null) ?? editor;
+
+    // 1. When focused, prefer execCommand('insertText') so Quill updates its Delta/undo stack cleanly
+    if (
+      editorRoot.tagName !== 'TEXTAREA' &&
+      editorRoot.tagName !== 'INPUT' &&
+      typeof document.hasFocus === 'function' &&
+      document.hasFocus()
+    ) {
+      try {
+        this.selectAllContent(editorRoot);
+        document.dispatchEvent(new Event('selectionchange'));
+        await this.delay(AUTO_INJECT_SELECTION_SYNC_MS);
+        document.execCommand('insertText', false, text);
+        editorRoot.dispatchEvent(
+          new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }),
+        );
+        await this.delay(AUTO_INJECT_RECONCILE_DELAY_MS);
+        if (verify(this.getComposerText(editorRoot))) {
+          return true;
+        }
+      } catch {
+        // fall through to direct Quill DOM write
+      }
+    }
+
+    // 2. Direct Quill <p>-line DOM replacement (reliable in unfocused/background Swarm tabs too)
+    this.writeQuillLines(editorRoot, text);
+    await this.delay(AUTO_INJECT_RECONCILE_DELAY_MS);
+    return verify(this.getComposerText(editorRoot));
+  }
+
+  private async performFirstTurnAutoInjectAndSend(editor: HTMLElement, combinedText: string): Promise<void> {
+    this.isAutoInjectingFirstTurn = true;
+    try {
+      const targetEditor = editor.isConnected ? editor : this.resolveComposerContext()?.input ?? null;
+      if (!targetEditor) {
+        this.context.logger.warn('First-turn auto-inject aborted: Gemini editor disconnected');
+        return;
+      }
+
+      const replaced = await this.replaceEditorContent(targetEditor, combinedText, after =>
+        this.hasInstructionsAtStart(after) || this.hasExistingMcpInstructions(after),
+      );
+      if (replaced) {
+        this.injectedFirstTurnUrl = window.location.href;
+        this.injectedComposerElement = targetEditor;
+        this.context.logger.debug('First-turn MCP instructions prepended successfully on gemini.google.com');
+      } else {
+        this.context.logger.warn('First-turn MCP instruction prepend did not verify; sending current prompt');
+      }
+
+      const deadline = Date.now() + AUTO_INJECT_SUBMIT_WAIT_MS;
+      let sendBtn: HTMLButtonElement | null = null;
+      while (Date.now() < deadline) {
+        const root = this.resolveComposerRoot(targetEditor);
+        if (!this.findVisibleStopControl(root)) {
+          sendBtn = this.findUsableSendControl(root);
+          if (sendBtn) break;
+        }
+        await this.delay(40);
+      }
+
+      if (sendBtn && sendBtn.isConnected && !this.isControlDisabled(sendBtn)) {
+        notifyGeminiSubmission();
+        sendBtn.click();
+        return;
+      }
+
+      notifyGeminiSubmission();
+      this.dispatchEnterKeyFallback(targetEditor);
+    } catch (error) {
+      this.context.logger.error(
+        `Error during first-turn MCP auto-inject: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    } finally {
+      this.isAutoInjectingFirstTurn = false;
+    }
+  }
+
+  private dispatchEnterKeyFallback(editor: HTMLElement): boolean {
+    if (!editor.isConnected || this.getComposerText(editor).length === 0) {
+      return false;
+    }
+    editor.focus();
+    const enterEvents = ['keydown', 'keypress', 'keyup'] as const;
+    for (const eventType of enterEvents) {
+      editor.dispatchEvent(
+        new KeyboardEvent(eventType, {
+          key: 'Enter',
+          code: 'Enter',
+          keyCode: 13,
+          which: 13,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    }
+    return true;
+  }
+
+  // --- Swarm Worker Tab Runner ---
+
+  private openSwarmKeepalivePort(): void {
+    this.closeSwarmKeepalivePort();
+    if (this.swarmCancelled || !this.swarmWorker || this.currentStatus !== 'active') return;
+
+    const browserApi = getBrowserApi();
+    if (!browserApi?.runtime?.id || typeof browserApi.runtime.connect !== 'function') return;
+
+    try {
+      const port = browserApi.runtime.connect({ name: SWARM_KEEPALIVE_PORT_NAME });
+      if (!port) return;
+      this.swarmKeepalivePort = port;
+
+      const sendPing = () => {
+        if (!this.swarmKeepalivePort || this.swarmCancelled || !this.swarmWorker) return;
+        try {
+          this.swarmKeepalivePort.postMessage?.({
+            type: 'ping',
+            workerName: this.swarmWorker.workerName,
+            ts: Date.now(),
+          });
+        } catch {
+          // Port likely disconnected; onDisconnect handles cleanup/reconnect.
+        }
+      };
+
+      port.onDisconnect?.addListener?.(() => {
+        if (this.swarmKeepalivePort === port) {
+          this.swarmKeepalivePort = null;
+        }
+        if (this.swarmKeepaliveTimer) {
+          clearInterval(this.swarmKeepaliveTimer);
+          this.swarmKeepaliveTimer = null;
+        }
+        if (!this.swarmCancelled && this.swarmWorker !== null && this.currentStatus === 'active') {
+          if (this.swarmKeepaliveReconnectTimer) {
+            clearTimeout(this.swarmKeepaliveReconnectTimer);
+          }
+          this.swarmKeepaliveReconnectTimer = setTimeout(() => {
+            this.swarmKeepaliveReconnectTimer = null;
+            this.openSwarmKeepalivePort();
+          }, 1500);
+        }
+      });
+
+      sendPing();
+      this.swarmKeepaliveTimer = setInterval(sendPing, SWARM_KEEPALIVE_PING_MS);
+    } catch {
+      this.closeSwarmKeepalivePort();
+    }
+  }
+
+  private closeSwarmKeepalivePort(): void {
+    if (this.swarmKeepaliveReconnectTimer) {
+      clearTimeout(this.swarmKeepaliveReconnectTimer);
+      this.swarmKeepaliveReconnectTimer = null;
+    }
+    if (this.swarmKeepaliveTimer) {
+      clearInterval(this.swarmKeepaliveTimer);
+      this.swarmKeepaliveTimer = null;
+    }
+    if (this.swarmKeepalivePort) {
+      const port = this.swarmKeepalivePort;
+      this.swarmKeepalivePort = null;
+      try {
+        port.disconnect?.();
+      } catch {
+        // ignore already-disconnected port
+      }
+    }
+  }
+
+  private setupSwarmWorkerRunner(): void {
+    this.swarmCancelled = false;
+
+    const browserApi = getBrowserApi();
+    if (!browserApi?.runtime?.id) return;
+
+    // Listen for Coordinator follow-up prompts targeting this worker tab
+    if (!this.swarmRuntimeMessageHandler && browserApi.runtime.onMessage?.addListener) {
+      this.swarmRuntimeMessageHandler = (message, _sender, sendResponse) => {
+        if (message?.type !== 'mcp:swarm-deliver-prompt') return undefined;
+        if (!this.swarmWorker || message.workerName !== this.swarmWorker.workerName) return undefined;
+
+        const promptText = typeof message.prompt === 'string' ? message.prompt.trim() : '';
+        if (!promptText) {
+          sendResponse({ ok: false, error: 'Empty prompt' });
+          return false;
+        }
+
+        const workerName = this.swarmWorker.workerName;
+        this.swarmTaskQueue = this.swarmTaskQueue.then(() =>
+          this.runSwarmWorkerFollowUp(workerName, promptText),
+        );
+        sendResponse({ ok: true });
+        return false;
+      };
+      try {
+        browserApi.runtime.onMessage.addListener(this.swarmRuntimeMessageHandler);
+      } catch {
+        this.swarmRuntimeMessageHandler = null;
+      }
+    }
+
+    // Query background SW whether this tab was spawned as a Swarm Worker
+    if (typeof browserApi.runtime.sendMessage === 'function') {
+      try {
+        const resPromise = browserApi.runtime.sendMessage({ type: 'mcp:swarm-worker-ready' });
+        Promise.resolve(resPromise)
+          .then((response: any) => {
+            if (this.swarmCancelled || this.currentStatus !== 'active') return;
+            if (!response || response.assigned !== true || typeof response.workerName !== 'string') return;
+
+            const assignment: SwarmWorkerAssignment = {
+              workerName: response.workerName,
+              role: typeof response.role === 'string' ? response.role : undefined,
+              brief: typeof response.brief === 'string' ? response.brief : '',
+              model: typeof response.model === 'string' ? response.model : undefined,
+              worktreePath: typeof response.worktreePath === 'string' ? response.worktreePath : undefined,
+            };
+
+            this.swarmWorker = assignment;
+            this.openSwarmKeepalivePort();
+            this.mountSwarmWorkerBadge(assignment.workerName, 'working');
+            this.enableInMemoryWorkerAutomation();
+            this.context.logger.debug(`Gemini tab claimed as Swarm Worker "${assignment.workerName}"`);
+
+            this.swarmTaskQueue = this.swarmTaskQueue.then(() =>
+              this.runSwarmWorkerInitialBrief(assignment),
+            );
+          })
+          .catch(() => undefined);
+      } catch {
+        // ignore invalidated context
+      }
+    }
+  }
+
+  private cleanupSwarmWorkerRunner(): void {
+    this.swarmCancelled = true;
+    this.swarmWorker = null;
+    this.closeSwarmKeepalivePort();
+
+    const browserApi = getBrowserApi();
+    if (this.swarmRuntimeMessageHandler && browserApi?.runtime?.onMessage?.removeListener) {
+      try {
+        browserApi.runtime.onMessage.removeListener(this.swarmRuntimeMessageHandler);
+      } catch {
+        // ignore
+      }
+      this.swarmRuntimeMessageHandler = null;
+    }
+
+    if (this.swarmWorkerBadge) {
+      try {
+        this.swarmWorkerBadge.remove();
+      } catch {
+        // ignore
+      }
+      this.swarmWorkerBadge = null;
+    }
+
+    const strayBadge = document.getElementById(SWARM_WORKER_BADGE_ID);
+    if (strayBadge) strayBadge.remove();
+  }
+
+  private mountSwarmWorkerBadge(workerName: string, status: 'working' | 'waiting' | 'done' | 'error'): void {
+    if (typeof document === 'undefined') return;
+    let badge = this.swarmWorkerBadge?.isConnected
+      ? this.swarmWorkerBadge
+      : document.getElementById(SWARM_WORKER_BADGE_ID);
+
+    if (!badge) {
+      badge = document.createElement('div');
+      badge.id = SWARM_WORKER_BADGE_ID;
+      badge.setAttribute('data-mcp-extension-root', 'true');
+      badge.style.position = 'fixed';
+      badge.style.top = '10px';
+      badge.style.left = '12px';
+      badge.style.zIndex = '2147483635';
+      badge.style.display = 'inline-flex';
+      badge.style.alignItems = 'center';
+      badge.style.gap = '6px';
+      badge.style.height = '26px';
+      badge.style.padding = '0 10px';
+      badge.style.borderRadius = '9999px';
+      badge.style.background = 'rgba(15, 18, 26, 0.90)';
+      badge.style.border = '1px solid rgba(52, 211, 153, 0.35)';
+      badge.style.color = '#e2e8f0';
+      badge.style.fontFamily = "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+      badge.style.fontSize = '11.5px';
+      badge.style.fontWeight = '600';
+      badge.style.boxShadow = '0 4px 14px rgba(0, 0, 0, 0.32)';
+      badge.style.backdropFilter = 'blur(12px)';
+      badge.style.pointerEvents = 'none';
+
+      const dot = document.createElement('span');
+      dot.className = 'mcp-swarm-dot';
+      dot.style.width = '7px';
+      dot.style.height = '7px';
+      dot.style.borderRadius = '9999px';
+      dot.style.flexShrink = '0';
+
+      const label = document.createElement('span');
+      label.className = 'mcp-swarm-label';
+
+      badge.appendChild(dot);
+      badge.appendChild(label);
+      (document.body || document.documentElement).appendChild(badge);
+      this.swarmWorkerBadge = badge;
+    }
+
+    const dotColor =
+      status === 'done'
+        ? '#34d399'
+        : status === 'error'
+          ? '#f87171'
+          : status === 'waiting'
+            ? '#fbbf24'
+            : '#38bdf8';
+    const dot = badge.querySelector<HTMLElement>('.mcp-swarm-dot');
+    if (dot) dot.style.background = dotColor;
+    const label = badge.querySelector<HTMLElement>('.mcp-swarm-label');
+    if (label) label.textContent = `Worker: ${workerName}`;
+  }
+
+  /**
+   * Enable Auto Execute / Auto Insert / Auto Submit strictly in-memory for this
+   * Swarm Worker tab without mutating persisted `localStorage` preferences.
+   */
+  private enableInMemoryWorkerAutomation(): void {
+    try {
+      const uiState = useUIStore.getState();
+      if (uiState?.preferences) {
+        uiState.preferences.autoExecute = true;
+        uiState.preferences.autoInsert = true;
+        uiState.preferences.autoSubmit = true;
+        uiState.preferences.autoDiscovery = true;
+      }
+      const win = window as unknown as { __mcpAutomationState?: Record<string, unknown> };
+      win.__mcpAutomationState = {
+        ...(win.__mcpAutomationState || {}),
+        autoExecute: true,
+        autoInsert: true,
+        autoSubmit: true,
+        autoDiscovery: true,
+        autoInsertDelay: 0,
+        autoSubmitDelay: 0,
+        autoExecuteDelay: 0,
+      };
+    } catch (error) {
+      this.context.logger.debug('Failed to apply in-memory worker automation state:', error);
+    }
+  }
+
+  private async waitForComposerMount(timeoutMs = 20_000): Promise<HTMLElement | null> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline && !this.swarmCancelled && this.currentStatus === 'active') {
+      const composer = this.resolveComposerContext();
+      if (composer?.input?.isConnected) return composer.input;
+      await this.delay(300);
+    }
+    return null;
+  }
+
+  private async waitForMcpToolsHydration(timeoutMs = 6_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline && !this.swarmCancelled) {
+      if (useConnectionStore.getState().status === 'connected') {
+        const toolState = useToolStore.getState();
+        const enabled = toolState.availableTools.filter(t => toolState.enabledTools.has(t.name));
+        if (enabled.length > 0) return;
+      }
+      await this.delay(250);
+    }
+  }
+
+  private async trySelectSwarmModel(modelName: string): Promise<void> {
+    const target = modelName.trim().toLowerCase();
+    if (!target) return;
+
+    const trigger = document.querySelector<HTMLElement>(
+      'button[data-test-id="bard-mode-menu-button"], button.logo-pill-btn, button[aria-label*="Switch model" i], button[aria-label*="Choose your model" i]',
+    );
+    if (!trigger) return;
+
+    const currentLabel = (trigger.textContent ?? '').toLowerCase();
+    if (currentLabel.includes(target)) return;
+
+    try {
+      trigger.click();
+      await this.delay(280);
+
+      const items = Array.from(
+        document.querySelectorAll<HTMLElement>('[role="menuitem"], [role="option"], button.mat-mdc-menu-item'),
+      );
+      const match = items.find(el => (el.textContent ?? '').toLowerCase().includes(target));
+      if (match) {
+        match.click();
+        await this.delay(220);
+      } else {
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        await this.delay(100);
+      }
+    } catch {
+      // keep default model if menu interaction fails
+    }
+  }
+
+  private getAssistantResponseCount(): number {
+    const responses = document.querySelectorAll('model-response');
+    if (responses.length > 0) return responses.length;
+    return document.querySelectorAll('.ai-message, .assistant-message, [data-role="assistant"]').length;
+  }
+
+  private readLatestAssistantReplyText(): string {
+    const responses = Array.from(document.querySelectorAll<HTMLElement>('model-response'));
+    if (responses.length > 0) {
+      const last = responses[responses.length - 1];
+      const messageNodes = Array.from(last.querySelectorAll<HTMLElement>('message-content'));
+      if (messageNodes.length > 0) {
+        const chunks: string[] = [];
+        for (const node of messageNodes) {
+          const markdown = node.querySelector<HTMLElement>('.markdown') ?? node;
+          const txt = (markdown.textContent ?? '').trim();
+          if (txt) chunks.push(txt);
+        }
+        if (chunks.length > 0) {
+          return chunks.join('\n\n').slice(0, SWARM_REPORT_MAX_CHARS);
+        }
+      }
+      const fallbackBody = last.querySelector<HTMLElement>('.markdown, .model-response-text, .response-content') ?? last;
+      return (fallbackBody.textContent ?? '').trim().slice(0, SWARM_REPORT_MAX_CHARS);
+    }
+
+    const legacyMessages = Array.from(
+      document.querySelectorAll<HTMLElement>('.ai-message, .assistant-message, [data-role="assistant"]'),
+    );
+    if (legacyMessages.length === 0) return '';
+    return (legacyMessages[legacyMessages.length - 1].textContent ?? '').trim().slice(0, SWARM_REPORT_MAX_CHARS);
+  }
+
+  private getPendingAutomationCount(): number {
+    const win = window as unknown as { __mcpExecPending?: number; __mcpAutoExecScheduled?: number };
+    return (win.__mcpExecPending || 0) + (win.__mcpAutoExecScheduled || 0);
+  }
+
+  private sendSwarmWorkerReport(workerName: string, text: string, isDone: boolean, error?: string): void {
+    try {
+      const browserApi = getBrowserApi();
+      if (browserApi?.runtime?.id && typeof browserApi.runtime.sendMessage === 'function') {
+        const p = browserApi.runtime.sendMessage({
+          type: 'mcp:swarm-worker-report',
+          workerName,
+          text,
+          isDone,
+          ...(error ? { error } : {}),
+        });
+        if (p && typeof (p as Promise<unknown>).catch === 'function') {
+          (p as Promise<unknown>).catch(() => undefined);
+        }
+      }
+    } catch {
+      // ignore invalidated context
+    }
+  }
+
+  private async submitSwarmPromptText(editor: HTMLElement, promptText: string): Promise<boolean> {
+    this.isAutoInjectingFirstTurn = true;
+    try {
+      const minExpectedLen = Math.min(20, promptText.trim().length);
+      await this.replaceEditorContent(editor, promptText, after => after.length >= minExpectedLen);
+
+      const deadline = Date.now() + 2000;
+      let sendBtn: HTMLButtonElement | null = null;
+      while (Date.now() < deadline) {
+        const root = this.resolveComposerRoot(editor);
+        if (!this.findVisibleStopControl(root)) {
+          sendBtn = this.findUsableSendControl(root);
+          if (sendBtn) break;
+        }
+        await this.delay(SUBMIT_POLL_INTERVAL_MS);
+      }
+
+      notifyGeminiSubmission();
+
+      if (sendBtn && sendBtn.isConnected && !this.isControlDisabled(sendBtn)) {
+        sendBtn.click();
+        return true;
+      }
+
+      return this.dispatchEnterKeyFallback(editor);
+    } finally {
+      this.isAutoInjectingFirstTurn = false;
+    }
+  }
+
+  private async waitForSwarmResponseAndReport(
+    workerName: string,
+    baselineReplyText: string,
+    baselineResponseCount: number,
+  ): Promise<void> {
+    const startAt = Date.now();
+    const maxWaitMs = 300_000;
+    let sawActivity = false;
+    let settledSince: number | null = null;
+
+    while (!this.swarmCancelled && this.currentStatus === 'active' && Date.now() - startAt < maxWaitMs) {
+      await this.delay(SWARM_POLL_INTERVAL_MS);
+      const generating = this.isGenerating();
+      const pendingTools = this.getPendingAutomationCount();
+      const responseCount = this.getAssistantResponseCount();
+      const latestText = this.readLatestAssistantReplyText();
+
+      if (generating || pendingTools > 0 || responseCount > baselineResponseCount || latestText !== baselineReplyText) {
+        sawActivity = true;
+      }
+
+      if (generating || pendingTools > 0) {
+        settledSince = null;
+        continue;
+      }
+
+      if (sawActivity) {
+        if (settledSince === null) {
+          settledSince = Date.now();
+        } else if (Date.now() - settledSince >= SWARM_SETTLE_MS) {
+          const isDone = latestText.includes('[done]');
+          this.mountSwarmWorkerBadge(workerName, isDone ? 'done' : 'waiting');
+          this.sendSwarmWorkerReport(workerName, latestText, isDone);
+          return;
+        }
+      } else if (Date.now() - startAt >= 20_000) {
+        break;
+      }
+    }
+
+    if (!this.swarmCancelled) {
+      const finalText = this.readLatestAssistantReplyText();
+      const isDone = finalText.includes('[done]');
+      this.mountSwarmWorkerBadge(workerName, finalText ? (isDone ? 'done' : 'waiting') : 'error');
+      this.sendSwarmWorkerReport(
+        workerName,
+        finalText,
+        isDone,
+        finalText ? undefined : 'Timed out waiting for worker response',
+      );
+    }
+  }
+
+  private async runSwarmWorkerInitialBrief(assignment: SwarmWorkerAssignment): Promise<void> {
+    try {
+      const editor = await this.waitForComposerMount();
+      if (!editor || this.swarmCancelled) {
+        this.mountSwarmWorkerBadge(assignment.workerName, 'error');
+        this.sendSwarmWorkerReport(assignment.workerName, '', false, 'Composer did not mount in time');
+        return;
+      }
+
+      if (assignment.model) {
+        await this.trySelectSwarmModel(assignment.model);
+      }
+
+      await this.waitForMcpToolsHydration();
+      if (this.swarmCancelled) return;
+
+      const instructions = this.buildCurrentMcpInstructions();
+      const briefLines = [
+        `[Swarm Worker: ${assignment.workerName}${assignment.role ? ` · ${assignment.role}` : ''}]`,
+        assignment.worktreePath ? `Worktree / working directory: ${assignment.worktreePath}` : '',
+        'Include "[done]" in your final response when your assignment is finished.',
+        '',
+        assignment.brief,
+      ].filter((line, idx) => line !== '' || idx === 3);
+
+      const workerPrompt = briefLines.join('\n');
+      const fullPrompt = instructions ? `${instructions}\n\n${workerPrompt}` : workerPrompt;
+
+      if (instructions) {
+        this.injectedFirstTurnUrl = window.location.href;
+        this.injectedComposerElement = editor;
+      }
+
+      const baselineReply = this.readLatestAssistantReplyText();
+      const baselineResponseCount = this.getAssistantResponseCount();
+
+      const freshEditor = editor.isConnected ? editor : this.resolveComposerContext()?.input ?? null;
+      if (!freshEditor) return;
+
+      const sent = await this.submitSwarmPromptText(freshEditor, fullPrompt);
+      if (!sent) {
+        this.mountSwarmWorkerBadge(assignment.workerName, 'error');
+        this.sendSwarmWorkerReport(assignment.workerName, '', false, 'Failed to submit initial worker brief');
+        return;
+      }
+
+      await this.waitForSwarmResponseAndReport(assignment.workerName, baselineReply, baselineResponseCount);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.mountSwarmWorkerBadge(assignment.workerName, 'error');
+      this.sendSwarmWorkerReport(assignment.workerName, '', false, msg);
+    }
+  }
+
+  private async runSwarmWorkerFollowUp(workerName: string, prompt: string): Promise<void> {
+    try {
+      this.mountSwarmWorkerBadge(workerName, 'working');
+
+      const idleDeadline = Date.now() + 60_000;
+      while (
+        Date.now() < idleDeadline &&
+        !this.swarmCancelled &&
+        (this.isGenerating() || this.getPendingAutomationCount() > 0)
+      ) {
+        await this.delay(300);
+      }
+      if (this.swarmCancelled) return;
+
+      const editor = await this.waitForComposerMount(10_000);
+      if (!editor) {
+        this.mountSwarmWorkerBadge(workerName, 'error');
+        this.sendSwarmWorkerReport(workerName, '', false, 'Composer unavailable for follow-up prompt');
+        return;
+      }
+
+      const baselineReply = this.readLatestAssistantReplyText();
+      const baselineResponseCount = this.getAssistantResponseCount();
+
+      const sent = await this.submitSwarmPromptText(editor, prompt);
+      if (!sent) {
+        this.mountSwarmWorkerBadge(workerName, 'error');
+        this.sendSwarmWorkerReport(workerName, '', false, 'Failed to submit follow-up prompt');
+        return;
+      }
+
+      await this.waitForSwarmResponseAndReport(workerName, baselineReply, baselineResponseCount);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.mountSwarmWorkerBadge(workerName, 'error');
+      this.sendSwarmWorkerReport(workerName, '', false, msg);
+    }
+  }
+
+  private delay(ms: number): Promise<void> {
+    return new Promise(resolve => setTimeout(resolve, ms));
+  }
+
   // Event handlers - Enhanced for new architecture integration
   onPageChanged?(url: string, oldUrl?: string): void {
     this.context.logger.debug(`Gemini page changed: from ${oldUrl || 'N/A'} to ${url}`);
+
+    // Preserve first-turn injection tracking across /app -> /app/<id> migration; reset on real chat switches
+    if (this.injectedFirstTurnUrl) {
+      if (oldUrl && this.injectedFirstTurnUrl === oldUrl && isFirstTurnIdMigration(oldUrl, url)) {
+        this.injectedFirstTurnUrl = url;
+      } else if (!isSameConversationHref(this.injectedFirstTurnUrl, url)) {
+        this.injectedFirstTurnUrl = null;
+        this.injectedComposerElement = null;
+      }
+    }
 
     // Update URL tracking
     this.lastUrl = url;

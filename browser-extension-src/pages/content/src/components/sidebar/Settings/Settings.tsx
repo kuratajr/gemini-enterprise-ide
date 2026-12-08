@@ -1,5 +1,5 @@
 import React from 'react';
-import { useI18n, type LanguagePreference } from '@extension/shared';
+import { useI18n, setLanguagePreference, type LanguagePreference } from '@extension/shared';
 import { browserBridgeStorage, type BrowserBridgeSettings } from '@extension/storage';
 import { useTheme, useUserPreferences, useServerConfig } from '@src/hooks';
 import { useMcpCommunication } from '@src/hooks/useMcpCommunication';
@@ -29,6 +29,15 @@ const AUTO_LAUNCH_VSCODE_KEY = 'mcp_auto_launch_vscode';
 const AI_CURSOR_MODE_KEY = 'mcp_ai_cursor_mode';
 const BROWSER_CDP_ENABLED_KEY = 'mcp_browser_cdp_enabled';
 const SWARM_MAX_WORKERS_KEY = 'mcp_swarm_max_workers';
+const UI_LANGUAGE_SYNC_KEY = 'mcp_ui_language';
+
+export const CHAT_LAYOUT_STORAGE_KEY = 'mcp_chat_layout_mode';
+export type ChatLayoutMode = 'pro-wide' | 'ultra-wide' | 'native';
+export const DEFAULT_CHAT_LAYOUT_MODE: ChatLayoutMode = 'pro-wide';
+
+export function normalizeChatLayoutMode(value: unknown): ChatLayoutMode {
+  return value === 'pro-wide' || value === 'ultra-wide' || value === 'native' ? value : DEFAULT_CHAT_LAYOUT_MODE;
+}
 
 const SWARM_MAX_WORKERS_MIN = 4;
 const SWARM_MAX_WORKERS_MAX = 12;
@@ -38,6 +47,15 @@ type AiCursorMode = 'fast' | 'normal' | 'off';
 
 function getBrowserApi(): any {
   return (globalThis as any).browser ?? (globalThis as any).chrome;
+}
+
+function getExtensionVersion(): string {
+  try {
+    const browserApi = getBrowserApi();
+    return String(browserApi?.runtime?.getManifest?.()?.version || '0.8.0');
+  } catch {
+    return '0.8.0';
+  }
 }
 
 function normalizeAiCursorMode(value: unknown): AiCursorMode {
@@ -50,39 +68,108 @@ function normalizeSwarmMaxWorkers(value: unknown): number {
   return Math.min(SWARM_MAX_WORKERS_MAX, Math.max(SWARM_MAX_WORKERS_MIN, Math.round(parsed)));
 }
 
-const SPEED_PRESET_OPTIONS: Array<{ profile: AutomationProfile; label: string; hint: string }> = [
+const SPEED_PRESET_OPTIONS: Array<{
+  profile: AutomationProfile;
+  label: string;
+  badge: string;
+  hintEn: string;
+  hintVi: string;
+}> = [
+  {
+    profile: 'hyper',
+    label: 'Hyper',
+    badge: '<200ms',
+    hintEn: 'Default — <200ms overhead, speculative read dispatch & fastest submit (0s / 0s / 0s).',
+    hintVi: 'Mặc định — độ trễ <200ms, gọi tool đọc siêu tốc & gửi nhanh nhất (0s / 0s / 0s).',
+  },
   {
     profile: 'turbo',
     label: 'Turbo',
-    hint: 'Mặc định — 0s / 0s / 0s (chạy, chèn & gửi nhanh nhất).',
+    badge: '<550ms',
+    hintEn: 'Fast — <550ms coalesce window with 0s / 0s / 0s delays.',
+    hintVi: 'Nhanh — cửa sổ gom kết quả <550ms với độ trễ 0s / 0s / 0s.',
   },
   {
     profile: 'balanced',
     label: 'Balanced',
-    hint: 'Cân bằng — 0.3s thực thi · 0.2s chèn · 0.5s gửi.',
+    badge: '0.3s',
+    hintEn: 'Balanced — 0.3s execute · 0.2s insert · 0.5s submit.',
+    hintVi: 'Cân bằng — 0.3s thực thi · 0.2s chèn · 0.5s gửi.',
   },
   {
     profile: 'careful',
     label: 'Careful',
-    hint: 'Cẩn trọng — 2s / 2s / 2s để kịp xem kết quả trước khi gửi.',
+    badge: '2s',
+    hintEn: 'Careful — 2s / 2s / 2s so you can review results before sending.',
+    hintVi: 'Cẩn trọng — 2s / 2s / 2s để kịp xem kết quả trước khi gửi.',
   },
 ];
 
-const AI_CURSOR_MODE_OPTIONS: Array<{ mode: AiCursorMode; label: string; hint: string }> = [
+const CHAT_LAYOUT_OPTIONS: Array<{
+  mode: ChatLayoutMode;
+  label: string;
+  subEn: string;
+  subVi: string;
+  fullLabel: string;
+  hintEn: string;
+  hintVi: string;
+}> = [
+  {
+    mode: 'pro-wide',
+    label: 'Pro Wide',
+    subEn: '1120px',
+    subVi: '1120px',
+    fullLabel: 'Pro Wide (1120px)',
+    hintEn: 'Default — widens Gemini & Gemini Business chat column to 1120px for clean code diffs and tables.',
+    hintVi: 'Mặc định — mở rộng khung chat Gemini & Gemini Business lên 1120px giúp xem code diff & bảng rõ ràng.',
+  },
+  {
+    mode: 'ultra-wide',
+    label: 'Ultra Wide',
+    subEn: '1440px',
+    subVi: '1440px',
+    fullLabel: 'Ultra Wide (1440px)',
+    hintEn: 'Maximum 1440px chat column for ultrawide monitors and side-by-side diffs.',
+    hintVi: 'Khung chat rộng tối đa 1440px cho màn hình siêu rộng và bảng đối chiếu lớn.',
+  },
+  {
+    mode: 'native',
+    label: 'Native',
+    subEn: 'Default',
+    subVi: 'Gốc',
+    fullLabel: 'Native',
+    hintEn: 'Restores 100% original Google Gemini layout with zero CSS overrides.',
+    hintVi: 'Khôi phục 100% bố cục gốc của Google Gemini, không can thiệp CSS.',
+  },
+];
+
+const AI_CURSOR_MODE_OPTIONS: Array<{
+  mode: AiCursorMode;
+  labelEn: string;
+  labelVi: string;
+  hintEn: string;
+  hintVi: string;
+}> = [
   {
     mode: 'fast',
-    label: 'Fast',
-    hint: 'Mặc định — con trỏ AI lướt nhanh (130ms) kèm hiệu ứng click.',
+    labelEn: 'Fast',
+    labelVi: 'Nhanh',
+    hintEn: 'Default — fast AI cursor glide (130ms) with click ripple.',
+    hintVi: 'Mặc định — con trỏ AI lướt nhanh (130ms) kèm hiệu ứng click.',
   },
   {
     mode: 'normal',
-    label: 'Normal',
-    hint: 'Lướt mượt (260ms) giúp dễ quan sát từng bước AI thao tác.',
+    labelEn: 'Normal',
+    labelVi: 'Mượt',
+    hintEn: 'Smooth glide (260ms) so you can follow every AI action clearly.',
+    hintVi: 'Lướt mượt (260ms) giúp dễ quan sát từng bước AI thao tác.',
   },
   {
     mode: 'off',
-    label: 'Off',
-    hint: 'Tắt lớp phủ con trỏ AI (thao tác vẫn chạy bình thường).',
+    labelEn: 'Off',
+    labelVi: 'Tắt',
+    hintEn: 'Hide the AI cursor overlay (browser actions still run normally).',
+    hintVi: 'Tắt lớp phủ con trỏ AI (thao tác vẫn chạy bình thường).',
   },
 ];
 
@@ -122,17 +209,33 @@ export async function readExecutionMode(): Promise<ExecutionMode> {
   return DEFAULT_EXECUTION_MODE;
 }
 
-const EXECUTION_MODE_OPTIONS: Array<{ mode: ExecutionMode; label: string; hint: string }> = [
+const EXECUTION_MODE_OPTIONS: Array<{
+  mode: ExecutionMode;
+  labelEn: string;
+  labelVi: string;
+  hintEn: string;
+  hintVi: string;
+}> = [
   {
     mode: 'safe-auto',
-    label: 'Safe Auto',
-    hint: 'Mặc định — tự chạy tool đọc, hỏi duyệt kèm Diff cho tool ghi / chạy lệnh.',
+    labelEn: 'Safe Auto',
+    labelVi: 'Safe Auto',
+    hintEn: 'Default — auto-run read tools, ask approval + Diff for write / shell tools.',
+    hintVi: 'Mặc định — tự chạy tool đọc, hỏi duyệt kèm Diff cho tool ghi / chạy lệnh.',
   },
-  { mode: 'manual', label: 'Thủ công', hint: 'Hỏi duyệt trước mọi tool, không tự chạy.' },
+  {
+    mode: 'manual',
+    labelEn: 'Manual',
+    labelVi: 'Thủ công',
+    hintEn: 'Ask approval before every tool; never auto-run.',
+    hintVi: 'Hỏi duyệt trước mọi tool, không tự chạy.',
+  },
   {
     mode: 'full-auto',
-    label: 'Full Auto',
-    hint: 'Cảnh báo: tự chạy TẤT CẢ tool, kể cả ghi file / xoá / chạy lệnh, không hỏi duyệt.',
+    labelEn: 'Full Auto',
+    labelVi: 'Full Auto',
+    hintEn: 'Warning: auto-run ALL tools including file writes, deletes, and shell commands without prompting.',
+    hintVi: 'Cảnh báo: tự chạy TẤT CẢ tool, kể cả ghi file / xoá / chạy lệnh, không hỏi duyệt.',
   },
 ];
 
@@ -144,7 +247,7 @@ interface DiagnosticFeedback {
   message: string;
 }
 
-function describeTransport(transport: unknown): string {
+function describeTransport(transport: unknown, isVi: boolean): string {
   switch (transport) {
     case 'streamable-http':
       return 'Streamable HTTP /mcp';
@@ -153,7 +256,11 @@ function describeTransport(transport: unknown): string {
     case 'websocket':
       return 'WebSocket';
     default:
-      return typeof transport === 'string' && transport ? transport : 'không rõ transport';
+      return typeof transport === 'string' && transport
+        ? transport
+        : isVi
+          ? 'không rõ transport'
+          : 'unknown transport';
   }
 }
 
@@ -163,6 +270,7 @@ interface HubEnvSnapshot {
   arch: string | null;
   activeEditor: string | null;
   browserFamily: string | null;
+  version: string | null;
 }
 
 function detectBrowserFamily(): 'Firefox' | 'Chromium' {
@@ -227,9 +335,13 @@ const Settings: React.FC = () => {
   const { theme, setTheme } = useTheme();
   const { config: serverConfig, setConfig: setServerConfig } = useServerConfig();
   const communication = useMcpCommunication();
-  const { t, preference, setLanguage } = useI18n();
+  const { t, locale, preference } = useI18n();
+  const isVi = locale === 'vi';
+  const bi = React.useCallback((enText: string, viText: string) => (isVi ? viText : enText), [isVi]);
+  const extVersion = React.useMemo(() => getExtensionVersion(), []);
 
   const [displayMode, setDisplayModeState] = React.useState<SidebarDisplayMode>('on-click');
+  const [chatLayoutMode, setChatLayoutMode] = React.useState<ChatLayoutMode>(DEFAULT_CHAT_LAYOUT_MODE);
   const [orbResetFeedback, setOrbResetFeedback] = React.useState(false);
   const [autoInjectFirstTurn, setAutoInjectFirstTurn] = React.useState<boolean>(true);
   const [autoLaunchVsCode, setAutoLaunchVsCode] = React.useState<boolean>(false);
@@ -253,6 +365,7 @@ const Settings: React.FC = () => {
     arch: null,
     activeEditor: null,
     browserFamily: null,
+    version: null,
   });
   const pendingEventActionRef = React.useRef<DiagnosticAction | null>(null);
 
@@ -285,6 +398,7 @@ const Settings: React.FC = () => {
             AI_CURSOR_MODE_KEY,
             BROWSER_CDP_ENABLED_KEY,
             SWARM_MAX_WORKERS_KEY,
+            CHAT_LAYOUT_STORAGE_KEY,
           ]);
           if (mounted) {
             setAutoInjectFirstTurn(result?.[AUTO_INJECT_FIRST_TURN_KEY] !== false);
@@ -293,6 +407,7 @@ const Settings: React.FC = () => {
             setAiCursorMode(normalizeAiCursorMode(result?.[AI_CURSOR_MODE_KEY]));
             setBrowserCdpEnabled(!isFirefox && result?.[BROWSER_CDP_ENABLED_KEY] === true);
             setSwarmMaxWorkers(normalizeSwarmMaxWorkers(result?.[SWARM_MAX_WORKERS_KEY]));
+            setChatLayoutMode(normalizeChatLayoutMode(result?.[CHAT_LAYOUT_STORAGE_KEY]));
           }
         }
       } catch {
@@ -330,6 +445,9 @@ const Settings: React.FC = () => {
         }
         if (changes[SWARM_MAX_WORKERS_KEY]) {
           setSwarmMaxWorkers(normalizeSwarmMaxWorkers(changes[SWARM_MAX_WORKERS_KEY].newValue));
+        }
+        if (changes[CHAT_LAYOUT_STORAGE_KEY]) {
+          setChatLayoutMode(normalizeChatLayoutMode(changes[CHAT_LAYOUT_STORAGE_KEY].newValue));
         }
       };
       browserApi.storage.onChanged.addListener(handleStorageChanged);
@@ -402,13 +520,13 @@ const Settings: React.FC = () => {
           typeof detail.message === 'string' && detail.message
             ? detail.message
             : detail.ok === false
-              ? 'Thao tác thất bại'
-              : 'Đã xong',
+              ? bi('Action failed', 'Thao tác thất bại')
+              : bi('Done', 'Đã xong'),
       });
     };
     window.addEventListener('mcp:diagnostics-feedback', onDiagnosticsFeedback);
     return () => window.removeEventListener('mcp:diagnostics-feedback', onDiagnosticsFeedback);
-  }, []);
+  }, [bi]);
 
   const handleExecutionModeChange = (mode: ExecutionMode) => {
     setExecutionMode(mode);
@@ -446,6 +564,7 @@ const Settings: React.FC = () => {
       arch: typeof health.arch === 'string' ? health.arch : null,
       activeEditor: typeof health.activeEditor === 'string' ? health.activeEditor : null,
       browserFamily: typeof health.browserFamily === 'string' ? health.browserFamily : null,
+      version: typeof health.version === 'string' && health.version ? health.version : null,
     });
   }, []);
 
@@ -471,7 +590,7 @@ const Settings: React.FC = () => {
 
   const handleTestHub = async () => {
     setDiagBusy('test');
-    setDiagFeedback({ action: 'test', tone: 'pending', message: 'Đang kiểm tra Hub…' });
+    setDiagFeedback({ action: 'test', tone: 'pending', message: bi('Testing Hub connection…', 'Đang kiểm tra Hub…') });
     try {
       const [res, healthRes] = await Promise.all([
         sendRuntime<{
@@ -490,28 +609,49 @@ const Settings: React.FC = () => {
         applyHubEnvFromHealth(healthRes.health);
       }
       if (!res) {
-        setDiagFeedback({ action: 'test', tone: 'error', message: 'Background không phản hồi (thử tải lại trang)' });
+        setDiagFeedback({
+          action: 'test',
+          tone: 'error',
+          message: bi('Background did not respond (try reloading the page)', 'Background không phản hồi (thử tải lại trang)'),
+        });
         return;
       }
       const parts: string[] = [];
       if (typeof res.latencyMs === 'number' && Number.isFinite(res.latencyMs)) parts.push(`${Math.round(res.latencyMs)}ms`);
-      if (typeof res.count === 'number') parts.push(`${res.count} mục`);
-      parts.push(describeTransport(res.transport));
+      if (typeof res.count === 'number') parts.push(bi(`${res.count} items`, `${res.count} mục`));
+      parts.push(describeTransport(res.transport, isVi));
       const version = res.version || healthRes?.health?.version;
-      if (version) parts.push(`v${version}`);
+      if (version) {
+        parts.push(`v${version}`);
+        setHubEnv(prev => ({ ...prev, version: String(version) }));
+      }
       if (healthRes?.ok && healthRes.health) {
-        parts.push(healthRes.health.authRequired ? 'Auth Bearer ✓' : 'Auth tắt');
+        parts.push(
+          healthRes.health.authRequired
+            ? bi('Bearer Auth ✓', 'Auth Bearer ✓')
+            : bi('Auth off', 'Auth tắt'),
+        );
       }
       setDiagFeedback(
         res.ok
           ? { action: 'test', tone: 'ok', message: `Hub OK · ${parts.join(' · ')}` }
-          : { action: 'test', tone: 'error', message: `Hub lỗi: ${res.error || 'không kết nối được'}` },
+          : {
+              action: 'test',
+              tone: 'error',
+              message: bi(
+                `Hub error: ${res.error || 'unable to connect'}`,
+                `Hub lỗi: ${res.error || 'không kết nối được'}`,
+              ),
+            },
       );
     } catch (error) {
       setDiagFeedback({
         action: 'test',
         tone: 'error',
-        message: `Hub lỗi: ${error instanceof Error ? error.message : String(error)}`,
+        message: bi(
+          `Hub error: ${error instanceof Error ? error.message : String(error)}`,
+          `Hub lỗi: ${error instanceof Error ? error.message : String(error)}`,
+        ),
       });
     } finally {
       setDiagBusy(prev => (prev === 'test' ? null : prev));
@@ -520,14 +660,24 @@ const Settings: React.FC = () => {
 
   const handlePairHub = async () => {
     setDiagBusy('pair');
-    setDiagFeedback({ action: 'pair', tone: 'pending', message: 'Đang ghép nối token với Hub…' });
+    setDiagFeedback({ action: 'pair', tone: 'pending', message: bi('Pairing token with Hub…', 'Đang ghép nối token với Hub…') });
     try {
       const res = await sendRuntime<{ ok?: boolean; paired?: boolean; version?: string; port?: number; error?: string }>({
         type: 'mcp:pair-hub',
       });
       if (res?.ok && res.paired !== false) {
+        if (res.version) {
+          setHubEnv(prev => ({ ...prev, version: String(res.version) }));
+        }
         const meta = [res.port ? `:${res.port}` : '', res.version ? `v${res.version}` : ''].filter(Boolean).join(' · ');
-        setDiagFeedback({ action: 'pair', tone: 'ok', message: `Đã ghép nối token${meta ? ` · ${meta}` : ''}` });
+        setDiagFeedback({
+          action: 'pair',
+          tone: 'ok',
+          message: bi(
+            `Token paired${meta ? ` · ${meta}` : ''}`,
+            `Đã ghép nối token${meta ? ` · ${meta}` : ''}`,
+          ),
+        });
         if (communication.refreshTools) {
           await communication.refreshTools(true).catch(() => undefined);
         }
@@ -535,14 +685,20 @@ const Settings: React.FC = () => {
         setDiagFeedback({
           action: 'pair',
           tone: 'error',
-          message: `Ghép nối thất bại: ${res?.error || 'Hub không trả token (kiểm tra VS Code hoặc ge-hub Daemon v0.6.0)'}`,
+          message: bi(
+            `Pairing failed: ${res?.error || `Hub returned no token (check VS Code or ge-hub Daemon v${extVersion})`}`,
+            `Ghép nối thất bại: ${res?.error || `Hub không trả token (kiểm tra VS Code hoặc ge-hub Daemon v${extVersion})`}`,
+          ),
         });
       }
     } catch (error) {
       setDiagFeedback({
         action: 'pair',
         tone: 'error',
-        message: `Ghép nối thất bại: ${error instanceof Error ? error.message : String(error)}`,
+        message: bi(
+          `Pairing failed: ${error instanceof Error ? error.message : String(error)}`,
+          `Ghép nối thất bại: ${error instanceof Error ? error.message : String(error)}`,
+        ),
       });
     } finally {
       setDiagBusy(prev => (prev === 'pair' ? null : prev));
@@ -556,7 +712,10 @@ const Settings: React.FC = () => {
     setDiagFeedback({
       action,
       tone: 'pending',
-      message: action === 'ignore-old' ? 'Đang đánh dấu các thẻ tool cũ…' : 'Đang tạo prompt MCP…',
+      message:
+        action === 'ignore-old'
+          ? bi('Marking existing tool cards as history…', 'Đang đánh dấu các thẻ tool cũ…')
+          : bi('Generating MCP prompt…', 'Đang tạo prompt MCP…'),
     });
     window.dispatchEvent(new CustomEvent(eventName));
     // The adapter answers with 'mcp:diagnostics-feedback'; if it never does, say so instead of spinning.
@@ -569,8 +728,14 @@ const Settings: React.FC = () => {
         tone: 'warn',
         message:
           action === 'ignore-old'
-            ? 'Đã gửi yêu cầu bỏ qua thẻ cũ (chưa nhận xác nhận từ trang)'
-            : 'Chưa nhận xác nhận copy — trang hiện tại có thể không hỗ trợ',
+            ? bi(
+                'Ignore request sent (no confirmation received from page)',
+                'Đã gửi yêu cầu bỏ qua thẻ cũ (chưa nhận xác nhận từ trang)',
+              )
+            : bi(
+                'No copy confirmation received — current page may not be supported',
+                'Chưa nhận xác nhận copy — trang hiện tại có thể không hỗ trợ',
+              ),
       });
     }, 2500);
   };
@@ -696,6 +861,32 @@ const Settings: React.FC = () => {
     logMessage(`[Settings] Display mode set to: ${mode}`);
   };
 
+  const handleChatLayoutChange = (mode: ChatLayoutMode) => {
+    setChatLayoutMode(mode);
+    try {
+      const browserApi = getBrowserApi();
+      if (browserApi?.storage?.local) {
+        void browserApi.storage.local.set({ [CHAT_LAYOUT_STORAGE_KEY]: mode });
+      }
+    } catch (error) {
+      logger.error('[Settings] Failed to persist mcp_chat_layout_mode:', error);
+    }
+    logMessage(`[Settings] Pro Chat Layout set to: ${mode}`);
+  };
+
+  const handleLanguageChange = (nextPref: LanguagePreference) => {
+    void setLanguagePreference(nextPref);
+    try {
+      const browserApi = getBrowserApi();
+      if (browserApi?.storage?.local) {
+        void browserApi.storage.local.set({ [UI_LANGUAGE_SYNC_KEY]: nextPref });
+      }
+    } catch (error) {
+      logger.error('[Settings] Failed to persist mcp_ui_language:', error);
+    }
+    logMessage(`[Settings] UI language preference set to: ${nextPref}`);
+  };
+
   const handleResetOrbPosition = async () => {
     try {
       const browserApi = getBrowserApi();
@@ -774,22 +965,34 @@ const Settings: React.FC = () => {
     AutomationService.getInstance().updateAutomationStateOnWindow().catch(console.error);
   };
 
+  const activeSpeedOption = SPEED_PRESET_OPTIONS.find(option => option.profile === activeProfile);
+  const activeLayoutOption = CHAT_LAYOUT_OPTIONS.find(option => option.mode === chatLayoutMode);
+  const activeExecutionOption = EXECUTION_MODE_OPTIONS.find(option => option.mode === executionMode);
+  const activeCursorOption = AI_CURSOR_MODE_OPTIONS.find(option => option.mode === aiCursorMode);
+  const hubVersionMatches = Boolean(hubEnv.version && hubEnv.version === extVersion);
+  const hubVersionMismatch = Boolean(hubEnv.version && hubEnv.version !== extVersion);
+
   return (
     <div className="py-1 space-y-2.5">
-      {/* Floating Orb & Display Mode */}
+      {/* Floating Orb, Display Mode & Pro Chat Layout */}
       <div className="sidebar-glass-card space-y-2.5">
         <div className={sectionLabelClass}>{t('settings.layoutSection')}</div>
 
         <div className="space-y-1.5">
-          <div className="text-xs font-medium text-slate-700 dark:text-slate-200">Chế độ hiển thị mặc định</div>
-          <div className="sidebar-segment-group" role="radiogroup" aria-label="Display Mode">
+          <div className="text-xs font-medium text-slate-700 dark:text-slate-200">
+            {bi('Default display mode', 'Chế độ hiển thị mặc định')}
+          </div>
+          <div
+            className="sidebar-segment-group"
+            role="radiogroup"
+            aria-label={bi('Default display mode', 'Chế độ hiển thị mặc định')}>
             <button
               type="button"
               role="radio"
               aria-checked={displayMode === 'on-click'}
               onClick={() => handleDisplayModeChange('on-click')}
               className={cn('sidebar-segment-btn', displayMode === 'on-click' && 'active')}>
-              Icon nổi
+              {bi('Floating Orb', 'Icon nổi')}
             </button>
             <button
               type="button"
@@ -797,48 +1000,109 @@ const Settings: React.FC = () => {
               aria-checked={displayMode === 'always'}
               onClick={() => handleDisplayModeChange('always')}
               className={cn('sidebar-segment-btn', displayMode === 'always' && 'active')}>
-              Luôn mở bảng
+              {bi('Always open', 'Luôn mở bảng')}
             </button>
           </div>
           <p className="text-[11px] leading-snug text-slate-500 dark:text-slate-400">
             {displayMode === 'on-click'
-              ? 'Icon nổi — gọn sạch, kéo thả tự do, bấm để mở bảng điều khiển.'
-              : 'Luôn mở bảng điều khiển tự động khi truy cập trang AI.'}
+              ? bi(
+                  'Floating Orb — compact, draggable anywhere, click to open the control panel.',
+                  'Icon nổi — gọn sạch, kéo thả tự do, bấm để mở bảng điều khiển.',
+                )
+              : bi(
+                  'Automatically opens the control panel when visiting supported AI chat pages.',
+                  'Luôn mở bảng điều khiển tự động khi truy cập trang AI.',
+                )}
+          </p>
+        </div>
+
+        {/* Pro Chat Layout Optimizer (gemini.google.com + business.gemini.google) */}
+        <div className="space-y-1.5 pt-2 border-t border-slate-200/70 dark:border-white/10">
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-xs font-medium text-slate-700 dark:text-slate-200">
+              {t('settings.chatLayoutSection')}
+            </div>
+            <span className={cn('stats-chip', chatLayoutMode !== 'native' ? 'streaming' : 'muted')}>
+              {activeLayoutOption?.fullLabel ?? 'Pro Wide (1120px)'}
+            </span>
+          </div>
+          <div
+            className="sidebar-segment-group cols-3"
+            role="radiogroup"
+            aria-label={t('settings.chatLayoutSection')}>
+            {CHAT_LAYOUT_OPTIONS.map(option => (
+              <button
+                key={option.mode}
+                type="button"
+                role="radio"
+                aria-checked={chatLayoutMode === option.mode}
+                title={`${option.fullLabel} — ${isVi ? option.hintVi : option.hintEn}`}
+                onClick={() => handleChatLayoutChange(option.mode)}
+                className={cn(
+                  'sidebar-segment-btn h-auto py-1 px-1 flex flex-col items-center justify-center leading-tight',
+                  chatLayoutMode === option.mode && 'active',
+                )}>
+                <span className="text-[11px] font-semibold">{option.label}</span>
+                <span className="text-[9.5px] opacity-75 tabular-nums">{isVi ? option.subVi : option.subEn}</span>
+              </button>
+            ))}
+          </div>
+          <p className="text-[11px] leading-snug text-slate-500 dark:text-slate-400">
+            {activeLayoutOption ? (isVi ? activeLayoutOption.hintVi : activeLayoutOption.hintEn) : ''}
           </p>
         </div>
 
         <button type="button" onClick={handleResetOrbPosition} className="sidebar-action-btn">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <svg
+            width="13"
+            height="13"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round">
             <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
             <path d="M3 3v5h5" />
           </svg>
-          <span>{orbResetFeedback ? 'Đã đặt lại vị trí' : 'Đặt lại vị trí Icon nổi'}</span>
+          <span>
+            {orbResetFeedback
+              ? bi('Orb position reset', 'Đã đặt lại vị trí')
+              : bi('Reset Floating Orb position', 'Đặt lại vị trí Icon nổi')}
+          </span>
         </button>
       </div>
 
       {/* 3-Tier Tool Execution Mode */}
       <div className="sidebar-glass-card space-y-2">
         <div className="flex items-center justify-between gap-2">
-          <div className={sectionLabelClass}>Chế độ thực thi Tool (3 mức)</div>
+          <div className={sectionLabelClass}>{bi('Tool Execution Mode (3-tier)', 'Chế độ thực thi Tool (3 mức)')}</div>
           <span className={cn('exec-mode-chip', `mode-${executionMode}`)}>
-            {executionMode === 'safe-auto' ? 'Safe Auto' : executionMode === 'manual' ? 'Manual' : 'YOLO'}
+            {executionMode === 'safe-auto'
+              ? 'Safe Auto'
+              : executionMode === 'manual'
+                ? bi('Manual', 'Thủ công')
+                : 'YOLO'}
           </span>
         </div>
-        <div className="sidebar-segment-group cols-3" role="radiogroup" aria-label="Chế độ thực thi Tool">
+        <div
+          className="sidebar-segment-group cols-3"
+          role="radiogroup"
+          aria-label={bi('Tool Execution Mode', 'Chế độ thực thi Tool')}>
           {EXECUTION_MODE_OPTIONS.map(option => (
             <button
               key={option.mode}
               type="button"
               role="radio"
               aria-checked={executionMode === option.mode}
-              title={option.hint}
+              title={isVi ? option.hintVi : option.hintEn}
               onClick={() => handleExecutionModeChange(option.mode)}
               className={cn(
                 'sidebar-segment-btn',
                 executionMode === option.mode && 'active',
                 option.mode === 'full-auto' && 'segment-warn',
               )}>
-              {option.label}
+              {isVi ? option.labelVi : option.labelEn}
             </button>
           ))}
         </div>
@@ -847,25 +1111,56 @@ const Settings: React.FC = () => {
             'text-[11px] leading-snug',
             executionMode === 'full-auto' ? 'exec-mode-warning' : 'text-slate-500 dark:text-slate-400',
           )}>
-          {EXECUTION_MODE_OPTIONS.find(option => option.mode === executionMode)?.hint}
+          {activeExecutionOption ? (isVi ? activeExecutionOption.hintVi : activeExecutionOption.hintEn) : ''}
         </p>
         {executionMode !== 'manual' && preferences.autoExecute === false && (
           <p className="text-[10.5px] leading-snug exec-mode-warning">
-            Auto Execute đang tắt trong popover MCP nên tool sẽ không tự chạy. Chọn lại chế độ để bật lại.
+            {bi(
+              'Auto Execute is currently off in the MCP popover so tools will not auto-run. Click a mode above to re-enable it.',
+              'Auto Execute đang tắt trong popover MCP nên tool sẽ không tự chạy. Chọn lại chế độ để bật lại.',
+            )}
           </p>
         )}
       </div>
 
-      {/* 1-Click Hub Diagnostics */}
+      {/* About / Synchronized Versions & 1-Click Hub Diagnostics */}
       <div className="sidebar-glass-card space-y-2">
-        <div className={sectionLabelClass}>Chẩn đoán &amp; Kết nối Hub 1 chạm</div>
+        <div className="flex items-center justify-between gap-2">
+          <div className={sectionLabelClass}>
+            {bi('About, Versions & Hub Diagnostics', 'Phiên bản & Chẩn đoán Hub 1 chạm')}
+          </div>
+          {hubVersionMatches ? (
+            <span className="stats-chip streaming">{bi('Synced', 'Đã đồng bộ')}</span>
+          ) : hubVersionMismatch ? (
+            <span className="exec-mode-chip mode-full-auto">{bi('Mismatch', 'Lệch bản')}</span>
+          ) : (
+            <span className="stats-chip muted">{bi('Hub offline', 'Hub ngoại tuyến')}</span>
+          )}
+        </div>
+
+        {/* Synchronized Extension & Hub Version Status Block */}
+        <div className="text-[11px] font-medium tabular-nums text-slate-600 dark:text-slate-300">
+          {hubEnv.version
+            ? t('settings.versionSyncLabel', { extVersion, hubVersion: hubEnv.version })
+            : `Extension v${extVersion} · Hub ${bi('Offline', 'Ngoại tuyến')}`}
+        </div>
         <div className="stats-metrics-grid">
           <div className="stats-metric-box">
-            <span className="stats-metric-label">Host Mode</span>
+            <span className="stats-metric-label">Extension</span>
+            <span className="stats-metric-value">v{extVersion}</span>
+          </div>
+          <div className="stats-metric-box">
+            <span className="stats-metric-label">Hub</span>
+            <span className="stats-metric-value">
+              {hubEnv.version ? `v${hubEnv.version}` : bi('Offline', 'Ngoại tuyến')}
+            </span>
+          </div>
+          <div className="stats-metric-box">
+            <span className="stats-metric-label">{bi('Host Mode', 'Chế độ Host')}</span>
             <span className="stats-metric-value">{formatHostModeText(hubEnv.hostMode)}</span>
           </div>
           <div className="stats-metric-box">
-            <span className="stats-metric-label">OS</span>
+            <span className="stats-metric-label">{bi('OS', 'Hệ điều hành')}</span>
             <span className="stats-metric-value">{formatOsLabel(hubEnv.platform, hubEnv.arch)}</span>
           </div>
           <div className="stats-metric-box">
@@ -873,42 +1168,53 @@ const Settings: React.FC = () => {
             <span className="stats-metric-value">{formatEditorLabel(hubEnv.activeEditor, hubEnv.hostMode)}</span>
           </div>
           <div className="stats-metric-box">
-            <span className="stats-metric-label">Browser</span>
+            <span className="stats-metric-label">{bi('Browser', 'Trình duyệt')}</span>
             <span className="stats-metric-value">{formatBrowserLabel(hubEnv.browserFamily)}</span>
           </div>
         </div>
+        {hubVersionMismatch && (
+          <p className="text-[10.5px] leading-snug exec-mode-warning">
+            {bi(
+              `Extension v${extVersion} differs from Hub v${hubEnv.version}. Update both to v${extVersion} for full feature parity.`,
+              `Extension v${extVersion} đang khác Hub v${hubEnv.version}. Hãy cập nhật đồng bộ cùng bản v${extVersion}.`,
+            )}
+          </p>
+        )}
         <div className="diag-btn-grid">
           <button
             type="button"
             className="sidebar-action-btn"
             disabled={diagBusy !== null}
             onClick={() => void handleTestHub()}
-            title="Gọi thử Hub qua background (mcp:test-connection)">
-            {diagBusy === 'test' ? 'Đang test…' : 'Test Hub'}
+            title={bi('Ping Hub via background worker (mcp:test-connection)', 'Gọi thử Hub qua background (mcp:test-connection)')}>
+            {diagBusy === 'test' ? bi('Testing…', 'Đang test…') : bi('Test Hub', 'Test Hub')}
           </button>
           <button
             type="button"
             className="sidebar-action-btn"
             disabled={diagBusy !== null}
             onClick={() => void handlePairHub()}
-            title="Lấy Bearer token từ Hub loopback (GET /v1/pair)">
-            {diagBusy === 'pair' ? 'Đang ghép…' : 'Ghép nối Token'}
+            title={bi('Fetch Bearer token from loopback Hub (GET /v1/pair)', 'Lấy Bearer token từ Hub loopback (GET /v1/pair)')}>
+            {diagBusy === 'pair' ? bi('Pairing…', 'Đang ghép…') : bi('Pair Token', 'Ghép nối Token')}
           </button>
           <button
             type="button"
             className="sidebar-action-btn"
             disabled={diagBusy !== null}
             onClick={() => dispatchDiagnosticEvent('ignore-old')}
-            title="Đánh dấu mọi thẻ tool đang có trên trang là lịch sử, không tự chạy lại">
-            Bỏ qua thẻ cũ
+            title={bi(
+              'Mark all existing tool cards on this page as history so they will not auto-run again',
+              'Đánh dấu mọi thẻ tool đang có trên trang là lịch sử, không tự chạy lại',
+            )}>
+            {bi('Ignore Old Cards', 'Bỏ qua thẻ cũ')}
           </button>
           <button
             type="button"
             className="sidebar-action-btn"
             disabled={diagBusy !== null}
             onClick={() => dispatchDiagnosticEvent('copy-prompt')}
-            title="Copy hướng dẫn MCP hiện tại vào clipboard">
-            Copy Prompt
+            title={bi('Copy current MCP system instructions to clipboard', 'Copy hướng dẫn MCP hiện tại vào clipboard')}>
+            {bi('Copy Prompt', 'Sao chép Prompt')}
           </button>
         </div>
         {diagFeedback && (
@@ -918,24 +1224,27 @@ const Settings: React.FC = () => {
         )}
       </div>
 
-      {/* Quick Automation (First-turn MCP auto-inject & Auto-launch VS Code) */}
+      {/* Quick Automation (First-turn MCP auto-inject, Auto-launch VS Code & Swarm Max Workers) */}
       <div className="sidebar-glass-card space-y-2.5">
-        <div className={sectionLabelClass}>Tự động hóa nhanh</div>
+        <div className={sectionLabelClass}>{bi('Quick Automation', 'Tự động hóa nhanh')}</div>
 
         <div className="sidebar-switch-row">
           <div className="min-w-0">
             <div className="text-xs font-medium text-slate-700 dark:text-slate-200">
-              Tự chèn MCP ở lượt chat đầu
+              {bi('Auto-inject MCP on first turn', 'Tự chèn MCP ở lượt chat đầu')}
             </div>
             <p className="text-[11px] leading-snug text-slate-500 dark:text-slate-400">
-              Tự động kèm hướng dẫn MCP khi gửi tin đầu tiên ở phiên chat mới.
+              {bi(
+                'Automatically attach MCP tool instructions when sending the first message in a new chat.',
+                'Tự động kèm hướng dẫn MCP khi gửi tin đầu tiên ở phiên chat mới.',
+              )}
             </p>
           </div>
           <button
             type="button"
             role="switch"
             aria-checked={autoInjectFirstTurn}
-            aria-label="Tự chèn MCP ở lượt chat đầu"
+            aria-label={bi('Auto-inject MCP on first turn', 'Tự chèn MCP ở lượt chat đầu')}
             onClick={handleToggleAutoInjectFirstTurn}
             className="sidebar-switch">
             <span className="sidebar-switch-thumb" aria-hidden="true" />
@@ -945,17 +1254,20 @@ const Settings: React.FC = () => {
         <div className="sidebar-switch-row pt-2 border-t border-slate-200/70 dark:border-white/10">
           <div className="min-w-0">
             <div className="text-xs font-medium text-slate-700 dark:text-slate-200">
-              Tự mở VS Code khi bấm mở bảng (lúc Disconnected)
+              {bi('Auto-launch VS Code when opening panel (while offline)', 'Tự mở VS Code khi bấm mở bảng (lúc Disconnected)')}
             </div>
             <p className="text-[11px] leading-snug text-slate-500 dark:text-slate-400">
-              Tự chạy VS Code và kết nối lại MCP khi mở Icon nổi lúc đang ngoại tuyến.
+              {bi(
+                'Launch VS Code and reconnect MCP automatically when opening the Floating Orb offline.',
+                'Tự chạy VS Code và kết nối lại MCP khi mở Icon nổi lúc đang ngoại tuyến.',
+              )}
             </p>
           </div>
           <button
             type="button"
             role="switch"
             aria-checked={autoLaunchVsCode}
-            aria-label="Tự mở VS Code khi bấm mở bảng (lúc Disconnected)"
+            aria-label={bi('Auto-launch VS Code when opening panel', 'Tự mở VS Code khi bấm mở bảng (lúc Disconnected)')}
             onClick={handleToggleAutoLaunchVsCode}
             className="sidebar-switch">
             <span className="sidebar-switch-thumb" aria-hidden="true" />
@@ -967,7 +1279,7 @@ const Settings: React.FC = () => {
             <label
               htmlFor="swarm-max-workers"
               className="text-xs font-medium text-slate-700 dark:text-slate-200">
-              Max Swarm Worker Tabs
+              {t('settings.swarmMaxWorkersLabel')}
             </label>
             <input
               id="swarm-max-workers"
@@ -982,7 +1294,7 @@ const Settings: React.FC = () => {
           </div>
           <input
             type="range"
-            aria-label="Max Swarm Worker Tabs"
+            aria-label={bi('Max Swarm Worker Tabs', 'Số tab Swarm Worker tối đa')}
             min={SWARM_MAX_WORKERS_MIN}
             max={SWARM_MAX_WORKERS_MAX}
             step={1}
@@ -991,8 +1303,10 @@ const Settings: React.FC = () => {
             className="w-full accent-indigo-600 cursor-pointer"
           />
           <p className="text-[11px] leading-snug text-slate-500 dark:text-slate-400">
-            Số tab worker trình duyệt tối đa chạy song song ({SWARM_MAX_WORKERS_MIN}–{SWARM_MAX_WORKERS_MAX}, mặc định{' '}
-            {DEFAULT_SWARM_MAX_WORKERS}).
+            {bi(
+              `Maximum browser worker tabs running in parallel (${SWARM_MAX_WORKERS_MIN}–${SWARM_MAX_WORKERS_MAX}, default ${DEFAULT_SWARM_MAX_WORKERS}).`,
+              `Số tab worker trình duyệt tối đa chạy song song (${SWARM_MAX_WORKERS_MIN}–${SWARM_MAX_WORKERS_MAX}, mặc định ${DEFAULT_SWARM_MAX_WORKERS}).`,
+            )}
           </p>
         </div>
       </div>
@@ -1000,7 +1314,9 @@ const Settings: React.FC = () => {
       {/* Browser Tools Permissions (11 Browser Tools — 1-click unlock) */}
       <div className="sidebar-glass-card space-y-2">
         <div className="flex items-center justify-between gap-2">
-          <div className={sectionLabelClass}>Quyền Trình duyệt (11 Browser Tools)</div>
+          <div className={sectionLabelClass}>
+            {bi('Browser Permissions (11 Browser Tools)', 'Quyền Trình duyệt (11 Browser Tools)')}
+          </div>
           <span
             className={cn(
               'stats-chip',
@@ -1009,35 +1325,43 @@ const Settings: React.FC = () => {
                 : 'muted',
             )}>
             {hasAllUrlsAccess === null
-              ? 'Đang kiểm tra'
+              ? bi('Checking', 'Đang kiểm tra')
               : hasAllUrlsAccess &&
                   browserBridgeSettings?.browserToolsEnabled &&
                   browserBridgeSettings?.browserControlEnabled
-                ? 'Đã mở khoá 11/11'
+                ? bi('11/11 Unlocked', 'Đã mở khoá 11/11')
                 : hasAllUrlsAccess
-                  ? 'Chỉ đọc'
-                  : 'Chưa cấp quyền'}
+                  ? bi('Read-only', 'Chỉ đọc')
+                  : bi('Not granted', 'Chưa cấp quyền')}
           </span>
         </div>
 
         <p className="text-[11px] leading-snug text-slate-500 dark:text-slate-400">
-          Cho phép đọc nội dung tab, chụp ảnh tab (<code>browser_screenshot_tab</code>) và điều khiển tab trình duyệt.
+          {isVi ? (
+            <>
+              Cho phép đọc nội dung tab, chụp ảnh tab (<code>browser_screenshot_tab</code>) và điều khiển tab trình duyệt.
+            </>
+          ) : (
+            <>
+              Allows reading open tabs, taking tab screenshots (<code>browser_screenshot_tab</code>), and controlling browser tabs.
+            </>
+          )}
         </p>
 
         <div className="sidebar-switch-row">
           <div className="min-w-0">
             <div className="text-xs font-medium text-slate-700 dark:text-slate-200">
-              Cho phép thao tác tab (allowActions)
+              {bi('Allow tab actions (allowActions)', 'Cho phép thao tác tab (allowActions)')}
             </div>
             <p className="text-[10.5px] leading-snug text-slate-500 dark:text-slate-400">
-              Mở / chuyển / tải lại / đóng tab từ AI.
+              {bi('Open, switch, reload, and close tabs from AI.', 'Mở / chuyển / tải lại / đóng tab từ AI.')}
             </p>
           </div>
           <button
             type="button"
             role="switch"
             aria-checked={Boolean(hasAllUrlsAccess && browserBridgeSettings?.browserControlEnabled)}
-            aria-label="Cho phép thao tác tab"
+            aria-label={bi('Allow tab actions', 'Cho phép thao tác tab')}
             onClick={() => void handleToggleBrowserActions()}
             className="sidebar-switch">
             <span className="sidebar-switch-thumb" aria-hidden="true" />
@@ -1066,35 +1390,50 @@ const Settings: React.FC = () => {
             {hasAllUrlsAccess &&
             browserBridgeSettings?.browserToolsEnabled &&
             browserBridgeSettings?.browserControlEnabled
-              ? 'Đã cấp đầy đủ 11 Browser Tools'
+              ? bi('All 11 Browser Tools Unlocked', 'Đã cấp đầy đủ 11 Browser Tools')
               : hasAllUrlsAccess
-                ? 'Bật toàn bộ 11 Browser Tools'
-                : 'Mở cấp quyền Trình duyệt'}
+                ? bi('Enable All 11 Browser Tools', 'Bật toàn bộ 11 Browser Tools')
+                : bi('Grant Browser Access', 'Mở cấp quyền Trình duyệt')}
           </span>
         </button>
 
         {/* Browser AI Cursor mode */}
         <div className="space-y-1.5 pt-2 border-t border-slate-200/70 dark:border-white/10">
           <div className="flex items-center justify-between gap-2">
-            <div className="text-xs font-medium text-slate-700 dark:text-slate-200">Browser AI Cursor</div>
-            <span className="stats-chip muted">{aiCursorMode}</span>
+            <div className="text-xs font-medium text-slate-700 dark:text-slate-200">
+              {t('settings.aiCursorSection')}
+            </div>
+            <span className="stats-chip muted">
+              {aiCursorMode === 'fast'
+                ? t('settings.aiCursorFast')
+                : aiCursorMode === 'normal'
+                  ? t('settings.aiCursorNormal')
+                  : t('settings.aiCursorOff')}
+            </span>
           </div>
-          <div className="sidebar-segment-group cols-3" role="radiogroup" aria-label="Browser AI Cursor">
+          <div
+            className="sidebar-segment-group cols-3"
+            role="radiogroup"
+            aria-label={t('settings.aiCursorSection')}>
             {AI_CURSOR_MODE_OPTIONS.map(option => (
               <button
                 key={option.mode}
                 type="button"
                 role="radio"
                 aria-checked={aiCursorMode === option.mode}
-                title={option.hint}
+                title={isVi ? option.hintVi : option.hintEn}
                 onClick={() => handleAiCursorModeChange(option.mode)}
                 className={cn('sidebar-segment-btn', aiCursorMode === option.mode && 'active')}>
-                {option.label}
+                {option.mode === 'fast'
+                  ? t('settings.aiCursorFast')
+                  : option.mode === 'normal'
+                    ? t('settings.aiCursorNormal')
+                    : t('settings.aiCursorOff')}
               </button>
             ))}
           </div>
           <p className="text-[11px] leading-snug text-slate-500 dark:text-slate-400">
-            {AI_CURSOR_MODE_OPTIONS.find(option => option.mode === aiCursorMode)?.hint}
+            {activeCursorOption ? (isVi ? activeCursorOption.hintVi : activeCursorOption.hintEn) : ''}
           </p>
         </div>
 
@@ -1102,11 +1441,19 @@ const Settings: React.FC = () => {
         <div className="space-y-1.5 pt-2 border-t border-slate-200/70 dark:border-white/10">
           <div className="sidebar-switch-row">
             <div className="min-w-0">
-              <div className="text-xs font-medium text-slate-700 dark:text-slate-200">Trusted CDP Mouse Input</div>
+              <div className="text-xs font-medium text-slate-700 dark:text-slate-200">
+                {t('settings.trustedCdpTitle')}
+              </div>
               <p className="text-[10.5px] leading-snug text-slate-500 dark:text-slate-400">
                 {isFirefox
-                  ? 'Không hỗ trợ trên Firefox (không có debugger API); tự dùng W3C Pointer Events.'
-                  : 'Bật Chrome DevTools Protocol (debugger) để gửi sự kiện chuột isTrusted thật trên Chromium (chỉ attach khi bật).'}
+                  ? bi(
+                      'Not supported on Firefox (no debugger API); automatically uses W3C Pointer Events.',
+                      'Không hỗ trợ trên Firefox (không có debugger API); tự dùng W3C Pointer Events.',
+                    )
+                  : bi(
+                      'Enable Chrome DevTools Protocol (debugger) to dispatch real isTrusted mouse events on Chromium (attaches only when enabled).',
+                      'Bật Chrome DevTools Protocol (debugger) để gửi sự kiện chuột isTrusted thật trên Chromium (chỉ attach khi bật).',
+                    )}
               </p>
             </div>
             <button
@@ -1114,7 +1461,7 @@ const Settings: React.FC = () => {
               role="switch"
               disabled={isFirefox}
               aria-checked={!isFirefox && browserCdpEnabled}
-              aria-label="Trusted CDP Mouse Input"
+              aria-label={bi('Trusted CDP Mouse Input', 'Chuột thật qua CDP (isTrusted)')}
               onClick={handleToggleBrowserCdp}
               className={cn('sidebar-switch', isFirefox && 'opacity-50 cursor-not-allowed')}>
               <span className="sidebar-switch-thumb" aria-hidden="true" />
@@ -1153,7 +1500,7 @@ const Settings: React.FC = () => {
         </div>
         <div className="flex items-center justify-between gap-2">
           <span className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-            {serverSaveNote || 'Local MCP SSE Hub / Proxy'}
+            {serverSaveNote || bi('Local MCP Hub / Proxy', 'MCP Hub / Proxy cục bộ')}
           </span>
           <Button
             variant="default"
@@ -1166,9 +1513,9 @@ const Settings: React.FC = () => {
         </div>
       </div>
 
-      {/* Theme & Language */}
+      {/* Theme & Language (Auto / English / Tiếng Việt) */}
       <div className="sidebar-glass-card space-y-2.5">
-        <div className={sectionLabelClass}>{t('language.section')}</div>
+        <div className={sectionLabelClass}>{bi('Theme & Language', 'Giao diện & Ngôn ngữ')}</div>
 
         <div className="space-y-1.5">
           <div className="text-xs font-medium text-slate-700 dark:text-slate-200">{t('sidebar.toggleTheme')}</div>
@@ -1200,63 +1547,104 @@ const Settings: React.FC = () => {
           </div>
         </div>
 
-        <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-200/70 dark:border-white/10">
-          <div className="min-w-0">
-            <label htmlFor="ui-language" className="block text-xs font-medium text-slate-700 dark:text-slate-200">
-              {t('language.label')}
-            </label>
-            <p className="text-[11px] text-slate-500 dark:text-slate-400">{t('language.hint')}</p>
+        <div className="space-y-1.5 pt-2 border-t border-slate-200/70 dark:border-white/10">
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-xs font-medium text-slate-700 dark:text-slate-200">{t('language.label')}</div>
+            <span className="stats-chip muted">{locale === 'vi' ? 'VI' : locale === 'zh-CN' ? 'ZH' : 'EN'}</span>
           </div>
-          <select
-            id="ui-language"
-            value={preference}
-            onChange={e => setLanguage(e.target.value as LanguagePreference)}
-            className="h-7 shrink-0 text-xs leading-normal rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 pl-2 pr-1.5 focus:outline-none focus:ring-1 focus:ring-indigo-500 focus:border-indigo-500">
-            <option value="auto">{t('language.auto')}</option>
-            <option value="zh-CN">{t('language.zhCN')}</option>
-            <option value="en">{t('language.en')}</option>
-          </select>
+          <div className="sidebar-segment-group cols-3" role="radiogroup" aria-label={t('language.label')}>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={preference === 'auto'}
+              onClick={() => handleLanguageChange('auto')}
+              className={cn('sidebar-segment-btn', preference === 'auto' && 'active')}>
+              {t('language.autoShort')}
+            </button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={preference === 'en'}
+              onClick={() => handleLanguageChange('en')}
+              className={cn('sidebar-segment-btn', preference === 'en' && 'active')}>
+              {t('language.en')}
+            </button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={preference === 'vi'}
+              onClick={() => handleLanguageChange('vi')}
+              className={cn('sidebar-segment-btn', preference === 'vi' && 'active')}>
+              {t('language.vi')}
+            </button>
+          </div>
+          <p className="text-[11px] leading-snug text-slate-500 dark:text-slate-400">{t('language.hint')}</p>
         </div>
       </div>
 
-      {/* Automation Speed Preset & Fine-grained Delays */}
+      {/* Automation Speed Preset (4 presets: Hyper / Turbo / Balanced / Careful) & Fine-grained Delays */}
       <div className="sidebar-glass-card space-y-2.5">
         <div className="flex items-center justify-between gap-2">
           <div className={sectionLabelClass}>{t('settings.delaysSection')}</div>
-          <span className={cn('stats-chip', activeProfile === 'turbo' && !isCustomDelays ? 'streaming' : 'muted')}>
+          <span
+            className={cn(
+              'stats-chip',
+              !isCustomDelays && (activeProfile === 'hyper' || activeProfile === 'turbo') ? 'streaming' : 'muted',
+            )}>
             {isCustomDelays
-              ? 'Custom'
-              : activeProfile === 'turbo'
-                ? 'Turbo'
-                : activeProfile === 'balanced'
-                  ? 'Balanced'
-                  : 'Careful'}
+              ? bi('Custom', 'Tuỳ chỉnh')
+              : activeSpeedOption
+                ? `${activeSpeedOption.label} (${activeSpeedOption.badge})`
+                : 'Hyper (<200ms)'}
           </span>
         </div>
 
         <div className="space-y-1.5">
-          <div className="text-xs font-medium text-slate-700 dark:text-slate-200">Speed Preset</div>
-          <div className="sidebar-segment-group cols-3" role="radiogroup" aria-label="Speed Preset">
-            {SPEED_PRESET_OPTIONS.map(option => (
-              <button
-                key={option.profile}
-                type="button"
-                role="radio"
-                aria-checked={activeProfile === option.profile && !isCustomDelays}
-                title={option.hint}
-                onClick={() => handleAutomationProfileChange(option.profile)}
-                className={cn(
-                  'sidebar-segment-btn',
-                  activeProfile === option.profile && !isCustomDelays && 'active',
-                )}>
-                {option.label}
-              </button>
-            ))}
+          <div className="text-xs font-medium text-slate-700 dark:text-slate-200">
+            {t('settings.speedSection')}
+          </div>
+          <div
+            className="sidebar-segment-group grid-cols-4"
+            role="radiogroup"
+            aria-label={t('settings.speedSection')}>
+            {SPEED_PRESET_OPTIONS.map(option => {
+              const presetLabel =
+                option.profile === 'hyper'
+                  ? t('settings.speedHyper')
+                  : option.profile === 'turbo'
+                    ? t('settings.speedTurbo')
+                    : option.profile === 'balanced'
+                      ? t('settings.speedBalanced')
+                      : t('settings.speedCareful');
+              return (
+                <button
+                  key={option.profile}
+                  type="button"
+                  role="radio"
+                  aria-checked={activeProfile === option.profile && !isCustomDelays}
+                  title={`${presetLabel} (${option.badge}) — ${isVi ? option.hintVi : option.hintEn}`}
+                  onClick={() => handleAutomationProfileChange(option.profile)}
+                  className={cn(
+                    'sidebar-segment-btn h-auto py-1 px-1 flex flex-col items-center justify-center leading-tight',
+                    activeProfile === option.profile && !isCustomDelays && 'active',
+                  )}>
+                  <span className="text-[11px] font-semibold">{presetLabel}</span>
+                  <span className="text-[9.5px] opacity-75 tabular-nums">{option.badge}</span>
+                </button>
+              );
+            })}
           </div>
           <p className="text-[11px] leading-snug text-slate-500 dark:text-slate-400">
             {isCustomDelays
-              ? 'Đang dùng độ trễ tuỳ chỉnh bên dưới — bấm một preset để áp dụng lại nhanh.'
-              : SPEED_PRESET_OPTIONS.find(option => option.profile === activeProfile)?.hint}
+              ? bi(
+                  'Using custom delays below — click any preset above to apply it immediately.',
+                  'Đang dùng độ trễ tuỳ chỉnh bên dưới — bấm một preset để áp dụng lại nhanh.',
+                )
+              : activeSpeedOption
+                ? isVi
+                  ? activeSpeedOption.hintVi
+                  : activeSpeedOption.hintEn
+                : ''}
           </p>
         </div>
 

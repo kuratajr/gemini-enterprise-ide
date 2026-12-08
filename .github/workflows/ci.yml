@@ -44,9 +44,10 @@ jobs:
       - name: Build standalone ge-hub daemon bundle
         run: npm run build:daemon
 
-      - name: Run Hub, Security, Terminal, Editor Adapter, Swarm Pool & Daemon tests
+      - name: Run 7 Hub, Fast Engine, Security, Terminal, Editor Adapter, Swarm Pool & Daemon tests
         run: >-
           node --experimental-strip-types --test
+          src/hubFastEngine.test.ts
           src/hubSecurity.test.ts
           src/hubTerminals.test.ts
           src/editorAdapters.test.ts
@@ -91,6 +92,7 @@ jobs:
       - name: Audit Chromium MV3 CSP & bundle syntax
         working-directory: browser-extension-src
         run: |
+          node --check dist/shared/i18n-ui.js
           node --check dist/dashboard/dashboard.js
           node --check dist/popup/popup.js
           node -e '
@@ -98,6 +100,7 @@ jobs:
             const files = [
               "dist/dashboard/index.html",
               "dist/popup/index.html",
+              "dist/shared/i18n-ui.js",
               "dist/dashboard/dashboard.js",
               "dist/popup/popup.js"
             ];
@@ -131,7 +134,7 @@ jobs:
             console.log("FIREFOX_MV3_OK", m.browser_specific_settings.gecko.id);
           '
 
-      - name: Run 14 browser extension unit test suites
+      - name: Run 15 browser extension unit test suites
         working-directory: browser-extension-src
         run: >-
           pnpm dlx tsx --test
@@ -145,6 +148,7 @@ jobs:
           chrome-extension/manifest.test.ts
           chrome-extension/src/background/browser-tools/cursorOverlay.test.ts
           pages/content/src/utils/shadowDomTraversal.test.ts
+          pages/content/src/services/chatLayoutOptimizer.test.ts
           pages/content/src/render_prescript/src/parser/jsonFunctionParser.test.ts
           pages/content/src/render_prescript/src/provenance/spaNavigation.test.ts
           pages/content/src/render_prescript/src/renderer/execScheduler.test.ts

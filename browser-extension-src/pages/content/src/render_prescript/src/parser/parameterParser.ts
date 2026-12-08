@@ -1,18 +1,27 @@
 import { CONFIG } from '../core/config';
 import type { Parameter, PartialParameterState } from '../core/types';
-import { extractJSONParameters } from './jsonFunctionParser';
+import {
+  extractJSONParameters,
+  isJSONFunctionStreaming,
+  splitJSONFunctionSegments,
+} from './jsonFunctionParser';
 
 // State storage for streaming parameters
 export const partialParameterState = new Map<string, PartialParameterState>();
 export const streamingContentLengths = new Map<string, number>();
 
 /**
- * Detect if content is JSON format
+ * Detect if content is JSON format (legacy 4-line JSONL or v0.8.0 single-line compact call)
  */
 const isJSONFormat = (content: string): boolean => {
   const trimmed = content.trim();
-  return trimmed.includes('"type"') &&
-         (trimmed.includes('function_call_start') || trimmed.includes('parameter'));
+  if (
+    trimmed.includes('"type"') &&
+    (trimmed.includes('function_call_start') || trimmed.includes('parameter'))
+  ) {
+    return true;
+  }
+  return splitJSONFunctionSegments(trimmed).length > 0;
 };
 
 /**
@@ -26,9 +35,8 @@ const extractParametersFromJSON = (content: string, blockId: string | null = nul
   const partialParams: PartialParameterState = blockId ? partialParameterState.get(blockId) || {} : {};
   const newPartialState: PartialParameterState = {};
 
-  // Check if streaming (no function_call_end)
-  const isStreaming = !content.includes('"type":"function_call_end"') &&
-                      !content.includes('"type": "function_call_end"');
+  // Check if streaming (handles both legacy JSONL and single-line compact calls)
+  const isStreaming = isJSONFunctionStreaming(content);
 
   Object.entries(jsonParams).forEach(([name, value]) => {
     const displayValue = typeof value === 'object' ? JSON.stringify(value, null, 2) : String(value);

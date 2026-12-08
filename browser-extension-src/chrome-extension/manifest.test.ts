@@ -34,7 +34,9 @@ test('GA host is included only when both GA build keys are present', () => {
   assert.ok(buildHostPermissions(hasGa).includes('*://*.google-analytics.com/*'));
 });
 
-test('shipped manifest uses the package version and carries no upstream admin address', () => {
+test('shipped manifest uses the synced 0.8.0 package version and carries no upstream admin address', () => {
+  assert.equal(manifest.version, '0.8.0');
+  assert.equal(manifest.version_name, 'v0.8.0');
   assert.equal(manifest.version_name, `v${manifest.version}`);
   assert.ok(!JSON.stringify(manifest).includes('admin@mcpsuperassistant.ai'));
 });
@@ -85,9 +87,10 @@ test('Firefox MV3 manifest conversion emits module background scripts, strict CS
   assert.ok(!permissions.includes('sidePanel'));
   assert.ok(!permissions.includes('debugger'));
   assert.equal(csp.extension_pages, "script-src 'self'; object-src 'self'");
-  assert.deepEqual(contentScripts[0].matches, ['*://business.gemini.google/*']);
+  assert.deepEqual(contentScripts[0].matches, ['*://business.gemini.google/*', '*://gemini.google.com/*']);
   assert.deepEqual(hostPermissions, manifest.host_permissions);
   assert.ok(hostPermissions.includes('*://business.gemini.google/*'));
+  assert.ok(hostPermissions.includes('*://gemini.google.com/*'));
   assert.ok(hostPermissions.includes('http://localhost/*'));
   assert.ok(hostPermissions.includes('http://127.0.0.1/*'));
   assert.ok(hostPermissions.includes('http://[::1]/*'));
@@ -102,11 +105,11 @@ test('Firefox MV3 manifest conversion emits module background scripts, strict CS
   assert.equal(chromeOutput.version_name, `v${manifest.version}`);
 });
 
-test('manifest is branded Supper Assistant GE and scoped strictly to business.gemini.google', () => {
+test('manifest is branded Supper Assistant GE and scoped strictly to business.gemini.google and gemini.google.com', () => {
   assert.equal(manifest.name, 'Supper Assistant GE');
   assert.equal(manifest.description, 'Supper Assistant GE');
   assert.equal(manifest.content_scripts.length, 1);
-  assert.deepEqual(manifest.content_scripts[0].matches, ['*://business.gemini.google/*']);
+  assert.deepEqual(manifest.content_scripts[0].matches, ['*://business.gemini.google/*', '*://gemini.google.com/*']);
 });
 
 test('manifest enables toolbar action popup with existing popup assets and icons', () => {
@@ -131,9 +134,10 @@ test('manifest enables toolbar action popup with existing popup assets and icons
   }
 });
 
-test('manifest host_permissions are restricted to business.gemini.google and local loopback MCP Hub origins', () => {
+test('manifest host_permissions are restricted to business.gemini.google, gemini.google.com, and local loopback MCP Hub origins', () => {
   const perms = buildHostPermissions(false);
   assert.ok(perms.includes('*://business.gemini.google/*'));
+  assert.ok(perms.includes('*://gemini.google.com/*'));
   assert.ok(perms.includes('http://localhost/*'));
   assert.ok(perms.includes('http://127.0.0.1/*'));
   assert.ok(perms.includes('http://[::1]/*'));

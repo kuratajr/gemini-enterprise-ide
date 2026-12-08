@@ -17,6 +17,26 @@ interface JSONFunctionLine {
   value?: any;
 }
 
+export interface CompactToolCall {
+  kind: 'compact_call';
+  tool: string;
+  callId: string | null;
+  args: Record<string, any>;
+  description: string | null;
+}
+
+const COMPACT_CALL_KEYS = new Set([
+  'tool',
+  'call',
+  'id',
+  'call_id',
+  'args',
+  'params',
+  'parameters',
+  'desc',
+  'description',
+]);
+
 /**
  * State for tracking JSON function call parsing
  */
@@ -31,32 +51,347 @@ interface JSONFunctionState {
 }
 
 /**
- * Parse a single line of JSON function call
+ * Strip language tags, code fences, and localized copy-code prefixes from a line
+ * so the JSON object/array can be parsed directly.
+ */
+const cleanJSONLineForParse = (line: string): string | null => {
+  const trimmed = line.trim();
+  if (!trimmed) return null;
+
+  // First try: strip language tags (fast path for clean content)
+  let cleaned = stripLanguageTags(trimmed);
+
+  // If cleaned content doesn't start with { or [, extract JSON directly
+  // This handles localized UI labels like "json复制代码{...}"
+  if (cleaned && !cleaned.startsWith('{') && !cleaned.startsWith('[')) {
+    const jsonStart = cleaned.search(/[\[{]/);
+    if (jsonStart > 0) {
+      cleaned = cleaned.substring(jsonStart);
+    }
+  }
+
+  return cleaned || null;
+};
+
+/**
+ * Validate and normalize a parsed JSON object as a Single-Line Compact Tool Call:
+ *   {"tool":"repo_read_file","id":1,"args":{"path":"src/a.ts"}}
+ * Aliases supported:
+ *   - tool | call
+ *   - id | call_id
+ *   - args | params | parameters (optional; omitted or {} -> {})
+ *   - desc | description (optional)
+ */
+export const parseCompactCallObject = (parsed: unknown): CompactToolCall | null => {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return null;
+  }
+
+  const obj = parsed as Record<string, unknown>;
+
+  // Legacy JSONL lines carry a `type` discriminator and are parsed by parseJSONLine.
+  if ('type' in obj) {
+    return null;
+  }
+
+  const rawTool = obj.tool !== undefined ? obj.tool : obj.call;
+  if (typeof rawTool !== 'string') {
+    return null;
+  }
+  const tool = rawTool.trim();
+  if (!tool || /\s/.test(tool)) {
+    return null;
+  }
+
+  // Reject unrelated JSON objects (e.g. {"tool":"eslint","version":"9.0"}) that carry unknown keys.
+  for (const key of Object.keys(obj)) {
+    if (!COMPACT_CALL_KEYS.has(key)) {
+      return null;
+    }
+  }
+
+  let callId: string | null = null;
+  const rawId = obj.id !== undefined ? obj.id : obj.call_id;
+  if (rawId !== undefined && rawId !== null) {
+    if (typeof rawId === 'number') {
+      if (!Number.isFinite(rawId)) return null;
+      callId = String(rawId);
+    } else if (typeof rawId === 'string') {
+      const trimmedId = rawId.trim();
+      callId = trimmedId.length > 0 ? trimmedId : null;
+    } else {
+      return null;
+    }
+  }
+
+  let args: Record<string, any> = {};
+  const rawArgs =
+    obj.args !== undefined ? obj.args : obj.params !== undefined ? obj.params : obj.parameters;
+  if (rawArgs !== undefined && rawArgs !== null) {
+    if (typeof rawArgs !== 'object' || Array.isArray(rawArgs)) {
+      return null;
+    }
+    args = rawArgs as Record<string, any>;
+  }
+
+  let description: string | null = null;
+  const rawDesc = obj.desc !== undefined ? obj.desc : obj.description;
+  if (rawDesc !== undefined && rawDesc !== null) {
+    if (typeof rawDesc !== 'string') {
+      return null;
+    }
+    description = rawDesc;
+  }
+
+  return {
+    kind: 'compact_call',
+    tool,
+    callId,
+    args,
+    description,
+  };
+};
+
+/**
+ * Parse a single line as a complete Single-Line Compact Tool Call.
+ * Returns null if the line is incomplete, malformed, legacy JSONL, or not a tool call.
+ */
+export const parseCompactCallLine = (line: string): CompactToolCall | null => {
+  try {
+    const cleaned = cleanJSONLineForParse(line);
+    if (!cleaned || !cleaned.startsWith('{')) return null;
+    const parsed = JSON.parse(cleaned);
+    return parseCompactCallObject(parsed);
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * Detect whether an unparseable streaming line is a partial Single-Line Compact Tool Call.
+ * Never returns true for complete valid JSON (handled by parseCompactCallLine) or unrelated objects.
+ */
+const looksLikePartialCompactCall = (line: string): boolean => {
+  const cleaned = cleanJSONLineForParse(line);
+  if (!cleaned || !cleaned.startsWith('{')) return false;
+
+  // Complete JSON is never partial: either parseCompactCallLine matched it, or it is not a tool call.
+  try {
+    JSON.parse(cleaned);
+    return false;
+  } catch {
+    // Expected while streaming an incomplete line.
+  }
+
+  // Legacy {"type": ...} lines belong to legacy JSONL parsing.
+  if (/^\{\s*['"]type['"]\s*:/i.test(cleaned)) return false;
+
+  const hasCompactToolKey =
+    /^\{\s*['"](?:tool|call)['"]\s*:/i.test(cleaned) ||
+    (/^\{\s*['"](?:id|call_id|desc|description)['"]\s*:/i.test(cleaned) &&
+      /['"](?:tool|call)['"]\s*:/i.test(cleaned));
+
+  if (!hasCompactToolKey) return false;
+
+  // Once the tool name string closes, reject whitespace-containing prose values.
+  const closedToolMatch = cleaned.match(/['"](?:tool|call)['"]\s*:\s*"([^"]*)"/);
+  if (closedToolMatch) {
+    const name = closedToolMatch[1].trim();
+    if (!name || /\s/.test(name)) return false;
+  }
+
+  // Reject if a non-compact top-level key appears before the args/params/parameters object.
+  const argsPos = cleaned.search(/['"](?:args|params|parameters)['"]\s*:/i);
+  const headerPart = argsPos >= 0 ? cleaned.slice(0, argsPos) : cleaned;
+  const keyMatches = headerPart.matchAll(/[{,]\s*"([^"]+)"\s*:/g);
+  for (const m of keyMatches) {
+    if (!COMPACT_CALL_KEYS.has(m[1])) return false;
+  }
+
+  return true;
+};
+
+/**
+ * Extract tool name, call id, and description from a partial/streaming compact call line.
+ */
+const extractPartialCompactInfo = (
+  cleaned: string,
+): { functionName: string | null; callId: string | null; description: string | null } => {
+  let functionName: string | null = null;
+  let callId: string | null = null;
+  let description: string | null = null;
+
+  // Restrict metadata extraction to the header portion before args/params/parameters when present
+  // so nested args keys named "id", "tool", or "description" are not mistaken for call metadata.
+  const argsPos = cleaned.search(/['"](?:args|params|parameters)['"]\s*:/i);
+  const header = argsPos >= 0 ? cleaned.slice(0, argsPos) : cleaned;
+
+  const toolMatch = header.match(/['"](?:tool|call)['"]\s*:\s*"([^"]+)"/);
+  if (toolMatch) {
+    const name = toolMatch[1].trim();
+    if (name && !/\s/.test(name)) {
+      functionName = name;
+    }
+  }
+
+  const idMatch = header.match(/['"](?:id|call_id)['"]\s*:\s*(-?\d+|"[^"]+")/);
+  if (idMatch) {
+    callId = idMatch[1].replace(/^"|"$/g, '');
+  }
+
+  const descMatch = header.match(/['"](?:desc|description)['"]\s*:\s*"((?:[^"\\]|\\.)*)"/);
+  if (descMatch) {
+    description = unescapePartialJsonString(descMatch[1]);
+  }
+
+  return { functionName, callId, description };
+};
+
+/**
+ * Extract parameters from a partial/streaming compact call's args/params/parameters object.
+ */
+const extractPartialCompactArgs = (cleaned: string): Record<string, any> => {
+  const out: Record<string, any> = {};
+  const argsMatch = /(?:^|[{,\s])['"](?:args|params|parameters)['"]\s*:\s*\{/i.exec(cleaned);
+  if (!argsMatch) return out;
+
+  let i = argsMatch.index + argsMatch[0].length;
+  const len = cleaned.length;
+
+  const skipWs = () => {
+    while (i < len && /\s/.test(cleaned[i])) i++;
+  };
+
+  while (i < len) {
+    skipWs();
+    if (i >= len || cleaned[i] === '}') break;
+    if (cleaned[i] === ',') {
+      i++;
+      continue;
+    }
+    if (cleaned[i] !== '"') break;
+
+    // Parse parameter key
+    const keyStart = i;
+    i++;
+    let escaped = false;
+    while (i < len) {
+      const ch = cleaned[i];
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        break;
+      }
+      i++;
+    }
+    if (i >= len || cleaned[i] !== '"') break;
+    let key: string;
+    try {
+      key = JSON.parse(cleaned.slice(keyStart, i + 1));
+    } catch {
+      key = unescapePartialJsonString(cleaned.slice(keyStart + 1, i));
+    }
+    i++; // consume closing quote
+
+    skipWs();
+    if (i >= len || cleaned[i] !== ':') break;
+    i++; // consume ':'
+    skipWs();
+    if (i >= len) break;
+
+    const valStart = i;
+    const first = cleaned[i];
+    if (first === '"') {
+      i++;
+      let valEsc = false;
+      while (i < len) {
+        const ch = cleaned[i];
+        if (valEsc) {
+          valEsc = false;
+        } else if (ch === '\\') {
+          valEsc = true;
+        } else if (ch === '"') {
+          break;
+        }
+        i++;
+      }
+      if (i < len && cleaned[i] === '"') {
+        const rawSlice = cleaned.slice(valStart, i + 1);
+        try {
+          out[key] = JSON.parse(rawSlice);
+        } catch {
+          out[key] = unescapePartialJsonString(cleaned.slice(valStart + 1, i));
+        }
+        i++;
+      } else {
+        // Streaming partial string value
+        out[key] = unescapePartialJsonString(cleaned.slice(valStart + 1));
+        break;
+      }
+    } else if (first === '{' || first === '[') {
+      const openCh = first;
+      const closeCh = first === '{' ? '}' : ']';
+      let depth = 1;
+      let inStr = false;
+      let esc = false;
+      i++;
+      while (i < len && depth > 0) {
+        const ch = cleaned[i];
+        if (esc) {
+          esc = false;
+        } else if (ch === '\\' && inStr) {
+          esc = true;
+        } else if (ch === '"') {
+          inStr = !inStr;
+        } else if (!inStr) {
+          if (ch === openCh) depth++;
+          else if (ch === closeCh) depth--;
+        }
+        i++;
+      }
+      if (depth === 0) {
+        try {
+          out[key] = JSON.parse(cleaned.slice(valStart, i));
+        } catch {
+          // Ignore malformed nested structure
+        }
+      } else {
+        break;
+      }
+    } else {
+      while (i < len && cleaned[i] !== ',' && cleaned[i] !== '}' && !/\s/.test(cleaned[i])) {
+        i++;
+      }
+      const token = cleaned.slice(valStart, i);
+      const isTerminated = i < len || token === 'true' || token === 'false' || token === 'null';
+      if (token && isTerminated) {
+        try {
+          out[key] = JSON.parse(token);
+        } catch {
+          // Ignore incomplete primitive
+        }
+      }
+      if (i >= len) break;
+    }
+  }
+
+  return out;
+};
+
+/**
+ * Parse a single line of legacy JSONL function call
  */
 const parseJSONLine = (line: string): JSONFunctionLine | null => {
   try {
-    const trimmed = line.trim();
-    if (!trimmed) return null;
-
-    // First try: strip language tags (fast path for clean content)
-    let cleaned = stripLanguageTags(trimmed);
-
-    // If cleaned content doesn't start with { or [, extract JSON directly
-    // This handles localized UI labels like "json复制代码{...}"
-    if (cleaned && !cleaned.startsWith('{') && !cleaned.startsWith('[')) {
-      // Find first { or [ and try to extract from there
-      const jsonStart = cleaned.search(/[\[{]/);
-      if (jsonStart > 0) {
-        cleaned = cleaned.substring(jsonStart);
-      }
-    }
-
+    const cleaned = cleanJSONLineForParse(line);
     if (!cleaned) return null;
 
     const parsed = JSON.parse(cleaned);
 
     // Validate it's a function call line
-    if (!parsed.type || typeof parsed.type !== 'string') {
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !parsed.type || typeof parsed.type !== 'string') {
       return null;
     }
 
@@ -139,8 +474,8 @@ export const extractJSONObjects = (content: string): string[] => {
         // Validate it's actually JSON with expected structure
         try {
           const parsed = JSON.parse(jsonStr);
-          // For function calls, ensure it has a 'type' field or is an array
-          if (parsed.type || Array.isArray(parsed)) {
+          // Accept legacy JSONL objects (with 'type'), arrays, and single-line compact tool calls
+          if (parsed && (parsed.type || Array.isArray(parsed) || parseCompactCallObject(parsed))) {
             objects.push(jsonStr);
           }
         } catch {
@@ -170,52 +505,155 @@ export const extractCleanContent = (content: string): string => {
 };
 
 /**
+ * Split a single line containing multiple concatenated top-level JSON objects
+ * (e.g. `{...}{...}`) using string-aware brace-depth tracking so nested objects
+ * like `"args":{"path":"a}{b"}` are never split.
+ */
+function splitTopLevelJSONObjectsOnLine(line: string): string[] {
+  const cleaned = cleanJSONLineForParse(line);
+  if (!cleaned || !cleaned.includes('{')) return [line];
+
+  const parts: string[] = [];
+  let i = 0;
+  const len = cleaned.length;
+
+  while (i < len) {
+    if (cleaned[i] !== '{') {
+      i++;
+      continue;
+    }
+    const start = i;
+    let depth = 1;
+    let inString = false;
+    let escapeNext = false;
+    i++;
+
+    while (i < len && depth > 0) {
+      const ch = cleaned[i];
+      if (escapeNext) {
+        escapeNext = false;
+      } else if (ch === '\\' && inString) {
+        escapeNext = true;
+      } else if (ch === '"') {
+        inString = !inString;
+      } else if (!inString) {
+        if (ch === '{') depth++;
+        else if (ch === '}') depth--;
+      }
+      i++;
+    }
+
+    parts.push(cleaned.slice(start, i));
+  }
+
+  return parts.length > 1 ? parts : [line];
+}
+
+/**
+ * Detect whether multi-line input contains at least one pretty-printed JSON object
+ * spanning multiple lines (without misclassifying a trailing partial streaming line).
+ */
+function hasMultiLineJSONObject(lines: string[]): boolean {
+  if (lines.length <= 1) return false;
+  for (let idx = 0; idx < lines.length - 1; idx++) {
+    const cleaned = cleanJSONLineForParse(lines[idx]);
+    if (!cleaned || !cleaned.startsWith('{')) continue;
+    let depth = 0;
+    let inString = false;
+    let escapeNext = false;
+    for (let i = 0; i < cleaned.length; i++) {
+      const ch = cleaned[i];
+      if (escapeNext) {
+        escapeNext = false;
+      } else if (ch === '\\' && inString) {
+        escapeNext = true;
+      } else if (ch === '"') {
+        inString = !inString;
+      } else if (!inString) {
+        if (ch === '{') depth++;
+        else if (ch === '}') depth--;
+      }
+    }
+    if (depth > 0 && !inString) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Reconstruct complete JSON objects from pretty-printed multi-line format
  * Converts multi-line formatted JSON into compact single-line JSON objects
- *
- * Example input:
- *   {
- *     "type": "function_call_start",
- *     "name": "foo"
- *   }
- *
- * Example output:
- *   {"type": "function_call_start", "name": "foo"}
+ * using string-aware brace tracking so braces inside strings do not break grouping.
  */
 function reconstructJSONObjects(lines: string[]): string[] {
   const reconstructed: string[] = [];
   let currentObject = '';
   let braceDepth = 0;
   let inObject = false;
+  let inString = false;
+  let escapeNext = false;
 
   for (const line of lines) {
     const trimmed = line.trim();
     if (!trimmed) continue; // Skip empty lines
 
-    // Count braces to track object boundaries
-    for (const char of trimmed) {
-      if (char === '{') {
-        braceDepth++;
-        inObject = true;
-      } else if (char === '}') {
-        braceDepth--;
+    let work = trimmed;
+    if (!inObject) {
+      const cleaned = cleanJSONLineForParse(trimmed);
+      if (!cleaned) continue;
+      if (!cleaned.startsWith('{')) {
+        const braceIdx = cleaned.indexOf('{');
+        if (braceIdx === -1) continue;
+        work = cleaned.substring(braceIdx);
+      } else {
+        work = cleaned;
       }
     }
 
-    // Accumulate lines for current object (join with space)
-    currentObject += (currentObject ? ' ' : '') + trimmed;
+    for (let i = 0; i < work.length; i++) {
+      const char = work[i];
+      if (inObject) {
+        if (escapeNext) {
+          escapeNext = false;
+        } else if (char === '\\' && inString) {
+          escapeNext = true;
+        } else if (char === '"') {
+          inString = !inString;
+        } else if (!inString) {
+          if (char === '{') {
+            braceDepth++;
+          } else if (char === '}') {
+            braceDepth--;
+          }
+        }
+      } else if (char === '{') {
+        inObject = true;
+        braceDepth = 1;
+        inString = false;
+        escapeNext = false;
+      }
 
-    // When braces balance back to 0, we have a complete object
-    if (inObject && braceDepth === 0) {
-      reconstructed.push(currentObject);
-      currentObject = '';
-      inObject = false;
+      if (inObject) {
+        currentObject += char;
+        if (braceDepth === 0) {
+          reconstructed.push(currentObject.trim());
+          currentObject = '';
+          inObject = false;
+          inString = false;
+          escapeNext = false;
+        }
+      }
+    }
+
+    if (inObject && !inString && currentObject && !currentObject.endsWith(' ')) {
+      currentObject += ' ';
     }
   }
 
   // If there's leftover content (incomplete object), add it
   if (currentObject.trim()) {
-    reconstructed.push(currentObject);
+    reconstructed.push(currentObject.trim());
   }
 
   return reconstructed;
@@ -229,33 +667,39 @@ function reconstructJSONObjects(lines: string[]): string[] {
  * share the exact same line reconstruction (no forked logic).
  */
 export const normalizeJSONLines = (content: string): string[] => {
-  let lines = content.split(/\r?\n|\u2028|\u2029/);
+  const rawLines = content.split(/\r?\n|\u2028|\u2029/);
 
-  const isSingleLineFormat = lines.length === 1 && (content.match(/\{/g) || []).length > 1;
   const isPrettyPrinted =
-    lines.length > 1 &&
-    (content.includes('{\n') || content.includes('{ \n') || lines.some(line => line.trim() === '{'));
+    rawLines.length > 1 &&
+    (content.includes('{\n') ||
+      content.includes('{ \n') ||
+      content.includes('{\r\n') ||
+      content.includes('{ \r\n') ||
+      rawLines.some(line => stripLanguageTags(line).trim() === '{') ||
+      hasMultiLineJSONObject(rawLines));
 
-  if (isSingleLineFormat) {
-    const splitContent = content.split(/\}\s*\{/);
-    lines = splitContent.map((part, index, array) => {
-      if (index === 0) return part + '}';
-      if (index === array.length - 1) return '{' + part;
-      return '{' + part + '}';
-    });
-  } else if (isPrettyPrinted) {
-    lines = reconstructJSONObjects(lines);
+  if (isPrettyPrinted) {
+    return reconstructJSONObjects(rawLines);
   }
 
-  return lines;
+  const normalized: string[] = [];
+  for (const line of rawLines) {
+    const split = splitTopLevelJSONObjectsOnLine(line);
+    for (const part of split) {
+      normalized.push(part);
+    }
+  }
+  return normalized;
 };
 
 /**
  * Split a block that may contain MULTIPLE function-call groups into one string
- * per group. A segment opens at a `function_call_start` line and closes at the
- * next `function_call_end` (inclusive). A trailing still-open group (streaming)
- * is returned as the last, incomplete segment. Lines before the first start are
- * dropped. Single-group blocks yield a single segment (back-compat).
+ * per group. Supports:
+ *   - Legacy 4-line JSONL (`function_call_start` .. `function_call_end`)
+ *   - Single-Line Compact Calls (`{"tool":"...","id":1,"args":{...}}`), 1 segment per call
+ *   - Mixed legacy + compact calls in the same code block
+ * A trailing still-open group (streaming) is returned as the last, incomplete segment.
+ * Non-call lines outside any group are dropped.
  */
 export const splitJSONFunctionSegments = (content: string): string[] => {
   const lines = normalizeJSONLines(content);
@@ -270,15 +714,32 @@ export const splitJSONFunctionSegments = (content: string): string[] => {
       // Defensive: a new start without a preceding end closes the prior open group.
       if (current) segments.push(current.join('\n'));
       current = [line];
-    } else if (current) {
+      continue;
+    }
+
+    if (current) {
+      // Defensive: if a complete compact call follows an unclosed legacy group, close the prior group first.
+      if (!parsed && parseCompactCallLine(line)) {
+        segments.push(current.join('\n'));
+        current = null;
+        segments.push(line);
+        continue;
+      }
+
       // Include every line (even unparseable streaming fragments) in the open group.
       current.push(line);
       if (type === 'function_call_end') {
         segments.push(current.join('\n'));
         current = null;
       }
+      continue;
     }
-    // Lines before the first start (current === null) are dropped.
+
+    // Outside an open legacy group: accept complete or streaming single-line compact calls.
+    if (!parsed && (parseCompactCallLine(line) || looksLikePartialCompactCall(line))) {
+      segments.push(line);
+    }
+    // Lines outside any group (language tags, fences, blank lines) are dropped.
   }
 
   if (current) segments.push(current.join('\n'));
@@ -287,15 +748,20 @@ export const splitJSONFunctionSegments = (content: string): string[] => {
 };
 
 /**
- * Analyze a single function-call segment (built on parseJSONLine — no forked regexes).
+ * Alias for splitJSONFunctionSegments for callers looking for splitJSONFunctionCalls.
+ */
+export const splitJSONFunctionCalls = splitJSONFunctionSegments;
+
+/**
+ * Analyze a single function-call segment (built on parseJSONLine + parseCompactCallLine).
  */
 export const analyzeJSONSegment = (
   segment: string,
 ): { functionName: string | null; callId: string | null; description: string | null; isComplete: boolean } => {
   const info = extractJSONFunctionInfo(segment);
   let isComplete = false;
-  for (const line of segment.split('\n')) {
-    if (parseJSONLine(line)?.type === 'function_call_end') {
+  for (const line of normalizeJSONLines(segment)) {
+    if (parseJSONLine(line)?.type === 'function_call_end' || parseCompactCallLine(line) !== null) {
       isComplete = true;
       break;
     }
@@ -369,7 +835,11 @@ export const containsJSONFunctionCalls = (block: HTMLElement): FunctionInfo => {
     // Use extractJSONObjects to get clean JSON from potentially polluted content
     const jsonObjects = extractJSONObjects(rawContent);
     if (jsonObjects.length > 0) {
-      content = jsonObjects.join('\n');
+      const lastObj = jsonObjects[jsonObjects.length - 1];
+      const lastEnd = rawContent.lastIndexOf(lastObj) + lastObj.length;
+      const tail = rawContent.slice(lastEnd).trim();
+      // Preserve any trailing streaming incomplete JSON fragment after the last complete object
+      content = tail.includes('{') ? `${jsonObjects.join('\n')}\n${tail}` : jsonObjects.join('\n');
       if (CONFIG.debug) {
         logger.debug('[JSON Parser] Extracted', jsonObjects.length, 'JSON objects from raw content');
       }
@@ -420,18 +890,24 @@ export const containsJSONFunctionCalls = (block: HTMLElement): FunctionInfo => {
     content.includes("{'type'") ||
     content.includes("{ 'type'");
 
+  // Also check for Single-Line Compact Call format: {"tool":...} or {"call":...}
+  const hasCompactToolField = /['"](?:tool|call)['"]\s*:/i.test(content) && content.includes('{');
+
+  const looksLikeLegacyJSON = hasTypeField && (hasFunctionCall || hasParameter || looksLikeJSONStart);
+
   if (CONFIG.debug) {
     logger.debug('[JSON Parser] Pattern check:', {
       hasTypeField,
       hasFunctionCall,
       hasParameter,
       looksLikeJSONStart,
-      willProceed: hasTypeField && (hasFunctionCall || hasParameter || looksLikeJSONStart),
+      hasCompactToolField,
+      willProceed: looksLikeLegacyJSON || hasCompactToolField,
     });
   }
 
-  // Accept if it looks like JSON function call structure (lenient for streaming)
-  if (!(hasTypeField && (hasFunctionCall || hasParameter || looksLikeJSONStart))) {
+  // Accept if it looks like legacy JSONL or Single-Line Compact Call structure (lenient for streaming)
+  if (!looksLikeLegacyJSON && !hasCompactToolField) {
     if (CONFIG.debug) {
       logger.debug('[JSON Parser] Quick check failed - not JSON function call');
     }
@@ -455,6 +931,8 @@ export const containsJSONFunctionCalls = (block: HTMLElement): FunctionInfo => {
   // Parse line by line - shared normalization (newline / single-line / pretty-printed)
   const lines = normalizeJSONLines(content);
   let hasPartialJSON = false;
+  let hasPartialCompact = false;
+  let hasPartialLegacyStart = false;
 
   // Count starts vs ends so multi-group blocks report completion correctly.
   let startCount = 0;
@@ -462,53 +940,89 @@ export const containsJSONFunctionCalls = (block: HTMLElement): FunctionInfo => {
 
   for (const line of lines) {
     const parsed = parseJSONLine(line);
-    if (!parsed) {
-      // Check if line looks like incomplete JSON
-      const trimmed = line.trim();
-      if (trimmed.startsWith('{') && !trimmed.endsWith('}')) {
-        hasPartialJSON = true;
-        if (CONFIG.debug) {
-          logger.debug('[JSON Parser] Detected partial JSON line:', trimmed.substring(0, 50));
-        }
+    if (parsed) {
+      state.lines.push(parsed);
+
+      switch (parsed.type) {
+        case 'function_call_start':
+          state.hasFunctionStart = true;
+          state.functionName = parsed.name || null;
+          state.callId = parsed.call_id !== undefined && parsed.call_id !== null ? String(parsed.call_id) : null;
+          startCount++;
+          break;
+
+        case 'description':
+          state.description = parsed.text || null;
+          break;
+
+        case 'parameter':
+          state.parameterCount++;
+          break;
+
+        case 'function_call_end':
+          state.hasFunctionEnd = true;
+          endCount++;
+          break;
       }
       continue;
     }
 
-    state.lines.push(parsed);
+    const compact = parseCompactCallLine(line);
+    if (compact) {
+      state.hasFunctionStart = true;
+      state.hasFunctionEnd = true;
+      state.functionName = compact.tool;
+      state.callId = compact.callId;
+      if (compact.description !== null) {
+        state.description = compact.description;
+      }
+      state.parameterCount += Object.keys(compact.args).length;
+      startCount++;
+      endCount++;
+      continue;
+    }
 
-    switch (parsed.type) {
-      case 'function_call_start':
-        state.hasFunctionStart = true;
-        state.functionName = parsed.name || null;
-        state.callId = parsed.call_id?.toString() || null;
-        startCount++;
-        break;
-
-      case 'description':
-        state.description = parsed.text || null;
-        break;
-
-      case 'parameter':
-        state.parameterCount++;
-        break;
-
-      case 'function_call_end':
-        state.hasFunctionEnd = true;
-        endCount++;
-        break;
+    // Check if line looks like incomplete JSON (streaming)
+    const cleaned = cleanJSONLineForParse(line);
+    if (looksLikePartialCompactCall(line)) {
+      hasPartialJSON = true;
+      hasPartialCompact = true;
+      if (cleaned) {
+        const partialInfo = extractPartialCompactInfo(cleaned);
+        if (partialInfo.functionName && !state.functionName) {
+          state.functionName = partialInfo.functionName;
+        }
+        if (partialInfo.callId && !state.callId) {
+          state.callId = partialInfo.callId;
+        }
+        if (partialInfo.description && !state.description) {
+          state.description = partialInfo.description;
+        }
+      }
+      if (CONFIG.debug) {
+        logger.debug('[JSON Parser] Detected partial compact call line:', (cleaned || line).substring(0, 50));
+      }
+    } else if (cleaned && cleaned.startsWith('{') && !cleaned.endsWith('}')) {
+      hasPartialJSON = true;
+      if (/['"]type['"]\s*:\s*['"]function_ca/i.test(cleaned)) {
+        hasPartialLegacyStart = true;
+      }
+      if (CONFIG.debug) {
+        logger.debug('[JSON Parser] Detected partial JSON line:', cleaned.substring(0, 50));
+      }
     }
   }
 
   // Determine if this is a JSON function call
   // Accept if we found a function start OR if we have partial JSON that looks like a function call
-  if (state.hasFunctionStart || (hasPartialJSON && looksLikeJSONStart)) {
+  if (state.hasFunctionStart || (hasPartialJSON && looksLikeJSONStart) || hasPartialCompact) {
     result.hasFunctionCalls = true;
     result.detectedBlockType = 'json';
     result.hasInvoke = state.hasFunctionStart;
     result.hasParameters = state.parameterCount > 0;
     result.hasClosingTags = state.hasFunctionEnd;
-    // Multi-group aware: complete only once every started group has been closed.
-    result.isComplete = startCount > 0 && endCount >= startCount;
+    // Multi-group aware: complete only once every started group has been closed and no trailing partial call remains.
+    result.isComplete = startCount > 0 && endCount >= startCount && !hasPartialCompact && !hasPartialLegacyStart;
     result.invokeName = state.functionName || undefined;
     result.textContent = state.description || undefined;
     result.partialTagDetected = hasPartialJSON;
@@ -538,47 +1052,54 @@ export const extractJSONFunctionInfo = (
   callId: string | null;
   description: string | null;
 } => {
-  const lines = content.split('\n');
+  const lines = normalizeJSONLines(content);
   let functionName: string | null = null;
   let callId: string | null = null;
   let description: string | null = null;
 
   for (const line of lines) {
     const parsed = parseJSONLine(line);
-    if (!parsed) {
-      // Try to extract from partial JSON line
-      let trimmed = line.trim();
-      // Strip language tags and copy-code prefixes before checking
-      // IMPORTANT: Order matters! Longer language names must come first (e.g., jsonl before json)
-      trimmed = trimmed.replace(
-        /^(javascript|typescript|markdown|csharp|kotlin|python|jsonl|bash|rust|java|scala|swift|shell|json|text|perl|yaml|toml|html|ruby|cpp|php|lua|css|sql|yml|ini|xml|ts|js|py|sh|md|cs|go|rb|c|r)(\s*copy(\s*code)?)?\s*/i,
-        '',
-      );
+    if (parsed) {
+      if (parsed.type === 'function_call_start') {
+        functionName = parsed.name || null;
+        callId = parsed.call_id !== undefined && parsed.call_id !== null ? String(parsed.call_id) : null;
+      } else if (parsed.type === 'description') {
+        description = parsed.text || null;
+      }
 
-      if (trimmed.startsWith('{') && trimmed.includes('"type"') && trimmed.includes('function_call_start')) {
-        // Try to extract name from partial JSON
-        const nameMatch = trimmed.match(/"name"\s*:\s*"([^"]+)"/);
-        if (nameMatch) {
-          functionName = nameMatch[1];
-        }
-        const callIdMatch = trimmed.match(/"call_id"\s*:\s*(\d+|"[^"]+")/);
-        if (callIdMatch) {
-          callId = callIdMatch[1].replace(/"/g, '');
-        }
+      if (functionName && callId && description) {
+        break;
       }
       continue;
     }
 
-    if (parsed.type === 'function_call_start') {
-      functionName = parsed.name || null;
-      callId = parsed.call_id?.toString() || null;
-    } else if (parsed.type === 'description') {
-      description = parsed.text || null;
+    const compact = parseCompactCallLine(line);
+    if (compact) {
+      functionName = compact.tool;
+      callId = compact.callId;
+      description = compact.description;
+      break;
     }
 
-    // Early exit once we have all info
-    if (functionName && callId && description) {
-      break;
+    // Try to extract from partial JSON line (legacy or compact)
+    const cleaned = cleanJSONLineForParse(line);
+    if (!cleaned) continue;
+
+    if (cleaned.startsWith('{') && cleaned.includes('"type"') && cleaned.includes('function_call_start')) {
+      const nameMatch = cleaned.match(/"name"\s*:\s*"([^"]+)"/);
+      if (nameMatch) {
+        functionName = nameMatch[1];
+      }
+      const callIdMatch = cleaned.match(/"call_id"\s*:\s*(\d+|"[^"]+")/);
+      if (callIdMatch) {
+        callId = callIdMatch[1].replace(/"/g, '');
+      }
+    } else if (looksLikePartialCompactCall(line)) {
+      const partial = extractPartialCompactInfo(cleaned);
+      if (partial.functionName) functionName = partial.functionName;
+      if (partial.callId) callId = partial.callId;
+      if (partial.description) description = partial.description;
+      if (functionName) break;
     }
   }
 
@@ -626,23 +1147,29 @@ export const extractJSONParameters = (content: string): Record<string, any> => {
     return parameters;
   }
 
-  const lines = content.split('\n');
+  const lines = normalizeJSONLines(content);
 
-  // First pass: Extract from complete, parseable JSON lines
+  // First pass: Extract from complete, parseable JSON lines (legacy JSONL + compact single-line)
   for (const line of lines) {
     const parsed = parseJSONLine(line);
-    if (!parsed) continue;
+    if (parsed) {
+      if (parsed.type === 'parameter' && parsed.key) {
+        parameters[parsed.key] = parsed.value ?? ''; // Ensure value is never undefined
+      }
+      continue;
+    }
 
-    if (parsed.type === 'parameter' && parsed.key) {
-      parameters[parsed.key] = parsed.value ?? ''; // Ensure value is never undefined
+    const compact = parseCompactCallLine(line);
+    if (compact) {
+      for (const [key, value] of Object.entries(compact.args)) {
+        parameters[key] = value !== undefined ? value : '';
+      }
     }
   }
 
-  // Second pass: Fallback regex extraction for incomplete/streaming parameter lines
-  // This handles cases where parameter values are long and arrive in chunks
+  // Second pass: Fallback extraction for incomplete/streaming lines
+  // 2a. Legacy JSONL parameter fallback:
   // Pattern matches: {"type": "parameter", "key": "keyname", "value": "partial content...
-  // Even if the closing quote and brace are missing (streaming incomplete JSON)
-  // Note: No trailing quote required - matches partial values during streaming
   const parameterPattern = /"type"\s*:\s*"parameter"[^}]*"key"\s*:\s*"([^"]+)"[^}]*"value"\s*:\s*"((?:[^"\\]|\\.)*)/g;
 
   let match;
@@ -652,13 +1179,27 @@ export const extractJSONParameters = (content: string): Record<string, any> => {
 
     // Only use regex-extracted value if we don't already have this parameter
     // (prefer complete values from successfully parsed JSON lines)
-    if (!parameters.hasOwnProperty(key)) {
+    if (!Object.prototype.hasOwnProperty.call(parameters, key)) {
       const unescapedValue = unescapePartialJsonString(value);
 
       parameters[key] = unescapedValue;
 
       if (CONFIG.debug) {
         logger.debug(`Extracted partial parameter via regex: ${key} (${unescapedValue.length} chars)`);
+      }
+    }
+  }
+
+  // 2b. Compact single-line call streaming fallback for incomplete args/params/parameters:
+  for (const line of lines) {
+    if (parseJSONLine(line) || parseCompactCallLine(line)) continue;
+    if (!looksLikePartialCompactCall(line)) continue;
+    const cleaned = cleanJSONLineForParse(line);
+    if (!cleaned) continue;
+    const partialArgs = extractPartialCompactArgs(cleaned);
+    for (const [key, value] of Object.entries(partialArgs)) {
+      if (!Object.prototype.hasOwnProperty.call(parameters, key)) {
+        parameters[key] = value !== undefined ? value : '';
       }
     }
   }
@@ -674,20 +1215,39 @@ export const extractJSONParameters = (content: string): Record<string, any> => {
  * Check if JSON function call is streaming (incomplete)
  */
 export const isJSONFunctionStreaming = (content: string): boolean => {
-  const lines = content.split('\n');
-  let hasStart = false;
-  let hasEnd = false;
+  const lines = normalizeJSONLines(content);
+  let startCount = 0;
+  let endCount = 0;
+  let hasPartialCompact = false;
+  let hasPartialLegacyStart = false;
 
   for (const line of lines) {
     const parsed = parseJSONLine(line);
-    if (!parsed) continue;
+    if (parsed) {
+      if (parsed.type === 'function_call_start') {
+        startCount++;
+      } else if (parsed.type === 'function_call_end') {
+        endCount++;
+      }
+      continue;
+    }
 
-    if (parsed.type === 'function_call_start') {
-      hasStart = true;
-    } else if (parsed.type === 'function_call_end') {
-      hasEnd = true;
+    const compact = parseCompactCallLine(line);
+    if (compact) {
+      startCount++;
+      endCount++;
+      continue;
+    }
+
+    if (looksLikePartialCompactCall(line)) {
+      hasPartialCompact = true;
+    } else {
+      const cleaned = cleanJSONLineForParse(line);
+      if (cleaned && cleaned.startsWith('{') && !cleaned.endsWith('}') && /['"]type['"]\s*:\s*['"]function_ca/i.test(cleaned)) {
+        hasPartialLegacyStart = true;
+      }
     }
   }
 
-  return hasStart && !hasEnd;
+  return startCount > endCount || hasPartialCompact || hasPartialLegacyStart;
 };

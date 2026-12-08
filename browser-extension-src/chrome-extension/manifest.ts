@@ -33,6 +33,7 @@ export function hasGaConfigured(env: (name: string) => string): boolean {
 export function buildHostPermissions(hasGa: boolean): string[] {
   return [
     '*://business.gemini.google/*',
+    '*://gemini.google.com/*',
     'http://localhost/*',
     'http://127.0.0.1/*',
     'http://[::1]/*',
@@ -121,9 +122,9 @@ export function buildManifest(opts: { isFirefox: boolean; hasGa: boolean }) {
       16: 'icon-16.png',
     },
     content_scripts: [
-      // Scoped exclusively to Gemini Enterprise Business (business.gemini.google)
+      // Scoped to Gemini Enterprise Business (business.gemini.google) and Consumer Gemini (gemini.google.com)
       {
-        matches: ['*://business.gemini.google/*'],
+        matches: ['*://business.gemini.google/*', '*://gemini.google.com/*'],
         js: ['content/index.iife.js'],
         run_at: 'document_idle',
       },

@@ -2,36 +2,47 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { en, type MessageKey } from './locales/en.js';
+import { vi } from './locales/vi.js';
 import { zhCN } from './locales/zh-CN.js';
-import type { I18nSnapshot, LanguagePreference, TranslationParams, UiLocale } from './types.js';
+import {
+  SUPPORTED_LOCALES,
+  type I18nSnapshot,
+  type LanguagePreference,
+  type TranslationParams,
+  type UiLocale,
+} from './types.js';
+
+export { SUPPORTED_LOCALES };
 
 export const UI_LANGUAGE_STORAGE_KEY = 'mcp-ui-language';
+export const UI_LANGUAGE_SYNC_STORAGE_KEY = 'mcp_ui_language';
 
 const CATALOGS: Record<UiLocale, Record<MessageKey, string>> = {
   en,
+  vi,
   'zh-CN': zhCN,
 };
 
-interface ChromeStorageChangeLike {
+interface StorageChangeLike {
   newValue?: unknown;
 }
 
-interface ChromeStorageAreaLike {
+interface StorageAreaLike {
   get?: (keys: string[]) => Promise<Record<string, unknown>> | void;
   set?: (items: Record<string, unknown>) => Promise<void> | void;
 }
 
-interface ChromeLike {
+interface ExtensionApiLike {
   storage?: {
-    local?: ChromeStorageAreaLike;
+    local?: StorageAreaLike;
     onChanged?: {
-      addListener?: (cb: (changes: Record<string, ChromeStorageChangeLike>, areaName: string) => void) => void;
+      addListener?: (cb: (changes: Record<string, StorageChangeLike>, areaName: string) => void) => void;
     };
   };
 }
 
 export function normalizeLanguagePreference(value: unknown): LanguagePreference {
-  if (value === 'en' || value === 'zh-CN' || value === 'auto') {
+  if (value === 'en' || value === 'vi' || value === 'zh-CN' || value === 'auto') {
     return value;
   }
   return 'auto';
@@ -51,7 +62,7 @@ export function resolveLocale(
   pref: LanguagePreference,
   browserLanguages?: readonly string[] | string,
 ): UiLocale {
-  if (pref === 'en' || pref === 'zh-CN') {
+  if (pref === 'en' || pref === 'vi' || pref === 'zh-CN') {
     return pref;
   }
   const candidates =
@@ -61,6 +72,7 @@ export function resolveLocale(
   for (const candidate of candidates) {
     if (typeof candidate !== 'string') continue;
     const lower = candidate.toLowerCase();
+    if (lower === 'vi' || lower.startsWith('vi-') || lower.startsWith('vi_')) return 'vi';
     if (lower.startsWith('zh')) return 'zh-CN';
     if (lower.startsWith('en')) return 'en';
   }
@@ -93,12 +105,14 @@ let currentLocale: UiLocale = resolveLocale('auto');
 let currentSnapshot: I18nSnapshot = { preference: currentPreference, locale: currentLocale };
 let initialized = false;
 let storageListenerAttached = false;
+let stateVersion = 0;
 const listeners = new Set<() => void>();
 
 function updateSnapshot(nextPref: LanguagePreference, nextLocale: UiLocale): void {
   if (currentPreference === nextPref && currentLocale === nextLocale) {
     return;
   }
+  stateVersion += 1;
   currentPreference = nextPref;
   currentLocale = nextLocale;
   currentSnapshot = { preference: nextPref, locale: nextLocale };
@@ -111,25 +125,35 @@ function updateSnapshot(nextPref: LanguagePreference, nextLocale: UiLocale): voi
   });
 }
 
-function getChromeLike(): ChromeLike | undefined {
-  return (globalThis as { chrome?: ChromeLike }).chrome;
+function getExtensionApi(): ExtensionApiLike | undefined {
+  const globalApi = globalThis as { browser?: ExtensionApiLike; chrome?: ExtensionApiLike };
+  return globalApi.browser ?? globalApi.chrome;
 }
 
 export function ensureI18nInitialized(): void {
   if (initialized) return;
   initialized = true;
 
-  const chromeApi = getChromeLike();
-  const localArea = chromeApi?.storage?.local;
+  const extensionApi = getExtensionApi();
+  const localArea = extensionApi?.storage?.local;
 
   if (localArea && typeof localArea.get === 'function') {
+    const initVersion = stateVersion;
     try {
-      const maybePromise = localArea.get([UI_LANGUAGE_STORAGE_KEY]);
+      const maybePromise = localArea.get([UI_LANGUAGE_SYNC_STORAGE_KEY, UI_LANGUAGE_STORAGE_KEY]);
       if (maybePromise && typeof (maybePromise as Promise<Record<string, unknown>>).then === 'function') {
         void (maybePromise as Promise<Record<string, unknown>>)
           .then(result => {
-            if (!result || !(UI_LANGUAGE_STORAGE_KEY in result)) return;
-            const nextPref = normalizeLanguagePreference(result[UI_LANGUAGE_STORAGE_KEY]);
+            if (stateVersion !== initVersion || !result) return;
+            const hasSyncKey =
+              UI_LANGUAGE_SYNC_STORAGE_KEY in result && result[UI_LANGUAGE_SYNC_STORAGE_KEY] !== undefined;
+            const hasLegacyKey =
+              UI_LANGUAGE_STORAGE_KEY in result && result[UI_LANGUAGE_STORAGE_KEY] !== undefined;
+            if (!hasSyncKey && !hasLegacyKey) return;
+            const rawPref = hasSyncKey
+              ? result[UI_LANGUAGE_SYNC_STORAGE_KEY]
+              : result[UI_LANGUAGE_STORAGE_KEY];
+            const nextPref = normalizeLanguagePreference(rawPref);
             updateSnapshot(nextPref, resolveLocale(nextPref));
           })
           .catch(() => {
@@ -137,17 +161,17 @@ export function ensureI18nInitialized(): void {
           });
       }
     } catch {
-      /* ignore synchronous chrome errors */
+      /* ignore synchronous storage API errors */
     }
   }
 
-  const onChanged = chromeApi?.storage?.onChanged;
+  const onChanged = extensionApi?.storage?.onChanged;
   if (!storageListenerAttached && onChanged && typeof onChanged.addListener === 'function') {
     storageListenerAttached = true;
     try {
       onChanged.addListener((changes, areaName) => {
         if (areaName !== 'local') return;
-        const entry = changes?.[UI_LANGUAGE_STORAGE_KEY];
+        const entry = changes?.[UI_LANGUAGE_SYNC_STORAGE_KEY] ?? changes?.[UI_LANGUAGE_STORAGE_KEY];
         if (!entry) return;
         const nextPref = normalizeLanguagePreference(entry.newValue);
         updateSnapshot(nextPref, resolveLocale(nextPref));
@@ -182,10 +206,13 @@ export async function setLanguagePreference(pref: LanguagePreference): Promise<v
   const normalized = normalizeLanguagePreference(pref);
   updateSnapshot(normalized, resolveLocale(normalized));
 
-  const localArea = getChromeLike()?.storage?.local;
+  const localArea = getExtensionApi()?.storage?.local;
   if (localArea && typeof localArea.set === 'function') {
     try {
-      await localArea.set({ [UI_LANGUAGE_STORAGE_KEY]: normalized });
+      await localArea.set({
+        [UI_LANGUAGE_STORAGE_KEY]: normalized,
+        [UI_LANGUAGE_SYNC_STORAGE_KEY]: normalized,
+      });
     } catch {
       /* in-memory state already updated */
     }
@@ -203,8 +230,13 @@ export function subscribeI18n(listener: () => void): () => void {
 export function resetI18nForTesting(
   pref: LanguagePreference = 'auto',
   browserLanguages?: readonly string[] | string,
+  options?: { reinitialize?: boolean },
 ): void {
-  initialized = true;
+  initialized = !(options?.reinitialize ?? false);
+  if (options?.reinitialize) {
+    storageListenerAttached = false;
+  }
+  stateVersion += 1;
   const normalized = normalizeLanguagePreference(pref);
   const nextLocale = resolveLocale(normalized, browserLanguages);
   currentPreference = normalized;

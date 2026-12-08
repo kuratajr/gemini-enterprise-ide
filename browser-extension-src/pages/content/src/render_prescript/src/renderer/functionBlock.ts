@@ -163,11 +163,11 @@ const MAX_AUTO_EXECUTE_ATTEMPTS = 3;
 const CACHE_TTL = 1000; // 1 second cache TTL
 
 // Parallel read / serialized write barrier auto-execution scheduler.
-// Consecutive read-only calls run concurrently (up to 6 in parallel), while
+// Consecutive read-only calls run concurrently (up to 10 in parallel), while
 // mutating/exec calls act as strict barriers that wait for prior calls to
 // settle and run exclusively. __mcpExecPending lets the automation service
 // hold its coalesced submit until the entire scheduler drains.
-const execScheduler = new ToolExecBarrierScheduler(6);
+const execScheduler = new ToolExecBarrierScheduler();
 const scheduledAutoExecBlocks = new Set<string>();
 const scheduledAutoExecTimers = new Map<
   string,
@@ -310,6 +310,82 @@ const activeTimeouts = new Map<string, number>();
 // RAF scheduling
 let rafScheduled = false;
 
+export type AutomationProfileMode = 'hyper' | 'turbo' | 'balanced' | 'careful';
+
+const AUTOMATION_PROFILE_STORAGE_KEY = 'mcp_automation_profile';
+
+const normalizeAutomationProfileMode = (raw: unknown): AutomationProfileMode => {
+  if (raw === 'hyper' || raw === 'turbo' || raw === 'balanced' || raw === 'careful') {
+    return raw;
+  }
+  return 'hyper';
+};
+
+let cachedAutomationProfile: AutomationProfileMode = 'hyper';
+
+const initAutomationProfileSync = (): void => {
+  if (typeof window === 'undefined' || (window as any).__mcpAutoProfileListenersBound) return;
+  (window as any).__mcpAutoProfileListenersBound = true;
+
+  try {
+    const browserApi = (globalThis as any).browser ?? (globalThis as any).chrome;
+    if (browserApi?.storage?.local?.get) {
+      const maybePromise = browserApi.storage.local.get(
+        [AUTOMATION_PROFILE_STORAGE_KEY],
+        (result?: Record<string, unknown>) => {
+          if (result && AUTOMATION_PROFILE_STORAGE_KEY in result) {
+            cachedAutomationProfile = normalizeAutomationProfileMode(result[AUTOMATION_PROFILE_STORAGE_KEY]);
+          }
+        },
+      );
+      if (maybePromise && typeof maybePromise.then === 'function') {
+        maybePromise
+          .then((result?: Record<string, unknown>) => {
+            if (result && AUTOMATION_PROFILE_STORAGE_KEY in result) {
+              cachedAutomationProfile = normalizeAutomationProfileMode(result[AUTOMATION_PROFILE_STORAGE_KEY]);
+            }
+          })
+          .catch(() => undefined);
+      }
+      browserApi.storage.onChanged?.addListener(
+        (changes: Record<string, { newValue?: unknown }>, area: string) => {
+          if (area === 'local' && changes?.[AUTOMATION_PROFILE_STORAGE_KEY]) {
+            cachedAutomationProfile = normalizeAutomationProfileMode(
+              changes[AUTOMATION_PROFILE_STORAGE_KEY].newValue,
+            );
+          }
+        },
+      );
+    }
+  } catch {
+    // Ignore storage read errors in restricted test contexts
+  }
+};
+
+initAutomationProfileSync();
+
+/**
+ * Compute auto-execute base delay in milliseconds for the active AutomationProfile.
+ * - `hyper` (0s delay): 25ms fast-path
+ * - `turbo` (0s delay): 80ms
+ * - other / non-zero configured delay: `Math.round(delaySec * 1000) + 80`
+ */
+export const computeAutoExecuteDelayMs = (
+  autoExecuteDelaySec: unknown,
+  automationProfile: unknown,
+): number => {
+  const delaySec =
+    typeof autoExecuteDelaySec === 'number' && Number.isFinite(autoExecuteDelaySec) && autoExecuteDelaySec > 0
+      ? autoExecuteDelaySec
+      : 0;
+  const delayMs = Math.round(delaySec * 1000);
+  const profile = normalizeAutomationProfileMode(automationProfile);
+  if (delayMs === 0) {
+    return profile === 'hyper' ? 25 : 80;
+  }
+  return delayMs + 80;
+};
+
 // Utility function to get automation state
 function getAutomationState() {
   // First try the new store-based state (exposed by automation service)
@@ -320,6 +396,9 @@ function getAutomationState() {
       autoSubmit: automationState.autoSubmit || false,
       autoExecute: automationState.autoExecute || false,
       autoDiscovery: automationState.autoDiscovery === true,
+      automationProfile: normalizeAutomationProfileMode(
+        automationState.automationProfile ?? cachedAutomationProfile,
+      ),
     };
   }
   
@@ -330,6 +409,9 @@ function getAutomationState() {
     autoSubmit: legacyState?.autoSubmit === true,
     autoExecute: legacyState?.autoExecute === true,
     autoDiscovery: legacyState?.autoDiscovery === true,
+    automationProfile: normalizeAutomationProfileMode(
+      legacyState?.automationProfile ?? cachedAutomationProfile,
+    ),
   };
 }
 
@@ -377,6 +459,7 @@ export const STATIC_READ_ONLY_TOOLS = new Set<string>([
   'vscode_get_open_tabs',
   'repo_list_files',
   'repo_read_file',
+  'repo_read_files',
   'repo_search_text',
   'repo_stat',
   'repo_read_image',
@@ -2121,11 +2204,14 @@ const AutoExecutionUtils = {
 
       logger.debug(`Auto-execute attempt ${attempts}/${MAX_AUTO_EXECUTE_ATTEMPTS} for block ${blockId}`);
 
-      // Get auto execute delay from window state
+      // Get auto execute delay & speed profile from window state
       const automationState = (window as any).__mcpAutomationState;
-      const autoExecuteDelay = (automationState?.autoExecuteDelay || 0) * 1000; // Convert to milliseconds
+      const effectiveProfile = normalizeAutomationProfileMode(
+        automationState?.automationProfile ?? cachedAutomationProfile,
+      );
+      const effectiveDelayMs = computeAutoExecuteDelayMs(automationState?.autoExecuteDelay, effectiveProfile);
 
-      logger.debug(`Using delay of ${autoExecuteDelay}ms for block ${blockId}`);
+      logger.debug(`Using delay of ${effectiveDelayMs}ms (profile=${effectiveProfile}) for block ${blockId}`);
 
       const timeoutKey = `auto-exec-${blockId}-${attempts}`;
       markAutoExecScheduled(blockId);
@@ -2284,7 +2370,7 @@ const AutoExecutionUtils = {
             executionTracker.cleanupBlock(blockId);
           }
         },
-        autoExecuteDelay === 0 ? 80 : autoExecuteDelay + 80, // Base delay (80ms in Turbo 0s mode)
+        effectiveDelayMs, // Base delay (25ms in Hyper 0s mode, 80ms in Turbo 0s mode, delay+80ms otherwise)
       );
     };
 
@@ -2484,6 +2570,42 @@ if (typeof window !== 'undefined') {
   configureMonacoEditorForCSP();
 }
 
+const isLegacyJsonlPayload = (rawContent: string): boolean =>
+  rawContent.includes('"type"') && rawContent.includes('function_call_start');
+
+/**
+ * Normalize single-line compact JSON calls (`{"tool":...,"id":...,"args":{...}}`) into canonical
+ * JSONL lines when creating the execute button, so `components.ts` extracts functionName, callId,
+ * and typed parameters identically without requiring a legacy `function_call_end` wrapper.
+ * Legacy JSONL and XML payloads pass through unchanged; `addRawXmlToggle` always receives raw text.
+ */
+export const buildExecuteButtonPayload = (
+  rawContent: string,
+  isJSONFormat: boolean,
+  functionName: string,
+  callId: string,
+  params: Record<string, any> | null,
+): string => {
+  if (!isJSONFormat || isLegacyJsonlPayload(rawContent)) {
+    return rawContent;
+  }
+  const cleanName = typeof functionName === 'string' ? functionName.trim() : '';
+  if (!cleanName || cleanName === 'function') {
+    return rawContent;
+  }
+  const lines: string[] = [
+    JSON.stringify({ type: 'function_call_start', name: cleanName, call_id: callId }),
+  ];
+  if (params && typeof params === 'object') {
+    for (const [key, value] of Object.entries(params)) {
+      if (value === undefined) continue;
+      lines.push(JSON.stringify({ type: 'parameter', key, value }));
+    }
+  }
+  lines.push(JSON.stringify({ type: 'function_call_end', call_id: callId }));
+  return lines.join('\n');
+};
+
 /**
  * Render ONE function-call card for a jsonl segment. Used only for multi-call
  * blocks (a message with >1 function-call group). It mirrors the single-card
@@ -2543,13 +2665,15 @@ const renderCard = (
       blockDiv.classList.add('function-loading');
     }
   } else {
-    if (!isComplete && !isPreExistingIncomplete) {
+    if (isComplete) {
+      blockDiv.classList.add('function-complete');
+    } else if (!isPreExistingIncomplete) {
       blockDiv.classList.add('function-loading');
     }
   }
 
-  // This segment's own function_call_end arrived: clear only this card's warning. Sibling
-  // segments of the same base id that are still open keep their indicator and detection.
+  // This segment's call is complete (legacy function_call_end or single-line compact call):
+  // clear only this card's warning. Sibling segments still open keep their indicator.
   if (isComplete) {
     announceFunctionCallCompleted(cardId, blockDiv);
   }
@@ -2700,8 +2824,9 @@ const renderCard = (
 
     if (!blockDiv.querySelector('.execute-button')) {
       if (!completeParameters) completeParameters = extractJSONParameters(rawContent);
-      // Pass the SEGMENT string so the button parses its own name/callId/params.
-      addExecuteButton(buttonContainer!, rawContent);
+      // Pass canonical JSONL for single-line compact calls so execute button parses name/callId/params cleanly.
+      const executePayload = buildExecuteButtonPayload(rawContent, true, functionName, callId, completeParameters);
+      addExecuteButton(buttonContainer!, executePayload);
       attachCardResultObserver(blockDiv);
 
       const automationState = getAutomationState();
@@ -3016,7 +3141,9 @@ export const renderFunctionCall = (block: HTMLPreElement, isProcessingRef: { cur
       blockDiv.classList.add('function-loading');
     }
   } else {
-    if (!functionInfo.isComplete && !isPreExistingIncomplete) {
+    if (functionInfo.isComplete) {
+      blockDiv.classList.add('function-complete');
+    } else if (!isPreExistingIncomplete) {
       blockDiv.classList.add('function-loading');
     }
 
@@ -3211,7 +3338,14 @@ export const renderFunctionCall = (block: HTMLPreElement, isProcessingRef: { cur
           completeParameters = extractFunctionParameters(rawContent);
         }
       }
-      addExecuteButton(buttonContainer!, rawContent);
+      const executePayload = buildExecuteButtonPayload(
+        rawContent,
+        isJSONFormat,
+        functionName,
+        callId,
+        completeParameters,
+      );
+      addExecuteButton(buttonContainer!, executePayload);
       attachCardResultObserver(blockDiv);
 
       // Setup auto-execution

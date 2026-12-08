@@ -62,7 +62,7 @@ export interface SidebarState {
   width: number;
 }
 
-export type AutomationProfile = 'turbo' | 'balanced' | 'careful';
+export type AutomationProfile = 'hyper' | 'turbo' | 'balanced' | 'careful';
 
 export interface UserPreferences {
   autoSubmit: boolean;

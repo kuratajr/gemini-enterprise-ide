@@ -80,6 +80,14 @@ import {
   type SwarmWorktreeMergeResult,
   type SwarmWorktreeReview,
 } from './hubSwarmPool.ts';
+import {
+  HubFastCache,
+  listWorkspaceFilesFast,
+  readWorkspaceFilesBatch,
+  type BatchReadFileResultItem,
+  type FastFileListResult,
+  type HubFastCacheStats,
+} from './hubFastEngine.ts';
 
 export interface McpHubOptions {
   port: number;
@@ -169,6 +177,7 @@ export interface McpHubStatus {
   jobs?: McpHubJobsSummary;
   terminals?: McpHubTerminalsSummary;
   swarmAgents?: SwarmCliPoolSummary;
+  fastCache?: HubFastCacheStats;
   undoCount?: number;
 }
 
@@ -228,9 +237,13 @@ class PathPolicyError extends Error {
 }
 
 const HUB_SERVER_NAME = 'gemini-enterprise-ide';
-const HUB_SERVER_VERSION = '0.7.0';
+const HUB_SERVER_VERSION = '0.8.0';
 const MAX_MCP_BODY_BYTES = 8 * 1024 * 1024;
 const MAX_JSONRPC_BATCH = 64;
+const MAX_BATCH_READ_FILES = 20;
+const MIN_BATCH_READ_BYTES = 4_096;
+const MAX_BATCH_READ_BYTES = 512 * 1024;
+const BATCH_READ_CONCURRENCY = 10;
 const MAX_STREAMABLE_SESSIONS = 256;
 const STREAMABLE_SESSION_TTL_MS = 30 * 60 * 1000;
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
@@ -1478,6 +1491,56 @@ export const HUB_TOOLS = [
     },
   },
   {
+    name: 'repo_read_files',
+    annotations: ANN_READ,
+    description:
+      'Read up to 20 UTF-8 text files concurrently in one call (LRU mtime-cached, optional 1-based line ranges, path-jailed, sensitive-file gated, and secret-redacted; up to 512 KB total).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        files: {
+          type: 'array',
+          minItems: 1,
+          maxItems: MAX_BATCH_READ_FILES,
+          description: 'Array of 1..20 files to read in parallel.',
+          items: {
+            type: 'object',
+            properties: {
+              path: {
+                type: 'string',
+                description: 'File path (absolute or relative to workspaceId).',
+              },
+              startLine: {
+                type: 'integer',
+                minimum: 1,
+                description: 'Optional 1-based inclusive start line.',
+              },
+              endLine: {
+                type: 'integer',
+                minimum: 1,
+                description: 'Optional 1-based inclusive end line.',
+              },
+            },
+            required: ['path'],
+            additionalProperties: false,
+          },
+        },
+        workspaceId: {
+          type: 'string',
+          description: 'Optional VS Code instance ID, workspace folder name, or repo name.',
+        },
+        maxTotalBytes: {
+          type: 'integer',
+          minimum: MIN_BATCH_READ_BYTES,
+          maximum: MAX_BATCH_READ_BYTES,
+          description: 'Maximum combined UTF-8 bytes returned across all files (4096..524288, default: 524288).',
+        },
+      },
+      required: ['files'],
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'repo_search_text',
     annotations: ANN_READ,
     description:
@@ -2235,6 +2298,10 @@ export const HUB_TOOLS = [
   },
 ] as const;
 
+const READ_ONLY_BUILT_IN_TOOLS = new Set<string>(
+  HUB_TOOLS.filter(t => t.annotations?.readOnlyHint === true).map(t => t.name),
+);
+
 export class McpHubLeader {
   private readonly options: McpHubOptions;
   private readonly retryIntervalMs: number;
@@ -2244,6 +2311,7 @@ export class McpHubLeader {
   private readonly auth: HubAuthManager;
   private readonly audit: HubAuditLogger;
   private readonly undo: UndoManager;
+  private readonly fastCache = new HubFastCache();
   private jobQueue: HubJobQueue;
   private jobQueueStopped = false;
   private terminals: TerminalSessionManager;
@@ -2467,6 +2535,7 @@ export class McpHubLeader {
       jobs: this.jobQueue.getSummary(),
       terminals: this.terminals.getSummary(),
       swarmAgents: this.swarmPool.getSummary(),
+      fastCache: this.fastCache.getStats(),
       undoCount: this.undo.count(),
     };
   }
@@ -2582,6 +2651,7 @@ export class McpHubLeader {
     this.cachedAutoScan = null;
     this.cachedWorkspaceCtx = null;
     this.cachedSharedConfig = null;
+    this.fastCache.clear();
     await this.audit.flush();
     this.emitState();
   }
@@ -2935,6 +3005,57 @@ export class McpHubLeader {
     }
   }
 
+  private isConcurrentSafeJsonRpcItem(rawItem: unknown): boolean {
+    if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
+      return false;
+    }
+    const item = rawItem as Record<string, unknown>;
+    if (!Object.prototype.hasOwnProperty.call(item, 'id') || item.id === undefined) {
+      return false;
+    }
+    if (item.jsonrpc !== '2.0' || typeof item.method !== 'string') {
+      return false;
+    }
+    if (item.method === 'ping' || item.method === 'tools/list' || item.method === 'resources/list') {
+      return true;
+    }
+    if (item.method === 'tools/call') {
+      const params =
+        item.params && typeof item.params === 'object' && !Array.isArray(item.params)
+          ? (item.params as Record<string, unknown>)
+          : null;
+      const toolName = typeof params?.name === 'string' ? params.name : '';
+      if (!toolName) return false;
+      if (READ_ONLY_BUILT_IN_TOOLS.has(toolName)) return true;
+      const merged = this.getMergedToolsList().find(t => t.name === toolName);
+      const ann =
+        merged?.annotations && typeof merged.annotations === 'object'
+          ? (merged.annotations as Record<string, unknown>)
+          : null;
+      return ann?.readOnlyHint === true;
+    }
+    return false;
+  }
+
+  private async runJsonRpcConcurrentSegment(
+    segment: unknown[],
+    remote: string,
+    sessionState: { negotiatedProtocol: string | null },
+  ): Promise<Array<JsonRpcResponse | null>> {
+    const out: Array<JsonRpcResponse | null> = new Array(segment.length).fill(null);
+    const workerCount = Math.min(BATCH_READ_CONCURRENCY, segment.length);
+    let cursor = 0;
+    const worker = async (): Promise<void> => {
+      while (true) {
+        const idx = cursor++;
+        if (idx >= segment.length) break;
+        out[idx] = await this.processJsonRpcItem(segment[idx], remote, sessionState);
+      }
+    };
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    return out;
+  }
+
   private async handleStreamableMcpPost(
     req: IncomingMessage,
     res: ServerResponse,
@@ -3008,9 +3129,31 @@ export class McpHubLeader {
 
     const sessionState: { negotiatedProtocol: string | null } = { negotiatedProtocol: null };
     const responses: JsonRpcResponse[] = [];
-    for (const item of items) {
-      const resp = await this.processJsonRpcItem(item, remote, sessionState);
+    if (items.length === 1) {
+      const resp = await this.processJsonRpcItem(items[0], remote, sessionState);
       if (resp !== null) responses.push(resp);
+    } else {
+      let i = 0;
+      while (i < items.length) {
+        if (this.isConcurrentSafeJsonRpcItem(items[i])) {
+          const start = i;
+          while (i < items.length && this.isConcurrentSafeJsonRpcItem(items[i])) {
+            i++;
+          }
+          const segment = items.slice(start, i);
+          const segmentResps =
+            segment.length === 1
+              ? [await this.processJsonRpcItem(segment[0], remote, sessionState)]
+              : await this.runJsonRpcConcurrentSegment(segment, remote, sessionState);
+          for (const resp of segmentResps) {
+            if (resp !== null) responses.push(resp);
+          }
+        } else {
+          const resp = await this.processJsonRpcItem(items[i], remote, sessionState);
+          if (resp !== null) responses.push(resp);
+          i++;
+        }
+      }
     }
 
     const extraHeaders: Record<string, string> = {};
@@ -3151,6 +3294,7 @@ export class McpHubLeader {
             jobs: this.jobQueue.getSummary(),
             terminals: this.terminals.getSummary(),
             swarmAgents: this.swarmPool.getSummary(),
+            fastCache: this.fastCache.getStats(),
             undoCount: this.undo.count(),
             extraServers: this.aggregator.getServerStatuses(),
           },
@@ -3219,6 +3363,7 @@ export class McpHubLeader {
             jobs: this.jobQueue.getSummary(),
             terminals: this.terminals.getSummary(),
             swarmAgents: this.swarmPool.getSummary(),
+            fastCache: this.fastCache.getStats(),
             undoCount: this.undo.count(),
           },
           { 'Cache-Control': 'no-store' },
@@ -3738,6 +3883,8 @@ export class McpHubLeader {
         return this.handleRepoListFiles(args);
       case 'repo_read_file':
         return this.handleRepoReadFile(args);
+      case 'repo_read_files':
+        return this.handleRepoReadFiles(args);
       case 'repo_search_text':
         return this.handleRepoSearchText(args);
       case 'repo_write_file':
@@ -4255,6 +4402,7 @@ export class McpHubLeader {
     }
 
     const result = await callBridge(inst, 'POST', '/apply-edit', body);
+    this.fastCache.invalidatePath(safePath);
     return okResult({ workspaceId: inst.id, path: safePath, ...result });
   }
 
@@ -4287,61 +4435,71 @@ export class McpHubLeader {
       return errorResult(`Path is not a directory: "${targetDir}"`);
     }
 
-    const entries: Array<{ path: string; type: 'file' | 'dir' }> = [];
-    let truncated = false;
-    const visitedDirs = new Set<string>([targetDir]);
+    const fastLimit = Math.min(Math.max(maxEntries * 4, 400), 2000);
+    const fastList: FastFileListResult = await listWorkspaceFilesFast({
+      targetDir,
+      baseForRel: targetDir,
+      maxFiles: fastLimit,
+      skipDirNames: SKIP_DIR_NAMES,
+      allowSensitiveRead: allowSensitive,
+      isSensitive: absPath =>
+        isSensitiveWorkspacePath(absPath, toPosixRelative(matchedRoot, absPath)),
+    });
 
-    const walk = async (dir: string, depth: number): Promise<void> => {
-      if (truncated) return;
-      let dirents: fs.Dirent[];
-      try {
-        dirents = await fs.promises.readdir(dir, { withFileTypes: true });
-      } catch {
-        return;
-      }
-
-      dirents.sort((a, b) => a.name.localeCompare(b.name));
-
-      for (const d of dirents) {
-        if (SKIP_DIR_NAMES.has(d.name)) continue;
-        if (entries.length >= maxEntries) {
-          truncated = true;
-          return;
+    const entryMap = new Map<string, 'file' | 'dir'>();
+    for (const relFile of fastList.files) {
+      const parts = relFile.split('/').filter(Boolean);
+      if (parts.length === 0) continue;
+      const maxDirDepth = Math.min(parts.length - 2, maxDepth);
+      for (let d = 0; d <= maxDirDepth; d++) {
+        const dirRel = parts.slice(0, d + 1).join('/');
+        if (!entryMap.has(dirRel)) {
+          entryMap.set(dirRel, 'dir');
         }
+      }
+      if (parts.length - 1 <= maxDepth) {
+        entryMap.set(relFile, 'file');
+      }
+    }
 
+    // Ensure immediate top-level entries (including empty directories) are always visible.
+    try {
+      const topDirents = await fs.promises.readdir(targetDir, { withFileTypes: true });
+      for (const d of topDirents) {
+        if (SKIP_DIR_NAMES.has(d.name)) continue;
         if (d.isSymbolicLink()) continue;
-
-        const full = path.join(dir, d.name);
+        if (entryMap.has(d.name)) continue;
+        const full = path.join(targetDir, d.name);
         if (await isSymlinkOrJunction(full)) continue;
-
         const isDir = d.isDirectory();
         const isFile = d.isFile();
         if (!isDir && !isFile) continue;
-
         const relFromRoot = toPosixRelative(matchedRoot, full);
         if (!allowSensitive && isSensitiveWorkspacePath(full, relFromRoot)) {
           continue;
         }
-
-        entries.push({
-          path: toPosixRelative(targetDir, full),
-          type: isDir ? 'dir' : 'file',
-        });
-
-        if (isDir && depth < maxDepth && !visitedDirs.has(full)) {
-          visitedDirs.add(full);
-          await walk(full, depth + 1);
-        }
+        entryMap.set(d.name, isDir ? 'dir' : 'file');
       }
-    };
+    } catch {
+      // Ignore top-level empty-dir supplement errors; fastList already succeeded.
+    }
 
-    await walk(targetDir, 0);
+    const allEntries: Array<{ path: string; type: 'file' | 'dir' }> = Array.from(
+      entryMap.entries(),
+      ([p, type]) => ({ path: p, type }),
+    );
+    allEntries.sort((a, b) => a.path.localeCompare(b.path));
+
+    const truncated = fastList.truncated || allEntries.length > maxEntries;
+    const entries = allEntries.slice(0, maxEntries);
 
     return okResult({
       root: targetDir,
       maxDepth,
       maxEntries,
       truncated,
+      engine: fastList.engine,
+      durationMs: fastList.durationMs,
       count: entries.length,
       entries,
     });
@@ -4356,42 +4514,76 @@ export class McpHubLeader {
     const workspaceId = typeof args.workspaceId === 'string' ? args.workspaceId : undefined;
     const safePath = (await this.resolveSecureWorkspacePath(args.path, ctx, workspaceId, 'read')).resolved;
 
-    let fh: fs.promises.FileHandle;
+    let preStat: fs.Stats;
     try {
-      fh = await fs.promises.open(safePath, 'r');
-    } catch (err: unknown) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (code === 'EISDIR') {
-        return errorResult(`Path is not a file: "${safePath}"`);
-      }
+      preStat = await fs.promises.lstat(safePath);
+    } catch {
       return errorResult(`File not found: "${safePath}"`);
     }
-
-    let buf: Buffer;
-    try {
-      const stat = await fh.stat();
-      if (!stat.isFile()) {
-        return errorResult(`Path is not a file: "${safePath}"`);
-      }
-      if (isHardlinkedFile(stat)) {
-        this.audit.incBlockedPath();
-        return errorResult(`Access denied: hardlinked files (nlink > 1) are forbidden ("${safePath}").`);
-      }
-      if (stat.size > MAX_READ_FILE_BYTES) {
-        return errorResult(
-          `File "${safePath}" is ${stat.size} bytes (exceeds ${MAX_READ_FILE_BYTES} byte safety limit).`,
-        );
-      }
-      buf = await fh.readFile();
-    } finally {
-      await fh.close().catch(() => undefined);
+    if (preStat.isSymbolicLink()) {
+      this.audit.incBlockedPath();
+      return errorResult(`Access denied: symlinks and junctions are forbidden ("${safePath}").`);
+    }
+    if (!preStat.isFile()) {
+      return errorResult(`Path is not a file: "${safePath}"`);
+    }
+    if (isHardlinkedFile(preStat)) {
+      this.audit.incBlockedPath();
+      return errorResult(`Access denied: hardlinked files (nlink > 1) are forbidden ("${safePath}").`);
+    }
+    if (preStat.size > MAX_READ_FILE_BYTES) {
+      return errorResult(
+        `File "${safePath}" is ${preStat.size} bytes (exceeds ${MAX_READ_FILE_BYTES} byte safety limit).`,
+      );
     }
 
-    if (isLikelyBinaryBuffer(buf)) {
-      return errorResult(`File "${safePath}" appears to be binary and cannot be read as UTF-8 text.`);
+    let text: string;
+    let cached = false;
+    const cachedText = this.fastCache.getFile(safePath, preStat.mtimeMs, preStat.size);
+    if (cachedText !== null) {
+      text = cachedText;
+      cached = true;
+    } else {
+      let fh: fs.promises.FileHandle;
+      try {
+        fh = await fs.promises.open(safePath, 'r');
+      } catch (err: unknown) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === 'EISDIR') {
+          return errorResult(`Path is not a file: "${safePath}"`);
+        }
+        return errorResult(`File not found: "${safePath}"`);
+      }
+
+      let buf: Buffer;
+      let fhStat: fs.Stats;
+      try {
+        fhStat = await fh.stat();
+        if (!fhStat.isFile()) {
+          return errorResult(`Path is not a file: "${safePath}"`);
+        }
+        if (isHardlinkedFile(fhStat)) {
+          this.audit.incBlockedPath();
+          return errorResult(`Access denied: hardlinked files (nlink > 1) are forbidden ("${safePath}").`);
+        }
+        if (fhStat.size > MAX_READ_FILE_BYTES) {
+          return errorResult(
+            `File "${safePath}" is ${fhStat.size} bytes (exceeds ${MAX_READ_FILE_BYTES} byte safety limit).`,
+          );
+        }
+        buf = await fh.readFile();
+      } finally {
+        await fh.close().catch(() => undefined);
+      }
+
+      if (isLikelyBinaryBuffer(buf)) {
+        return errorResult(`File "${safePath}" appears to be binary and cannot be read as UTF-8 text.`);
+      }
+
+      text = buf.toString('utf8');
+      this.fastCache.setFile(safePath, fhStat.mtimeMs, fhStat.size, text);
     }
 
-    const text = buf.toString('utf8');
     const lines = text.length === 0 ? [] : text.split(/\r?\n/);
     const totalLines = lines.length;
 
@@ -4403,6 +4595,7 @@ export class McpHubLeader {
         startLine,
         endLine: totalLines,
         truncated: false,
+        cached,
         content: '',
       });
     }
@@ -4444,7 +4637,170 @@ export class McpHubLeader {
       startLine,
       endLine: actualEndLine,
       truncated,
+      cached,
       content: selectedLines.join('\n'),
+    });
+  }
+
+  private async handleRepoReadFiles(args: Record<string, unknown>): Promise<ToolResult> {
+    if (!Array.isArray(args.files) || args.files.length === 0 || args.files.length > MAX_BATCH_READ_FILES) {
+      return errorResult(
+        `Parameter "files" must be a non-empty array of 1..${MAX_BATCH_READ_FILES} file descriptors.`,
+      );
+    }
+
+    const workspaceId = typeof args.workspaceId === 'string' ? args.workspaceId : undefined;
+    const maxTotalBytes = clampInt(
+      args.maxTotalBytes,
+      MIN_BATCH_READ_BYTES,
+      MAX_BATCH_READ_BYTES,
+      MAX_BATCH_READ_BYTES,
+    );
+    const ctx = await this.getWorkspaceContext(false);
+
+    const mergedResults: Array<BatchReadFileResultItem | null> = new Array(args.files.length).fill(null);
+    const validEntries: Array<{
+      index: number;
+      spec: { absPath: string; displayPath: string; startLine?: number; endLine?: number };
+    }> = [];
+
+    for (let i = 0; i < args.files.length; i++) {
+      const raw = args.files[i];
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        mergedResults[i] = {
+          path: '',
+          ok: false,
+          error: `Entry #${i + 1} must be an object with a non-empty string "path".`,
+        };
+        continue;
+      }
+
+      const item = raw as Record<string, unknown>;
+      if (typeof item.path !== 'string' || item.path.trim().length === 0) {
+        mergedResults[i] = {
+          path: String(item.path ?? ''),
+          ok: false,
+          error: `Entry #${i + 1}: "path" must be a non-empty string.`,
+        };
+        continue;
+      }
+
+      const displayPath = item.path.trim();
+      let startLine: number | undefined;
+      let endLine: number | undefined;
+
+      if (item.startLine !== undefined) {
+        if (typeof item.startLine !== 'number' || !Number.isInteger(item.startLine) || item.startLine < 1) {
+          mergedResults[i] = {
+            path: displayPath,
+            ok: false,
+            error: `Entry #${i + 1}: "startLine" must be a positive integer (>= 1).`,
+          };
+          continue;
+        }
+        startLine = item.startLine;
+      }
+
+      if (item.endLine !== undefined) {
+        if (typeof item.endLine !== 'number' || !Number.isInteger(item.endLine) || item.endLine < 1) {
+          mergedResults[i] = {
+            path: displayPath,
+            ok: false,
+            error: `Entry #${i + 1}: "endLine" must be a positive integer (>= 1).`,
+          };
+          continue;
+        }
+        endLine = item.endLine;
+      }
+
+      if (startLine !== undefined && endLine !== undefined && endLine < startLine) {
+        mergedResults[i] = {
+          path: displayPath,
+          ok: false,
+          error: `Entry #${i + 1}: "endLine" (${endLine}) must be >= "startLine" (${startLine}).`,
+        };
+        continue;
+      }
+
+      try {
+        const { resolved } = await this.resolveSecureWorkspacePath(displayPath, ctx, workspaceId, 'read');
+        validEntries.push({
+          index: i,
+          spec: {
+            absPath: resolved,
+            displayPath,
+            ...(startLine !== undefined ? { startLine } : {}),
+            ...(endLine !== undefined ? { endLine } : {}),
+          },
+        });
+      } catch (err: unknown) {
+        mergedResults[i] = {
+          path: displayPath,
+          ok: false,
+          error: (err as Error)?.message || String(err),
+        };
+      }
+    }
+
+    let totalBytes = 0;
+    let truncated = false;
+    let durationMs = 0;
+    let cacheHits = 0;
+    let redactedCount = 0;
+
+    if (validEntries.length > 0) {
+      const extraSecrets = this.getLiveSecretStrings();
+      const batchRes = await readWorkspaceFilesBatch({
+        items: validEntries.map(v => v.spec),
+        maxConcurrency: BATCH_READ_CONCURRENCY,
+        maxTotalBytes,
+        maxFileBytes: Math.max(256 * 1024, maxTotalBytes),
+        cache: this.fastCache,
+        redactFn: text => redactSecrets(text, extraSecrets),
+      });
+
+      totalBytes = batchRes.totalBytes;
+      truncated = batchRes.truncated;
+      durationMs = batchRes.durationMs;
+      cacheHits = batchRes.cacheHits;
+      redactedCount = batchRes.redactedCount;
+
+      if (redactedCount > 0) {
+        this.audit.addRedactedSecrets(redactedCount);
+      }
+
+      for (let j = 0; j < validEntries.length; j++) {
+        const slot = validEntries[j].index;
+        mergedResults[slot] = batchRes.results[j] ?? {
+          path: validEntries[j].spec.displayPath,
+          ok: false,
+          error: 'No result returned for batch item.',
+        };
+      }
+    }
+
+    const finalFiles = mergedResults.map(
+      (r, idx) =>
+        r ?? {
+          path: String((args.files as Array<Record<string, unknown>>)[idx]?.path ?? ''),
+          ok: false,
+          error: 'Failed to read file.',
+        },
+    );
+    const succeeded = finalFiles.filter(f => f.ok).length;
+    const failed = finalFiles.length - succeeded;
+
+    return okResult({
+      ok: succeeded > 0,
+      count: finalFiles.length,
+      succeeded,
+      failed,
+      totalBytes,
+      truncated,
+      cacheHits,
+      redactedCount,
+      durationMs,
+      files: finalFiles,
     });
   }
 
@@ -4760,6 +5116,10 @@ export class McpHubLeader {
 
     const snapshot = await this.undo.captureBeforeMutation(verifiedPath);
     await atomicWriteFile(verifiedPath, args.content);
+    this.fastCache.invalidatePath(verifiedPath);
+    if (safePath !== verifiedPath) {
+      this.fastCache.invalidatePath(safePath);
+    }
     this.emitState();
     const lineCount = args.content.length === 0 ? 0 : args.content.split(/\r?\n/).length;
 
@@ -5024,6 +5384,7 @@ export class McpHubLeader {
 
     const snapshot = await this.undo.captureBeforeMutation(safePath);
     await atomicWriteFile(safePath, updated);
+    this.fastCache.invalidatePath(safePath);
     this.emitState();
 
     return okResult({
@@ -5189,6 +5550,16 @@ export class McpHubLeader {
       }
     }
 
+    if (srcStat.isDirectory()) {
+      this.fastCache.clear();
+    } else {
+      this.fastCache.invalidatePath(srcPath);
+      this.fastCache.invalidatePath(verifiedDst);
+      if (dstPath !== verifiedDst) {
+        this.fastCache.invalidatePath(dstPath);
+      }
+    }
+
     return okResult({
       ok: true,
       src: srcPath,
@@ -5264,6 +5635,7 @@ export class McpHubLeader {
 
     const snapshot = await this.undo.captureBeforeMutation(safePath);
     await fs.promises.unlink(safePath);
+    this.fastCache.invalidatePath(safePath);
     this.emitState();
 
     return okResult({
@@ -5279,6 +5651,9 @@ export class McpHubLeader {
       return errorResult('Parameter "undoId" is required and must be a valid undo identifier.');
     }
     const result = await this.undo.undo(args.undoId.trim());
+    if (result.path) {
+      this.fastCache.invalidatePath(result.path);
+    }
     this.emitState();
     return okResult(result);
   }

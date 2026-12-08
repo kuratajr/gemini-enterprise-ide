@@ -323,11 +323,11 @@ test('SSE MCP Hub serves /health, /sse -> /message, all 10 tools, Bearer bridge,
     assert.equal(healthRes.status, 200);
     const healthJson = (await healthRes.json()) as Record<string, unknown>;
     assert.equal(healthJson.ok, true);
-    assert.equal(healthJson.version, '0.7.0');
+    assert.equal(healthJson.version, '0.8.0');
     assert.equal(healthJson.role, 'leader');
-    assert.equal(healthJson.builtInTools, 39);
+    assert.equal(healthJson.builtInTools, 40);
     assert.equal(healthJson.aggregatedTools, 0);
-    assert.equal(healthJson.tools, 39);
+    assert.equal(healthJson.tools, 40);
     assert.equal(healthJson.platform, process.platform);
     assert.equal(healthJson.arch, process.arch);
     assert.equal(healthJson.hostMode, 'vscode');
@@ -339,6 +339,7 @@ test('SSE MCP Hub serves /health, /sse -> /message, all 10 tools, Bearer bridge,
     assert.ok(healthJson.jobs && typeof healthJson.jobs === 'object');
     assert.ok(healthJson.terminals && typeof healthJson.terminals === 'object');
     assert.ok(healthJson.swarmAgents && typeof healthJson.swarmAgents === 'object');
+    assert.ok(healthJson.fastCache && typeof healthJson.fastCache === 'object');
     assert.deepEqual(healthJson.extraServers, []);
 
     // Unknown sessionId returns 404
@@ -366,7 +367,7 @@ test('SSE MCP Hub serves /health, /sse -> /message, all 10 tools, Bearer bridge,
     const resourcesRes = await client.request('resources/list');
     assert.deepEqual(resourcesRes.resources, []);
 
-    // 3. tools/list -> all 39 built-in tools with MCP annotations
+    // 3. tools/list -> all 40 built-in tools with MCP annotations
     const listRes = await client.request('tools/list');
     const listedTools = listRes.tools as Array<{
       name: string;
@@ -387,6 +388,7 @@ test('SSE MCP Hub serves /health, /sse -> /message, all 10 tools, Bearer bridge,
       'repo_move',
       'repo_patch_file',
       'repo_read_file',
+      'repo_read_files',
       'repo_read_image',
       'repo_run_command',
       'repo_search_text',
@@ -588,7 +590,7 @@ test('multi-window leader election: hub2 starts standby and promotes when hub1 s
     assert.equal(health.ok, true);
     assert.equal(health.role, 'leader');
     assert.equal(health.port, port);
-    assert.equal(health.tools, 39);
+    assert.equal(health.tools, 40);
 
     const localhostHealthRes = await fetch(`http://localhost:${port}/health`);
     assert.equal(localhostHealthRes.status, 200);
@@ -596,7 +598,7 @@ test('multi-window leader election: hub2 starts standby and promotes when hub1 s
     assert.equal(localhostHealth.ok, true);
     assert.equal(localhostHealth.role, 'leader');
     assert.equal(localhostHealth.port, port);
-    assert.equal(localhostHealth.tools, 39);
+    assert.equal(localhostHealth.tools, 40);
   } finally {
     await hub1.stop();
     if (hub2) await hub2.stop();
@@ -626,10 +628,10 @@ test('dual-stack loopback: /health and /sse work on 127.0.0.1, localhost, and [:
       assert.equal(res.status, 200, `GET ${url} should return 200`);
       const body = (await res.json()) as { ok: boolean; version: string; role: string; port: number; tools: number };
       assert.equal(body.ok, true);
-      assert.equal(body.version, '0.7.0');
+      assert.equal(body.version, '0.8.0');
       assert.equal(body.role, 'leader');
       assert.equal(body.port, port);
-      assert.equal(body.tools, 39);
+      assert.equal(body.tools, 40);
     };
 
     await checkHealth(`http://127.0.0.1:${port}/health`);
@@ -647,7 +649,7 @@ test('dual-stack loopback: /health and /sse work on 127.0.0.1, localhost, and [:
       clientInfo: { name: 'dual-stack-localhost-client', version: '1.0.0' },
     });
     assert.equal((localhostInit.serverInfo as { name: string; version: string }).name, 'gemini-enterprise-ide');
-    assert.equal((localhostInit.serverInfo as { name: string; version: string }).version, '0.7.0');
+    assert.equal((localhostInit.serverInfo as { name: string; version: string }).version, '0.8.0');
     localhostClient.close();
     localhostClient = null;
 
@@ -660,7 +662,7 @@ test('dual-stack loopback: /health and /sse work on 127.0.0.1, localhost, and [:
         clientInfo: { name: 'dual-stack-ipv6-client', version: '1.0.0' },
       });
       assert.equal((ipv6Init.serverInfo as { name: string; version: string }).name, 'gemini-enterprise-ide');
-      assert.equal((ipv6Init.serverInfo as { name: string; version: string }).version, '0.7.0');
+      assert.equal((ipv6Init.serverInfo as { name: string; version: string }).version, '0.8.0');
       ipv6Client.close();
       ipv6Client = null;
     }
@@ -850,10 +852,10 @@ test('McpAggregator connects local stdio mock server, namespaces mock.ping, isol
       extraServers: Array<{ name: string; transport: string; status: string; toolCount: number; lastError: string | null }>;
     };
     assert.equal(health.ok, true);
-    assert.equal(health.version, '0.7.0');
-    assert.equal(health.builtInTools, 39);
+    assert.equal(health.version, '0.8.0');
+    assert.equal(health.builtInTools, 40);
     assert.equal(health.aggregatedTools, 1);
-    assert.equal(health.tools, 40);
+    assert.equal(health.tools, 41);
 
     const mockStatus = health.extraServers.find(s => s.name === 'mock');
     assert.ok(mockStatus);
@@ -1275,7 +1277,7 @@ test('v0.4.0 Streamable HTTP POST /mcp & DELETE /mcp E2E (SDK Client + batch + S
 
     assert.ok(sdkTransport.sessionId, 'StreamableHTTPClientTransport should receive Mcp-Session-Id');
     const listed = await sdkClient.listTools();
-    assert.equal(listed.tools.length, 39);
+    assert.equal(listed.tools.length, 40);
     const statTool = listed.tools.find(t => t.name === 'repo_stat');
     assert.equal(statTool?.annotations?.readOnlyHint, true);
 
@@ -1444,11 +1446,11 @@ test('v0.4.0 5-Layer HTTP Security: Host guard, Origin CSRF 403, /v1/pair, Beare
     };
     assert.equal(pairJson.ok, true);
     assert.match(pairJson.token, /^[0-9a-f]{64}$/);
-    assert.equal(pairJson.version, '0.7.0');
+    assert.equal(pairJson.version, '0.8.0');
     assert.equal(pairJson.port, st.port);
     assert.equal(pairJson.authRequired, true);
 
-    // 5. Authenticated GET /v1/bridge/info returns 39 tools with readOnly/destructive/annotations + security counters
+    // 5. Authenticated GET /v1/bridge/info returns 40 tools with readOnly/destructive/annotations + security counters
     const infoRes = await fetch(`${base}/v1/bridge/info`, {
       headers: { Origin: extOrigin, Authorization: `Bearer ${pairJson.token}` },
     });
@@ -1466,13 +1468,13 @@ test('v0.4.0 5-Layer HTTP Security: Host guard, Origin CSRF 403, /v1/pair, Beare
       security: { blockedOrigins: number; blockedAuth: number };
     };
     assert.equal(infoJson.ok, true);
-    assert.equal(infoJson.version, '0.7.0');
+    assert.equal(infoJson.version, '0.8.0');
     assert.equal(infoJson.platform, process.platform);
     assert.equal(infoJson.arch, process.arch);
     assert.equal(infoJson.hostMode, 'vscode');
     assert.equal(infoJson.activeEditor, 'vscode');
-    assert.equal(infoJson.builtInTools, 39);
-    assert.equal(infoJson.toolCount, 39);
+    assert.equal(infoJson.builtInTools, 40);
+    assert.equal(infoJson.toolCount, 40);
     const readTool = infoJson.tools.find(t => t.name === 'repo_read_file');
     const delTool = infoJson.tools.find(t => t.name === 'repo_delete');
     assert.equal(readTool?.readOnly, true);
@@ -2523,24 +2525,24 @@ test('v0.6.0 daemon hostMode, shared config.json hot-reload, project_diagnostics
   try {
     const status = await hub.start();
     assert.equal(status.role, 'leader');
-    assert.equal(status.version, '0.7.0');
+    assert.equal(status.version, '0.8.0');
     assert.equal(status.hostMode, 'daemon');
     assert.equal(status.platform, process.platform);
     assert.equal(status.arch, process.arch);
 
-    // 1. GET /health & GET /v1/bridge/info expose v0.7.0 daemon metadata
+    // 1. GET /health & GET /v1/bridge/info expose v0.8.0 daemon metadata
     const health = (await (await fetch(`http://127.0.0.1:${status.port}/health`)).json()) as Record<string, unknown>;
-    assert.equal(health.version, '0.7.0');
-    assert.equal(health.builtInTools, 39);
+    assert.equal(health.version, '0.8.0');
+    assert.equal(health.builtInTools, 40);
     assert.equal(health.platform, process.platform);
     assert.equal(health.arch, process.arch);
     assert.equal(health.hostMode, 'daemon');
     assert.equal(health.activeEditor, 'nvim');
 
     const info = (await (await fetch(`http://127.0.0.1:${status.port}/v1/bridge/info`)).json()) as Record<string, unknown>;
-    assert.equal(info.version, '0.7.0');
-    assert.equal(info.builtInTools, 39);
-    assert.equal(info.toolCount, 39);
+    assert.equal(info.version, '0.8.0');
+    assert.equal(info.builtInTools, 40);
+    assert.equal(info.toolCount, 40);
     assert.equal(info.platform, process.platform);
     assert.equal(info.arch, process.arch);
     assert.equal(info.hostMode, 'daemon');
@@ -2742,7 +2744,7 @@ test('v0.7.0 HubSwarmAgentPool: swarm_cli_status/spawn/wait/logs/cancel & auth-g
   try {
     const st = await hub.start();
     assert.equal(st.role, 'leader');
-    assert.equal(st.version, '0.7.0');
+    assert.equal(st.version, '0.8.0');
     const base = `http://127.0.0.1:${st.port}`;
 
     // 1. Pair to obtain Bearer token & verify unauthenticated REST /swarm/agents is blocked (401)
@@ -2753,7 +2755,7 @@ test('v0.7.0 HubSwarmAgentPool: swarm_cli_status/spawn/wait/logs/cancel & auth-g
     assert.equal(pairRes.status, 200);
     const pairJson = (await pairRes.json()) as { ok: boolean; token: string; version: string };
     assert.equal(pairJson.ok, true);
-    assert.equal(pairJson.version, '0.7.0');
+    assert.equal(pairJson.version, '0.8.0');
     const authHeaders = { Authorization: `Bearer ${pairJson.token}` };
 
     // 2. GET /health includes swarmAgents summary
@@ -2762,8 +2764,8 @@ test('v0.7.0 HubSwarmAgentPool: swarm_cli_status/spawn/wait/logs/cancel & auth-g
       builtInTools: number;
       swarmAgents: { maxConcurrent: number; queued: number; running: number; completed: number; total: number };
     };
-    assert.equal(healthJson.version, '0.7.0');
-    assert.equal(healthJson.builtInTools, 39);
+    assert.equal(healthJson.version, '0.8.0');
+    assert.equal(healthJson.builtInTools, 40);
     assert.equal(healthJson.swarmAgents.maxConcurrent, 4);
     assert.equal(healthJson.swarmAgents.total, 0);
 
@@ -2974,6 +2976,219 @@ test('v0.7.0 HubSwarmAgentPool: swarm_cli_status/spawn/wait/logs/cancel & auth-g
     assert.equal(cancelAllRes.status, 200);
     const cancelAllJson = (await cancelAllRes.json()) as { ok: boolean; cancelled: string[] };
     assert.equal(cancelAllJson.ok, true);
+  } finally {
+    await hub.stop();
+    fs.rmSync(baseDir, { recursive: true, force: true });
+  }
+});
+
+test('v0.8.0 HubFastEngine: repo_read_files parallel read, line ranges, .env block, secret redaction, LRU cache hit & invalidation, /health fastCache, and JSON-RPC batch dispatch', async () => {
+  const baseDir = makeTempDir('mcp-fast-v080-');
+  const wsDir = path.join(baseDir, 'ws');
+  const subDir = path.join(wsDir, 'src');
+  fs.mkdirSync(subDir, { recursive: true });
+  const realWsDir = fs.realpathSync(wsDir);
+
+  const fakeGhToken = 'ghp_' + 'v080testtoken1234567890abcdefghij1234';
+  fs.writeFileSync(
+    path.join(realWsDir, 'alpha.txt'),
+    ['alpha-line-1', 'alpha-line-2', 'alpha-line-3', 'alpha-line-4', 'alpha-line-5'].join('\n') + '\n',
+    'utf8',
+  );
+  fs.writeFileSync(
+    path.join(realWsDir, 'src', 'beta.ts'),
+    `export const greeting = 'hello-v080';\nexport const leaked = '${fakeGhToken}';\n`,
+    'utf8',
+  );
+  fs.writeFileSync(path.join(realWsDir, '.env'), 'SECRET_KEY=top_secret_v080\n', 'utf8');
+
+  const hub = new McpHubLeader({
+    port: 0,
+    registryPath: path.join(baseDir, 'empty-registry.json'),
+    getAutoScanRoots: () => [realWsDir],
+    isSensitiveReadAllowed: () => false,
+    persistSecurityState: false,
+    retryIntervalMs: 100,
+  });
+
+  const callMcp = async (port: number, name: string, args: Record<string, unknown>) => {
+    const res = await fetch(`http://127.0.0.1:${port}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: Math.floor(Math.random() * 100000),
+        method: 'tools/call',
+        params: { name, arguments: args },
+      }),
+    });
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as {
+      result?: { isError?: boolean; content: Array<{ text: string }> };
+    };
+    assert.ok(body.result, `Expected JSON-RPC result for ${name}`);
+    return body.result!;
+  };
+
+  try {
+    const st = await hub.start();
+    assert.equal(st.role, 'leader');
+    assert.equal(st.version, '0.8.0');
+    const base = `http://127.0.0.1:${st.port}`;
+
+    // 1. repo_list_files uses fast engine ('rg' or 'node'), finds nested files, and hides .env
+    const listCall = await callMcp(st.port, 'repo_list_files', { maxDepth: 3 });
+    assert.ok(!listCall.isError, listCall.content[0].text);
+    const listJson = JSON.parse(listCall.content[0].text) as {
+      engine: string;
+      entries: Array<{ path: string; type: string }>;
+    };
+    assert.ok(listJson.engine === 'rg' || listJson.engine === 'node', `Unexpected engine: ${listJson.engine}`);
+    assert.ok(listJson.entries.some(e => e.path === 'alpha.txt' && e.type === 'file'));
+    assert.ok(listJson.entries.some(e => e.path === 'src/beta.ts' && e.type === 'file'));
+    assert.equal(listJson.entries.some(e => e.path === '.env'), false);
+
+    // 2. repo_read_files parallel multi-file read + line ranges + .env blocked + secret redaction
+    const batch1 = await callMcp(st.port, 'repo_read_files', {
+      files: [
+        { path: 'alpha.txt', startLine: 2, endLine: 4 },
+        { path: 'src/beta.ts' },
+        { path: '.env' },
+        { path: '../outside-escape.txt' },
+      ],
+    });
+    assert.ok(!batch1.isError, batch1.content[0].text);
+    const b1 = JSON.parse(batch1.content[0].text) as {
+      ok: boolean;
+      count: number;
+      succeeded: number;
+      failed: number;
+      cacheHits: number;
+      redactedCount: number;
+      files: Array<{
+        path: string;
+        ok: boolean;
+        content?: string;
+        startLine?: number;
+        endLine?: number;
+        cached?: boolean;
+        error?: string;
+      }>;
+    };
+    assert.equal(b1.ok, true);
+    assert.equal(b1.count, 4);
+    assert.equal(b1.succeeded, 2);
+    assert.equal(b1.failed, 2);
+    assert.equal(b1.cacheHits, 0);
+    assert.ok(b1.redactedCount >= 1, `Expected secret redaction count >= 1, got ${b1.redactedCount}`);
+
+    assert.equal(b1.files[0].ok, true);
+    assert.equal(b1.files[0].path, 'alpha.txt');
+    assert.equal(b1.files[0].startLine, 2);
+    assert.equal(b1.files[0].endLine, 4);
+    assert.equal(b1.files[0].content, 'alpha-line-2\nalpha-line-3\nalpha-line-4');
+
+    assert.equal(b1.files[1].ok, true);
+    assert.equal(b1.files[1].path, 'src/beta.ts');
+    assert.equal(b1.files[1].content?.includes(fakeGhToken), false, 'Fake ghp_ token must be redacted');
+    assert.match(b1.files[1].content ?? '', /\[REDACTED_SECRET\]/);
+
+    assert.equal(b1.files[2].ok, false);
+    assert.equal(b1.files[2].path, '.env');
+    assert.match(b1.files[2].error ?? '', /allowSensitiveRead|protected/i);
+
+    assert.equal(b1.files[3].ok, false);
+    assert.match(b1.files[3].error ?? '', /Access denied|outside/i);
+
+    // 3. Second repo_read_files call hits LRU fastCache for both valid files
+    const batch2 = await callMcp(st.port, 'repo_read_files', {
+      files: [
+        { path: 'alpha.txt', startLine: 1, endLine: 2 },
+        { path: 'src/beta.ts' },
+      ],
+    });
+    assert.ok(!batch2.isError, batch2.content[0].text);
+    const b2 = JSON.parse(batch2.content[0].text) as {
+      ok: boolean;
+      succeeded: number;
+      cacheHits: number;
+      files: Array<{ path: string; ok: boolean; cached?: boolean; content?: string }>;
+    };
+    assert.equal(b2.ok, true);
+    assert.equal(b2.succeeded, 2);
+    assert.equal(b2.cacheHits, 2);
+    assert.equal(b2.files[0].cached, true);
+    assert.equal(b2.files[1].cached, true);
+    assert.equal(b2.files[0].content, 'alpha-line-1\nalpha-line-2');
+
+    // Also verify single repo_read_file hits the shared fastCache
+    const singleHit = await callMcp(st.port, 'repo_read_file', { path: 'alpha.txt', startLine: 1, endLine: 1 });
+    assert.ok(!singleHit.isError);
+    const singleHitJson = JSON.parse(singleHit.content[0].text) as { cached?: boolean; content: string };
+    assert.equal(singleHitJson.cached, true);
+    assert.equal(singleHitJson.content, 'alpha-line-1');
+
+    // 4. GET /health exposes fastCache stats & security redaction/block counters
+    const health1 = (await (await fetch(`${base}/health`)).json()) as {
+      version: string;
+      builtInTools: number;
+      fastCache: { entries: number; hits: number; misses: number; totalBytes: number };
+      security: { blockedPaths: number; redactedSecrets: number };
+    };
+    assert.equal(health1.version, '0.8.0');
+    assert.equal(health1.builtInTools, 40);
+    assert.ok(health1.fastCache.entries >= 2, `Expected >=2 cached entries, got ${JSON.stringify(health1.fastCache)}`);
+    assert.ok(health1.fastCache.hits >= 3, `Expected >=3 cache hits, got ${JSON.stringify(health1.fastCache)}`);
+    assert.ok(health1.fastCache.totalBytes > 0);
+    assert.ok(health1.security.blockedPaths >= 2);
+    assert.ok(health1.security.redactedSecrets >= 1);
+
+    // 5. Mutating via repo_write_file invalidates fastCache immediately
+    const writeRes = await callMcp(st.port, 'repo_write_file', {
+      path: 'alpha.txt',
+      content: 'alpha-updated-v080\nline-two\n',
+    });
+    assert.ok(!writeRes.isError, writeRes.content[0].text);
+
+    const afterWrite = await callMcp(st.port, 'repo_read_files', {
+      files: [{ path: 'alpha.txt' }],
+    });
+    assert.ok(!afterWrite.isError, afterWrite.content[0].text);
+    const aw = JSON.parse(afterWrite.content[0].text) as {
+      cacheHits: number;
+      files: Array<{ ok: boolean; cached?: boolean; content?: string }>;
+    };
+    assert.equal(aw.cacheHits, 0);
+    assert.equal(aw.files[0].ok, true);
+    assert.equal(aw.files[0].cached, false);
+    assert.match(aw.files[0].content ?? '', /alpha-updated-v080/);
+
+    // 6. Parallel JSON-RPC batch dispatch over POST /mcp preserves order and write visibility
+    const rpcBatchRes = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify([
+        { jsonrpc: '2.0', id: 'r1', method: 'tools/call', params: { name: 'repo_read_file', arguments: { path: 'alpha.txt' } } },
+        { jsonrpc: '2.0', id: 'r2', method: 'tools/call', params: { name: 'repo_stat', arguments: { path: 'src/beta.ts' } } },
+        { jsonrpc: '2.0', id: 'w1', method: 'tools/call', params: { name: 'repo_write_file', arguments: { path: 'alpha.txt', content: 'batch-written-v080\n' } } },
+        { jsonrpc: '2.0', id: 'r3', method: 'tools/call', params: { name: 'repo_read_file', arguments: { path: 'alpha.txt' } } },
+      ]),
+    });
+    assert.equal(rpcBatchRes.status, 200);
+    const rpcBatch = (await rpcBatchRes.json()) as Array<{
+      id: string;
+      result?: { isError?: boolean; content: Array<{ text: string }> };
+    }>;
+    assert.deepEqual(rpcBatch.map(r => r.id), ['r1', 'r2', 'w1', 'r3']);
+    assert.match(rpcBatch[0].result?.content[0].text ?? '', /alpha-updated-v080/);
+    const statBatchJson = JSON.parse(rpcBatch[1].result?.content[0].text ?? '{}') as {
+      exists?: boolean;
+      type?: string;
+    };
+    assert.equal(statBatchJson.exists, true);
+    assert.equal(statBatchJson.type, 'file');
+    assert.equal(rpcBatch[2].result?.isError, undefined);
+    assert.match(rpcBatch[3].result?.content[0].text ?? '', /batch-written-v080/);
   } finally {
     await hub.stop();
     fs.rmSync(baseDir, { recursive: true, force: true });

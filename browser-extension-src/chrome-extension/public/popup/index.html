@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="vi">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -32,7 +32,17 @@
           </span>
           <div class="brand-text">
             <h1 class="brand-title">Supper Assistant GE</h1>
-            <span id="version-label" class="brand-version"></span>
+            <span class="cta-left">
+              <span id="version-label" class="brand-version">v0.8.0</span>
+              <button
+                id="popup-lang-toggle"
+                type="button"
+                class="dashboard-btn-tag"
+                data-i18n="popup.langToggleLabel"
+                data-i18n-title="popup.langToggleTitle"
+                title="Switch language (English ↔ Tiếng Việt)"
+              >EN | VI</button>
+            </span>
           </div>
         </div>
 
@@ -44,7 +54,7 @@
 
       <div id="context-bar" class="context-bar context-inactive">
         <span class="context-dot" aria-hidden="true"></span>
-        <span id="context-text" class="context-text">Đang kiểm tra tab hiện tại…</span>
+        <span id="context-text" class="context-text" data-i18n="popup.contextChecking">Checking current tab…</span>
       </div>
 
       <section class="cta-section">
@@ -63,7 +73,7 @@
                 <path d="M9 12h6" />
               </svg>
             </span>
-            <span id="cta-label" class="cta-label">Mở bảng điều khiển</span>
+            <span id="cta-label" class="cta-label" data-i18n="popup.ctaOpen">Open Control Panel</span>
           </span>
           <span id="cta-pill" class="cta-pill">--</span>
         </button>
@@ -77,22 +87,43 @@
               <path d="M8 17v-3" />
             </svg>
             <span class="dashboard-btn-copy">
-              <span class="dashboard-btn-title">Powertools Dashboard ↗</span>
-              <span id="dashboard-usage-badge" class="dashboard-usage-badge">Account hiện tại · 5h: 0 · Hôm nay: 0</span>
+              <span class="dashboard-btn-title" data-i18n="popup.dashboardTitle">Powertools Dashboard ↗</span>
+              <span id="dashboard-usage-badge" class="dashboard-usage-badge">Current account · 5h: 0 · Today: 0</span>
             </span>
           </span>
           <span class="dashboard-btn-tag">STATS</span>
         </button>
+
+        <div class="orb-row">
+          <button
+            id="open-business-gemini-btn"
+            type="button"
+            class="orb-reset-btn"
+            data-i18n-title="popup.openBusinessTitle"
+            title="Open or focus business.gemini.google"
+          >
+            <span data-i18n="popup.openBusiness">Gemini Business ↗</span>
+          </button>
+          <button
+            id="open-public-gemini-btn"
+            type="button"
+            class="orb-reset-btn"
+            data-i18n-title="popup.openGeminiTitle"
+            title="Open or focus gemini.google.com"
+          >
+            <span data-i18n="popup.openGemini">gemini.google.com ↗</span>
+          </button>
+        </div>
       </section>
 
       <section class="glass-card orb-card" aria-labelledby="quick-pills-heading">
         <div class="card-header">
-          <span id="quick-pills-heading" class="card-label">Speed · AI Cursor · Swarm</span>
+          <span id="quick-pills-heading" class="card-label" data-i18n="popup.quickHeading">Speed · Layout · Cursor</span>
           <button
             id="popup-swarm-pill"
             type="button"
             class="status-badge status-standby"
-            title="Số lượng Swarm Agents đang chạy (GE Tabs + CLI Pool). Bấm để mở Swarm Console"
+            title="Active Swarm Agents — Click to open Swarm Console"
           >
             <span class="status-dot" aria-hidden="true"></span>
             <span id="popup-swarm-count" class="status-text">Swarm: 0</span>
@@ -103,25 +134,33 @@
             id="popup-speed-pill"
             type="button"
             class="orb-reset-btn is-done"
-            title="Chuyển nhanh Speed Preset: Turbo → Balanced → Careful"
+            title="Cycle Speed Preset: Hyper → Turbo → Balanced → Careful"
           >
-            <span id="popup-speed-text">Speed: Turbo</span>
+            <span id="popup-speed-text">Hyper</span>
+          </button>
+          <button
+            id="popup-layout-pill"
+            type="button"
+            class="orb-reset-btn is-done"
+            title="Cycle Pro Chat Layout: Pro Wide → Ultra Wide → Native"
+          >
+            <span id="popup-layout-text">Pro Wide</span>
           </button>
           <button
             id="popup-cursor-pill"
             type="button"
             class="orb-reset-btn is-done"
-            title="Chuyển nhanh AI Cursor: Fast → Normal → Off"
+            title="Cycle AI Visual Cursor: Fast → Normal → Off"
           >
-            <span id="popup-cursor-text">Cursor: Fast</span>
+            <span id="popup-cursor-text">AI: Fast</span>
           </button>
         </div>
       </section>
 
       <section class="glass-card" aria-labelledby="display-mode-heading">
         <div class="card-header">
-          <span id="display-mode-heading" class="card-label">Chế độ mặc định</span>
-          <span class="card-badge">Tự động lưu</span>
+          <span id="display-mode-heading" class="card-label" data-i18n="popup.displayModeHeading">Default Mode</span>
+          <span class="card-badge" data-i18n="popup.autoSaved">Auto-saved</span>
         </div>
         <div class="segmented-grid" role="radiogroup" aria-labelledby="display-mode-heading">
           <button
@@ -132,8 +171,8 @@
             aria-checked="true"
             data-mode="on-click"
           >
-            <span class="seg-title">Icon nổi</span>
-            <span class="seg-desc">Gọn sạch, kéo thả tự do, bấm để mở</span>
+            <span class="seg-title" data-i18n="popup.modeOrbTitle">Floating Orb</span>
+            <span class="seg-desc" data-i18n="popup.modeOrbDesc">Draggable orb, click to open</span>
           </button>
           <button
             id="mode-always-btn"
@@ -143,20 +182,20 @@
             aria-checked="false"
             data-mode="always"
           >
-            <span class="seg-title">Luôn mở</span>
-            <span class="seg-desc">Tự mở trên business.gemini.google</span>
+            <span class="seg-title" data-i18n="popup.modeAlwaysTitle">Always Open</span>
+            <span class="seg-desc" data-i18n="popup.modeAlwaysDesc">Auto-open on Gemini sites</span>
           </button>
         </div>
       </section>
 
       <section class="glass-card vscode-card" aria-labelledby="vscode-heading">
-        <div class="card-header">
-          <span id="vscode-heading" class="card-label">VS Code Hub</span>
-          <span id="host-os-badge" class="card-badge" title="Chế độ Hub &amp; hệ điều hành">Hub :3006</span>
+        <div class="orb-row">
+          <span id="vscode-heading" class="card-label" data-i18n="popup.hubHeadingVscode">VS Code Hub</span>
+          <span id="host-os-badge" class="card-badge" title="Hub mode &amp; OS">Hub :3006</span>
         </div>
         <div class="vscode-top-row">
           <div class="orb-meta">
-            <span id="hub-mode-hint" class="orb-hint">Khởi chạy cầu nối MCP :3006</span>
+            <span id="hub-mode-hint" class="orb-hint" data-i18n="popup.hubHintVscode">Launch MCP bridge :3006</span>
           </div>
           <a
             id="open-vscode-link"
@@ -164,7 +203,8 @@
             target="_blank"
             rel="noopener"
             class="vscode-launch-btn"
-            title="Mở VS Code để kích hoạt MCP Hub"
+            data-i18n-title="popup.hubOpenVscodeTitle"
+            title="Open VS Code to activate MCP Hub"
           >
             <svg
               id="vscode-icon-default"
@@ -196,7 +236,7 @@
             >
               <path d="M20 6 9 17l-5-5" />
             </svg>
-            <span id="open-vscode-label">Mở VS Code</span>
+            <span id="open-vscode-label" data-i18n="popup.hubOpenVscode">Open VS Code</span>
           </a>
         </div>
 
@@ -204,8 +244,8 @@
 
         <div class="switch-row">
           <div class="orb-meta">
-            <span id="auto-launch-heading" class="switch-label">Tự mở VS Code</span>
-            <span class="orb-hint">Khi bấm mở bảng lúc Disconnected</span>
+            <span id="auto-launch-heading" class="switch-label" data-i18n="popup.autoLaunchHeading">Auto-open VS Code</span>
+            <span class="orb-hint" data-i18n="popup.autoLaunchHint">When opening panel while Disconnected</span>
           </div>
           <button
             id="auto-launch-vscode-btn"
@@ -223,14 +263,15 @@
       <section class="glass-card orb-card" aria-labelledby="orb-pos-heading">
         <div class="orb-row">
           <div class="orb-meta">
-            <span id="orb-pos-heading" class="card-label">Vị trí Icon nổi</span>
-            <span class="orb-hint">Đưa về góc dưới bên phải</span>
+            <span id="orb-pos-heading" class="card-label" data-i18n="popup.orbPosHeading">Floating Orb Position</span>
+            <span class="orb-hint" data-i18n="popup.orbPosHint">Reset to bottom-right corner</span>
           </div>
           <button
             id="reset-orb-pos-btn"
             type="button"
             class="orb-reset-btn"
-            title="Đặt lại vị trí Icon nổi về mặc định"
+            data-i18n-title="popup.orbResetTitle"
+            title="Reset Floating Orb position to default"
           >
             <svg
               id="reset-icon-default"
@@ -262,7 +303,7 @@
             >
               <path d="M20 6 9 17l-5-5" />
             </svg>
-            <span id="reset-orb-label">Đặt lại vị trí</span>
+            <span id="reset-orb-label" data-i18n="popup.orbResetBtn">Reset</span>
           </button>
         </div>
       </section>
@@ -273,12 +314,13 @@
             <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" />
             <circle cx="12" cy="12" r="3" />
           </svg>
-          <span>Cài đặt nâng cao</span>
+          <span data-i18n="popup.advancedSettings">Advanced Settings</span>
         </button>
-        <span class="footer-hint" title="Phím tắt gửi trang hiện tại vào AI">Alt+Shift+A</span>
+        <span class="footer-hint" data-i18n-title="popup.shortcutTitle" title="Shortcut to send current page to AI">Alt+Shift+A</span>
       </footer>
     </main>
 
+    <script src="../shared/i18n-ui.js"></script>
     <script src="popup.js" defer></script>
   </body>
 </html>

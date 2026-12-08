@@ -1,8 +1,9 @@
 /**
- * Virtual "swarm" tool server. Coordinates up to 12 concurrent Gemini Enterprise
- * worker tabs on business.gemini.google with a shared message board persisted in
- * storage.local['mcp_ge_swarm_v1'] and user-configurable concurrency limit in
- * storage.local['mcp_swarm_max_workers'] (default 8, clamped 1..12).
+ * Virtual "swarm" tool server. Coordinates up to 12 concurrent Gemini worker tabs
+ * across business.gemini.google ("business") and gemini.google.com ("gemini") with
+ * a shared message board persisted in storage.local['mcp_ge_swarm_v1'] and
+ * user-configurable concurrency limit in storage.local['mcp_swarm_max_workers']
+ * (default 8, clamped 1..12).
  */
 import { createLogger } from '@extension/shared/lib/logger';
 
@@ -10,12 +11,42 @@ const logger = createLogger('SwarmTools');
 
 const api: any = (globalThis as any).browser ?? (globalThis as any).chrome;
 
+export type SwarmWorkerSite = 'business' | 'gemini';
+
 export const SWARM_STORAGE_KEY = 'mcp_ge_swarm_v1';
 export const SWARM_MAX_WORKERS_STORAGE_KEY = 'mcp_swarm_max_workers';
 export const MAX_CONCURRENT_SWARM_WORKERS = 12;
 export const DEFAULT_SWARM_MAX_WORKERS = 8;
 const MAX_BOARD_MESSAGES = 250;
-const SWARM_WORKER_URL = 'https://business.gemini.google';
+const SWARM_WORKER_URLS: Record<SwarmWorkerSite, string> = {
+  business: 'https://business.gemini.google',
+  gemini: 'https://gemini.google.com/app',
+};
+
+function parseSwarmWorkerSite(raw: unknown): SwarmWorkerSite | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === 'business' || normalized === 'gemini') return normalized;
+  return undefined;
+}
+
+export function detectSwarmSiteFromUrl(url?: string): SwarmWorkerSite {
+  if (typeof url === 'string' && url.trim()) {
+    try {
+      const hostname = new URL(url).hostname.toLowerCase();
+      if (hostname === 'gemini.google.com') {
+        return 'gemini';
+      }
+    } catch {
+      // Fall back to business on malformed or non-HTTP URLs
+    }
+  }
+  return 'business';
+}
+
+export function resolveSwarmWorkerUrl(site: SwarmWorkerSite): string {
+  return SWARM_WORKER_URLS[site];
+}
 
 export interface SwarmMessageSender {
   tab?: {
@@ -55,6 +86,7 @@ export interface SwarmWorker {
   name: string;
   role: string;
   brief: string;
+  site?: SwarmWorkerSite;
   model?: string;
   worktreePath?: string;
   tabId: number | null;
@@ -94,6 +126,7 @@ interface PendingAssignment {
   workerName: string;
   role: string;
   brief: string;
+  site: SwarmWorkerSite;
   model?: string;
   worktreePath?: string;
   createdAt: number;
@@ -167,7 +200,7 @@ const noArgs = { type: 'object', properties: {}, additionalProperties: false } a
 const SWARM_TOOLS: SwarmTool[] = [
   defineTool(
     'swarm_spawn_workers',
-    'Spawn 1 to 12 concurrent Gemini Enterprise worker tabs on business.gemini.google (subject to user max worker limit, default 8, hard cap 12) and assign each worker its role, brief, optional model, and optional git worktreePath. Supports opening tabs in a dedicated background window (`dedicatedWindow`) and creating isolated git worktrees via the connected Hub (`autoWorktree`).',
+    'Spawn 1 to 12 concurrent Gemini worker tabs on business.gemini.google ("business") or gemini.google.com ("gemini") (subject to user max worker limit, default 8, hard cap 12) and assign each worker its role, brief, optional site, optional model, and optional git worktreePath. Defaults targetSite to the caller tab site ("gemini" when invoked from gemini.google.com, otherwise "business"). Supports opening tabs in a dedicated background window (`dedicatedWindow`) and creating isolated git worktrees via the connected Hub (`autoWorktree`).',
     {
       type: 'object',
       properties: {
@@ -182,12 +215,24 @@ const SWARM_TOOLS: SwarmTool[] = [
               name: { type: 'string', description: 'Unique worker identifier (e.g. "backend-api", "ui-tests").' },
               role: { type: 'string', description: 'Worker role or specialty.' },
               brief: { type: 'string', description: 'Self-contained task instructions for the worker.' },
-              model: { type: 'string', description: 'Optional Gemini Enterprise model label to select.' },
+              site: {
+                type: 'string',
+                enum: ['business', 'gemini'],
+                description:
+                  'Optional target Gemini site for this worker ("business" for business.gemini.google, "gemini" for gemini.google.com/app). Overrides targetSite and caller tab site.',
+              },
+              model: { type: 'string', description: 'Optional Gemini model label to select.' },
               worktreePath: { type: 'string', description: 'Optional git worktree path owned by this worker.' },
             },
             required: ['name', 'role', 'brief'],
             additionalProperties: false,
           },
+        },
+        targetSite: {
+          type: 'string',
+          enum: ['business', 'gemini'],
+          description:
+            'Optional default Gemini site for spawned workers ("business" for business.gemini.google, "gemini" for gemini.google.com/app). Defaults to "gemini" when called from gemini.google.com, otherwise "business".',
         },
         dedicatedWindow: {
           type: 'boolean',
@@ -331,10 +376,12 @@ function normalizeStore(raw: unknown): SwarmStoreData {
       if (!name) continue;
       const validStatuses: SwarmWorkerStatus[] = ['spawning', 'working', 'waiting', 'done', 'error', 'closed'];
       const status = validStatuses.includes(w.status as SwarmWorkerStatus) ? (w.status as SwarmWorkerStatus) : 'closed';
+      const site = parseSwarmWorkerSite(w.site);
       workers[name] = {
         name,
         role: typeof w.role === 'string' ? w.role : 'worker',
         brief: typeof w.brief === 'string' ? w.brief : '',
+        ...(site ? { site } : {}),
         ...(typeof w.model === 'string' && w.model.trim() ? { model: w.model.trim() } : {}),
         ...(typeof w.worktreePath === 'string' && w.worktreePath.trim() ? { worktreePath: w.worktreePath.trim() } : {}),
         tabId: typeof w.tabId === 'number' && Number.isFinite(w.tabId) ? w.tabId : null,
@@ -562,6 +609,7 @@ interface SpawnInputWorker {
   name: string;
   role: string;
   brief: string;
+  site: SwarmWorkerSite;
   model?: string;
   worktreePath?: string;
 }
@@ -601,11 +649,20 @@ async function tryGroupSwarmTabs(tabIds: number[]): Promise<void> {
   }
 }
 
-async function spawnWorkers(args: Record<string, unknown>) {
+async function spawnWorkers(args: Record<string, unknown>, callerTabUrl?: string) {
   const rawWorkers = args.workers;
   if (!Array.isArray(rawWorkers) || rawWorkers.length === 0) {
     return textResult({ ok: false, error: 'workers must be a non-empty array of worker specs.' }, true);
   }
+
+  let batchTargetSite: SwarmWorkerSite | undefined;
+  if (args.targetSite !== undefined && args.targetSite !== null && args.targetSite !== '') {
+    batchTargetSite = parseSwarmWorkerSite(args.targetSite);
+    if (!batchTargetSite) {
+      return textResult({ ok: false, error: 'targetSite must be "business" or "gemini".' }, true);
+    }
+  }
+  const defaultSite: SwarmWorkerSite = batchTargetSite ?? detectSwarmSiteFromUrl(callerTabUrl);
 
   const dedicatedWindow = Boolean(args.dedicatedWindow);
   const autoWorktree = Boolean(args.autoWorktree);
@@ -623,6 +680,14 @@ async function spawnWorkers(args: Record<string, unknown>) {
     const name = sanitizeWorkerName(obj.name);
     const role = typeof obj.role === 'string' ? obj.role.trim().slice(0, 120) : '';
     const brief = typeof obj.brief === 'string' ? obj.brief.trim() : '';
+    let workerSite: SwarmWorkerSite | undefined;
+    if (obj.site !== undefined && obj.site !== null && obj.site !== '') {
+      workerSite = parseSwarmWorkerSite(obj.site);
+      if (!workerSite) {
+        return textResult({ ok: false, error: `workers[${i}].site must be "business" or "gemini".` }, true);
+      }
+    }
+    const site: SwarmWorkerSite = workerSite ?? defaultSite;
     const model = typeof obj.model === 'string' && obj.model.trim() ? obj.model.trim().slice(0, 120) : undefined;
     const worktreePath =
       typeof obj.worktreePath === 'string' && obj.worktreePath.trim() ? obj.worktreePath.trim().slice(0, 400) : undefined;
@@ -634,7 +699,7 @@ async function spawnWorkers(args: Record<string, unknown>) {
       return textResult({ ok: false, error: `Duplicate worker name "${name}" in request.` }, true);
     }
     seenNames.add(name);
-    parsed.push({ name, role, brief, model, worktreePath });
+    parsed.push({ name, role, brief, site, model, worktreePath });
   }
 
   const maxWorkers = await getConfiguredMaxSwarmWorkers();
@@ -720,6 +785,7 @@ async function spawnWorkers(args: Record<string, unknown>) {
     const spawned: Array<{
       name: string;
       tabId: number;
+      site: SwarmWorkerSite;
       status: 'spawning';
       worktreePath?: string;
       worktreeNote?: string;
@@ -737,7 +803,7 @@ async function spawnWorkers(args: Record<string, unknown>) {
         if (typeof api?.windows?.create === 'function') {
           try {
             const win = await api.windows.create({
-              url: SWARM_WORKER_URL,
+              url: resolveSwarmWorkerUrl(parsed[0].site),
               focused: false,
               type: 'normal',
             });
@@ -765,7 +831,7 @@ async function spawnWorkers(args: Record<string, unknown>) {
           firstWindowTab = null;
         } else {
           const createProps: Record<string, unknown> = {
-            url: SWARM_WORKER_URL,
+            url: resolveSwarmWorkerUrl(req.site),
             active: false,
             ...(targetWindowId !== null ? { windowId: targetWindowId } : {}),
           };
@@ -784,6 +850,7 @@ async function spawnWorkers(args: Record<string, unknown>) {
           name: req.name,
           role: req.role,
           brief: req.brief,
+          site: req.site,
           ...(req.model ? { model: req.model } : {}),
           ...(req.worktreePath ? { worktreePath: req.worktreePath } : {}),
           tabId,
@@ -797,6 +864,7 @@ async function spawnWorkers(args: Record<string, unknown>) {
           workerName: req.name,
           role: req.role,
           brief: req.brief,
+          site: req.site,
           model: req.model,
           worktreePath: req.worktreePath,
           createdAt: now,
@@ -806,12 +874,13 @@ async function spawnWorkers(args: Record<string, unknown>) {
           data,
           'coordinator',
           req.name,
-          `[spawn] role=${req.role}${req.model ? ` model=${req.model}` : ''}${req.worktreePath ? ` worktree=${req.worktreePath}` : ''}\n${req.brief}`,
+          `[spawn] role=${req.role} site=${req.site}${req.model ? ` model=${req.model}` : ''}${req.worktreePath ? ` worktree=${req.worktreePath}` : ''}\n${req.brief}`,
         );
 
         spawned.push({
           name: req.name,
           tabId,
+          site: req.site,
           status: 'spawning',
           ...(req.worktreePath ? { worktreePath: req.worktreePath } : {}),
           ...(worktreeNotes[req.name] ? { worktreeNote: worktreeNotes[req.name] } : {}),
@@ -1162,12 +1231,12 @@ export async function closeSwarmWorkerByName(
 export async function executeSwarmTool(
   toolName: string,
   args: Record<string, unknown>,
-  _sender: SwarmMessageSender,
+  sender: SwarmMessageSender,
 ) {
   try {
     switch (toolName) {
       case 'swarm_spawn_workers':
-        return await spawnWorkers(args);
+        return await spawnWorkers(args, sender?.tab?.url ?? sender?.url);
       case 'swarm_wait':
         return await waitForSwarmEvents(args);
       case 'swarm_status':
@@ -1197,13 +1266,14 @@ export async function executeSwarmTool(
   }
 }
 
-/** Called when a content script on business.gemini.google activates and asks if it is a spawned worker. */
+/** Called when a content script on business.gemini.google or gemini.google.com activates and asks if it is a spawned worker. */
 export async function handleSwarmWorkerReady(sender: SwarmMessageSender): Promise<
   | {
       assigned: true;
       workerName: string;
       role: string;
       brief: string;
+      site?: SwarmWorkerSite;
       model?: string;
       worktreePath?: string;
     }
@@ -1238,6 +1308,7 @@ export async function handleSwarmWorkerReady(sender: SwarmMessageSender): Promis
       workerName: worker.name,
       role: worker.role,
       brief: worker.brief,
+      ...(worker.site ? { site: worker.site } : {}),
       ...(worker.model ? { model: worker.model } : {}),
       ...(worker.worktreePath ? { worktreePath: worker.worktreePath } : {}),
     };

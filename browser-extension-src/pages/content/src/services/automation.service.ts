@@ -28,6 +28,7 @@ import { eventBus } from '../events/event-bus';
 import {
   abruptlyEndedStreams,
   completedStreams,
+  hasCleanlyClosedMarkup,
   streamingLastUpdated,
   streamingObservers,
 } from '../render_prescript/src/observer/streamObserver';
@@ -133,6 +134,59 @@ export interface ToolExecutionCompleteDetail {
   manual?: boolean;
 }
 
+export type AutomationProfileValue = 'hyper' | 'turbo' | 'balanced' | 'careful';
+
+const normalizeAutomationProfile = (raw: unknown): AutomationProfileValue => {
+  if (raw === 'hyper' || raw === 'turbo' || raw === 'balanced' || raw === 'careful') {
+    return raw;
+  }
+  return 'hyper';
+};
+
+export const computeCoalescedBaseDelayMs = (
+  autoSubmitDelaySec: unknown,
+  automationProfile: unknown,
+): number => {
+  const delay =
+    typeof autoSubmitDelaySec === 'number' && Number.isFinite(autoSubmitDelaySec) && autoSubmitDelaySec > 0
+      ? autoSubmitDelaySec
+      : 0;
+  const profile = normalizeAutomationProfile(automationProfile);
+  if (delay <= 0) {
+    return profile === 'hyper' ? 100 : 250;
+  }
+  return Math.round(delay * 1000) + 250;
+};
+
+export const computeRescheduleCheckDelayMs = (
+  autoSubmitDelaySec: unknown,
+  automationProfile: unknown,
+): number => {
+  const delay =
+    typeof autoSubmitDelaySec === 'number' && Number.isFinite(autoSubmitDelaySec) && autoSubmitDelaySec > 0
+      ? autoSubmitDelaySec
+      : 0;
+  const profile = normalizeAutomationProfile(automationProfile);
+  return delay <= 0 && profile === 'hyper' ? 60 : 150;
+};
+
+export const computeAutoSubmitSettleDelayMs = (
+  autoSubmitDelaySec: unknown,
+  automationProfile: unknown,
+): number => {
+  const delay =
+    typeof autoSubmitDelaySec === 'number' && Number.isFinite(autoSubmitDelaySec) && autoSubmitDelaySec > 0
+      ? autoSubmitDelaySec
+      : 0;
+  const profile = normalizeAutomationProfile(automationProfile);
+  if (delay <= 0) {
+    if (profile === 'hyper') return 50;
+    if (profile === 'turbo') return 120;
+    return 350;
+  }
+  return 350;
+};
+
 export interface AutomationState {
   autoInsert: boolean;
   autoSubmit: boolean;
@@ -141,7 +195,7 @@ export interface AutomationState {
   autoSubmitDelay: number;
   autoExecuteDelay: number;
   autoDiscovery: boolean; // Auto-run discovery meta-tools (get_tool_schema/tool_lookup) even when autoExecute is off
-  automationProfile?: 'turbo' | 'balanced' | 'careful';
+  automationProfile?: AutomationProfileValue;
 }
 
 /**
@@ -874,7 +928,11 @@ export class AutomationService {
             ? await storeRefs.getCurrentAdapterState()
             : null;
           if (!this.checkAndHandleComposerChange(adapterState?.plugin)) {
-            this.scheduleCoalescedSubmit(detail, automationState.autoSubmitDelay);
+            this.scheduleCoalescedSubmit(
+              detail,
+              automationState.autoSubmitDelay,
+              automationState.automationProfile,
+            );
           }
         }
       } else {
@@ -920,7 +978,7 @@ export class AutomationService {
         autoSubmitDelay: preferences.autoSubmitDelay || 0,
         autoExecuteDelay: preferences.autoExecuteDelay || 0,
         autoDiscovery: preferences.autoDiscovery !== false, // Default true when unset
-        automationProfile: preferences.automationProfile || 'turbo',
+        automationProfile: normalizeAutomationProfile((preferences as any)?.automationProfile),
       };
     } catch (error) {
       logger.error('[AutomationService] Error getting automation state:', error);
@@ -1551,14 +1609,24 @@ export class AutomationService {
     };
   }
 
-  private rescheduleCoalescedCheck(detail: ToolExecutionCompleteDetail, generation: number): void {
+  private rescheduleCoalescedCheck(
+    detail: ToolExecutionCompleteDetail,
+    generation: number,
+    autoSubmitDelay?: number,
+    automationProfile?: AutomationProfileValue,
+  ): void {
     if (generation !== this.submitBatchGeneration) return;
     if (this.pendingSubmitTimer !== null) {
       window.clearTimeout(this.pendingSubmitTimer);
     }
+    const windowState = typeof window !== 'undefined' ? (window as any).__mcpAutomationState : undefined;
+    const delayMs = computeRescheduleCheckDelayMs(
+      autoSubmitDelay ?? windowState?.autoSubmitDelay,
+      automationProfile ?? windowState?.automationProfile,
+    );
     this.pendingSubmitTimer = window.setTimeout(() => {
       void this.runCoalescedSubmitCheck(detail, generation);
-    }, 150);
+    }, delayMs);
   }
 
   private async runCoalescedSubmitCheck(detail: ToolExecutionCompleteDetail, generation: number): Promise<void> {
@@ -1594,7 +1662,12 @@ export class AutomationService {
     const deferredTooLong = this.isSubmitDeferredTooLong();
 
     if (busyState.activeToolWork || (busyState.busy && !deferredTooLong)) {
-      this.rescheduleCoalescedCheck(detail, generation);
+      this.rescheduleCoalescedCheck(
+        detail,
+        generation,
+        currentPreferences.autoSubmitDelay,
+        currentPreferences.automationProfile,
+      );
       return;
     }
 
@@ -1602,7 +1675,11 @@ export class AutomationService {
     void this.handleAutoSubmit(detail, batchDetails, generation, deferredTooLong);
   }
 
-  private scheduleCoalescedSubmit(detail: ToolExecutionCompleteDetail, autoSubmitDelay: number): void {
+  private scheduleCoalescedSubmit(
+    detail: ToolExecutionCompleteDetail,
+    autoSubmitDelay: number,
+    automationProfile?: AutomationProfileValue,
+  ): void {
     const generation = ++this.submitBatchGeneration;
     if (this.pendingSubmitTimer !== null) {
       window.clearTimeout(this.pendingSubmitTimer);
@@ -1624,7 +1701,11 @@ export class AutomationService {
     const resultCardId = this.findCardIdForCall(detail.callId);
     if (resultCardId) this.submitBatchCardIds.add(resultCardId);
 
-    const baseDelay = (autoSubmitDelay || 0) <= 0 ? 250 : Math.round(autoSubmitDelay * 1000) + 250;
+    const windowState = typeof window !== 'undefined' ? (window as any).__mcpAutomationState : undefined;
+    const baseDelay = computeCoalescedBaseDelayMs(
+      autoSubmitDelay,
+      automationProfile ?? windowState?.automationProfile,
+    );
     this.pendingSubmitTimer = window.setTimeout(() => {
       void this.runCoalescedSubmitCheck(detail, generation);
     }, baseDelay);
@@ -1715,9 +1796,15 @@ export class AutomationService {
     return null;
   }
 
-  /** True while the source still carries unclosed function-call markup (XML or JSON stream). */
+  /** True while the source still carries unclosed function-call markup (XML, JSONL, or compact JSON stream). */
   private isStreamMarkupIncomplete(source: HTMLElement): boolean {
-    const text = source.textContent ?? '';
+    const domText = source.textContent ?? '';
+    const parent = source.parentElement;
+    const ucsCode =
+      parent?.tagName === 'UCS-CODE-BLOCK'
+        ? (parent as HTMLElement & { code?: unknown }).code
+        : undefined;
+    const text = typeof ucsCode === 'string' && ucsCode.length > domText.length ? ucsCode : domText;
     if (!text) return false;
     const openFunctionCalls = text.includes('<function_calls>') && !text.includes('</function_calls>');
     const openInvoke = text.includes('<invoke') && !text.includes('</invoke>');
@@ -1725,7 +1812,15 @@ export class AutomationService {
     const parameterCloses = (text.match(/<\/parameter>/g) || []).length;
     const jsonStarts = (text.match(/function_call_start/g) || []).length;
     const jsonEnds = (text.match(/function_call_end/g) || []).length;
-    return openFunctionCalls || openInvoke || parameterOpens > parameterCloses || jsonStarts > jsonEnds;
+    const hasCompactCalls = /"(?:tool|call)"\s*:/.test(text);
+    const incompleteCompact = hasCompactCalls && !hasCleanlyClosedMarkup(text);
+    return (
+      openFunctionCalls ||
+      openInvoke ||
+      parameterOpens > parameterCloses ||
+      jsonStarts > jsonEnds ||
+      incompleteCompact
+    );
   }
 
   private hasCurrentLoadingBlocks(): boolean {
@@ -1767,9 +1862,15 @@ export class AutomationService {
       return false;
     }
 
-    // The coalesced scheduler already waited 250ms (+ autoSubmitDelay if > 0) before calling this stage.
-    const settleDelayMs = (currentPreferences?.autoSubmitDelay || 0) <= 0 ? 120 : 350;
-    logger.debug('[AutomationService] Handling auto submit', { settleDelayMs });
+    // Coalesced scheduler waited baseDelay before calling this stage; apply profile-aware settle delay.
+    const settleDelayMs = computeAutoSubmitSettleDelayMs(
+      currentPreferences?.autoSubmitDelay,
+      (currentPreferences as any)?.automationProfile,
+    );
+    logger.debug('[AutomationService] Handling auto submit', {
+      settleDelayMs,
+      automationProfile: currentPreferences?.automationProfile,
+    });
 
     try {
       // Get current adapter from the adapter hook
@@ -1833,7 +1934,12 @@ export class AutomationService {
       const busyAfterSettle = this.getSubmitBatchBusyReasons(activePlugin);
       if (busyAfterSettle.activeToolWork || (!deferredTooLong && !this.isSubmitDeferredTooLong() && busyAfterSettle.busy)) {
         logger.debug('[AutomationService] Auto submit deferred after settle delay: batch busy', busyAfterSettle);
-        this.rescheduleCoalescedCheck(detail, generation);
+        this.rescheduleCoalescedCheck(
+          detail,
+          generation,
+          prefsBeforeClick.autoSubmitDelay,
+          prefsBeforeClick.automationProfile,
+        );
         return false;
       }
 
@@ -1921,7 +2027,12 @@ export class AutomationService {
         }
         if (preemptedByActiveWork || (preemptedByBusyWork && !this.isSubmitDeferredTooLong())) {
           logger.debug('[AutomationService] Auto submit preempted before flush by active work; rescheduling');
-          this.rescheduleCoalescedCheck(detail, generation);
+          this.rescheduleCoalescedCheck(
+            detail,
+            generation,
+            prefsBeforeClick.autoSubmitDelay,
+            prefsBeforeClick.automationProfile,
+          );
           return false;
         }
         if (busy) {

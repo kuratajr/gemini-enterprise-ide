@@ -1,10 +1,11 @@
 <!doctype html>
-<html lang="vi">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Supper Assistant GE · Powertools Dashboard</title>
     <link rel="stylesheet" href="dashboard.css" />
+    <script src="../shared/i18n-ui.js"></script>
     <script src="dashboard.js" defer></script>
   </head>
   <body>
@@ -35,24 +36,37 @@
             <div class="brand-row">
               <h1 class="brand-title">Supper Assistant GE</h1>
               <span class="brand-tag">Powertools Dashboard</span>
-              <span id="ext-version-badge" class="version-pill">v0.7.0</span>
+              <span id="ext-version-badge" class="version-pill version-pill-ext">v0.8.0</span>
+              <span id="hub-version-badge" class="version-pill version-pill-hub is-offline">Hub --</span>
             </div>
-            <p class="brand-subtitle">Giám sát hiệu năng theo tài khoản, MCP Speed &amp; AI Cursor, VS Code MCP Hub &amp; Unified Hybrid Swarm</p>
+            <p class="brand-subtitle" data-i18n="dash.subtitle">Per-account telemetry, Hyper MCP Speed, Pro Chat Layout, AI Cursor, VS Code MCP Hub &amp; Unified Hybrid Swarm</p>
           </div>
         </div>
 
         <div class="topbar-actions">
-          <div id="account-switcher" class="account-switcher" title="Số liệu tách riêng hoàn toàn theo từng tài khoản, không cộng dồn">
+          <div
+            id="lang-switcher"
+            class="lang-switcher"
+            role="group"
+            data-i18n-aria-label="topbar.langAria"
+            data-i18n-title="topbar.langTooltip"
+            aria-label="UI language"
+            title="Switch UI language (English / Tiếng Việt) — synced live with Sidebar &amp; Popup"
+          >
+            <button type="button" class="lang-btn" data-lang="en" aria-pressed="false">EN</button>
+            <button type="button" class="lang-btn" data-lang="vi" aria-pressed="false">VI</button>
+          </div>
+          <div id="account-switcher" class="account-switcher" data-i18n-title="topbar.accountTooltip" title="Metrics are strictly isolated per account and never merged across accounts">
             <svg class="account-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2" />
               <circle cx="12" cy="7" r="4" />
             </svg>
-            <span id="account-badge" class="account-badge">Account hiện tại</span>
-            <select id="account-selector" class="account-select" aria-label="Chọn tài khoản hiển thị"></select>
+            <span id="account-badge" class="account-badge" data-i18n="topbar.accountCurrent">Current account</span>
+            <select id="account-selector" class="account-select" data-i18n-aria-label="topbar.accountSelectAria" aria-label="Select account to view"></select>
           </div>
           <div id="global-hub-pill" class="status-pill status-neutral" role="status" aria-live="polite">
             <span class="status-dot" aria-hidden="true"></span>
-            <span id="global-hub-text">Hub: Đang kiểm tra…</span>
+            <span id="global-hub-text" data-i18n="topbar.hubChecking">Hub: Checking…</span>
           </div>
           <div id="global-swarm-pill" class="status-pill status-neutral">
             <span class="status-dot" aria-hidden="true"></span>
@@ -63,25 +77,25 @@
               <path d="M21 12a9 9 0 1 1-2.64-6.36" />
               <path d="M21 3v6h-6" />
             </svg>
-            <span>Làm mới</span>
+            <span data-i18n="topbar.refresh">Refresh</span>
           </button>
         </div>
       </header>
 
-      <nav class="tab-nav glass-panel" role="tablist" aria-label="Điều hướng Powertools Dashboard">
+      <nav class="tab-nav glass-panel" role="tablist" data-i18n-aria-label="nav.aria" aria-label="Powertools Dashboard navigation">
         <button id="tab-btn-overview" type="button" class="tab-btn is-active" role="tab" aria-selected="true" aria-controls="panel-overview" data-tab="overview">
-          <span>Tổng quan</span>
+          <span data-i18n="tab.overview">Overview</span>
         </button>
         <button id="tab-btn-logs" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-logs" data-tab="logs">
-          <span>Nhật ký Request &amp; Tool</span>
+          <span data-i18n="tab.logs">Request &amp; Tool Logs</span>
           <span id="tab-badge-logs" class="tab-badge">0</span>
         </button>
         <button id="tab-btn-servers" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-servers" data-tab="servers">
-          <span>MCP Servers &amp; Connectors</span>
+          <span data-i18n="tab.servers">MCP Servers &amp; Connectors</span>
           <span id="tab-badge-servers" class="tab-badge">--</span>
         </button>
         <button id="tab-btn-swarm" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-swarm" data-tab="swarm">
-          <span>Swarm Console</span>
+          <span data-i18n="tab.swarm">Swarm Console</span>
           <span id="tab-badge-swarm" class="tab-badge">0</span>
         </button>
       </nav>
@@ -95,72 +109,85 @@
               <path d="M12 16v-4" />
               <path d="M12 8h.01" />
             </svg>
-            <span>Đo cục bộ tách riêng theo từng tài khoản đang chọn — không cộng dồn giữa các account (Google không cung cấp API quota chính thức cho business.gemini.google).</span>
+            <span data-i18n="overview.notice">Locally measured and strictly isolated per selected account — never aggregated across accounts (works on both gemini.google.com and business.gemini.google; Google does not expose an official quota API).</span>
           </div>
 
           <div class="kpi-grid">
             <article class="kpi-card glass-panel kpi-gold">
-              <span class="kpi-label">Lượt dùng (7 ngày)</span>
+              <span class="kpi-label" data-i18n="kpi.turns7d">Turns (7 days)</span>
               <strong id="kpi-turns-7d" class="kpi-value">0</strong>
-              <span id="kpi-turns-sub" class="kpi-sub">Hôm nay: 0 · Tổng lưu: 0</span>
+              <span id="kpi-turns-sub" class="kpi-sub">5h: 0 · Today: 0 · Stored: 0</span>
             </article>
             <article class="kpi-card glass-panel kpi-emerald">
-              <span class="kpi-label">Tổng token ước lượng</span>
+              <span class="kpi-label" data-i18n="kpi.tokensTotal">Estimated Total Tokens</span>
               <strong id="kpi-tokens-total" class="kpi-value">0</strong>
               <span id="kpi-tokens-sub" class="kpi-sub">In: 0 · Out: 0</span>
             </article>
             <article class="kpi-card glass-panel kpi-sky">
-              <span class="kpi-label">Tốc độ trung bình</span>
+              <span class="kpi-label" data-i18n="kpi.speedAvg">Average Speed</span>
               <strong id="kpi-speed-avg" class="kpi-value">--</strong>
-              <span id="kpi-ttft-sub" class="kpi-sub">TTFT TB: --</span>
+              <span id="kpi-ttft-sub" class="kpi-sub">Avg TTFT: --</span>
             </article>
             <article class="kpi-card glass-panel kpi-amber">
-              <span class="kpi-label">Tỷ lệ thành công Tool</span>
+              <span class="kpi-label" data-i18n="kpi.toolRate">Tool Success Rate</span>
               <strong id="kpi-tool-rate" class="kpi-value">--</strong>
-              <span id="kpi-tool-sub" class="kpi-sub">0 lượt gọi · 0 lỗi</span>
+              <span id="kpi-tool-sub" class="kpi-sub">0 / 0 · 0</span>
             </article>
           </div>
 
           <article class="glass-panel section-card speed-cursor-card" aria-labelledby="speed-cursor-heading">
             <div class="section-header">
               <div>
-                <h2 id="speed-cursor-heading" class="section-title">MCP Speed Telemetry &amp; AI Cursor Controls</h2>
-                <p class="section-subtitle">Tinh chỉnh tốc độ tự động hóa MCP, con trỏ AI trực quan, Trusted CDP Input và giới hạn tab Swarm đồng thời</p>
+                <h2 id="speed-cursor-heading" class="section-title" data-i18n="controls.title">Hyper MCP Speed, Pro Chat Layout &amp; AI Cursor Controls</h2>
+                <p class="section-subtitle" data-i18n="controls.subtitle">Tune MCP automation speed, Pro Chat Layout width, Visual AI Cursor, Trusted CDP Input, and max concurrent Swarm tabs</p>
               </div>
               <div id="speed-latency-pill" class="status-pill status-neutral" role="status" aria-live="polite">
                 <span class="status-dot" aria-hidden="true"></span>
-                <span id="speed-latency-text">Độ trễ TB: --</span>
+                <span id="speed-latency-text" data-i18n="controls.latencyChecking">Avg latency: --</span>
               </div>
             </div>
 
             <div class="speed-controls-grid">
-              <div class="control-tile">
+              <div class="control-tile control-tile-wide">
                 <div class="control-tile-head">
-                  <span class="control-tile-label">Automation Speed</span>
-                  <span id="speed-profile-hint" class="control-tile-hint">Turbo · 0s delay</span>
+                  <span class="control-tile-label" data-i18n="controls.speedLabel">Automation Speed</span>
+                  <span id="speed-profile-hint" class="control-tile-hint">Hyper · &lt;200ms (0s)</span>
                 </div>
-                <div class="seg-btn-group" role="group" aria-label="Automation Speed">
-                  <button type="button" class="seg-btn is-active" data-speed-profile="turbo" aria-pressed="true">Turbo</button>
-                  <button type="button" class="seg-btn" data-speed-profile="balanced" aria-pressed="false">Balanced</button>
-                  <button type="button" class="seg-btn" data-speed-profile="careful" aria-pressed="false">Careful</button>
+                <div class="seg-btn-group" role="group" data-i18n-aria-label="controls.speedAria" aria-label="Automation Speed">
+                  <button type="button" class="seg-btn seg-btn-hyper is-active" data-speed-profile="hyper" aria-pressed="true" data-i18n="controls.speedHyper">Hyper</button>
+                  <button type="button" class="seg-btn" data-speed-profile="turbo" aria-pressed="false" data-i18n="controls.speedTurbo">Turbo</button>
+                  <button type="button" class="seg-btn" data-speed-profile="balanced" aria-pressed="false" data-i18n="controls.speedBalanced">Balanced</button>
+                  <button type="button" class="seg-btn" data-speed-profile="careful" aria-pressed="false" data-i18n="controls.speedCareful">Careful</button>
                 </div>
               </div>
 
-              <div class="control-tile">
+              <div class="control-tile control-tile-wide">
                 <div class="control-tile-head">
-                  <span class="control-tile-label">AI Visual Cursor</span>
+                  <span class="control-tile-label" data-i18n="controls.layoutLabel">Pro Chat Layout</span>
+                  <span id="chat-layout-hint" class="control-tile-hint">Pro Wide · 1120px</span>
+                </div>
+                <div class="seg-btn-group" role="group" data-i18n-aria-label="controls.layoutAria" aria-label="Pro Chat Layout">
+                  <button type="button" class="seg-btn is-active" data-chat-layout="pro-wide" aria-pressed="true" data-i18n="controls.layoutProWide">Pro Wide</button>
+                  <button type="button" class="seg-btn" data-chat-layout="ultra-wide" aria-pressed="false" data-i18n="controls.layoutUltraWide">Ultra Wide</button>
+                  <button type="button" class="seg-btn" data-chat-layout="native" aria-pressed="false" data-i18n="controls.layoutNative">Native</button>
+                </div>
+              </div>
+
+              <div class="control-tile control-tile-third">
+                <div class="control-tile-head">
+                  <span class="control-tile-label" data-i18n="controls.cursorLabel">AI Visual Cursor</span>
                   <span id="ai-cursor-hint" class="control-tile-hint">Fast · 130ms glide</span>
                 </div>
-                <div class="seg-btn-group" role="group" aria-label="AI Visual Cursor">
-                  <button type="button" class="seg-btn is-active" data-cursor-mode="fast" aria-pressed="true">Fast</button>
-                  <button type="button" class="seg-btn" data-cursor-mode="normal" aria-pressed="false">Normal</button>
-                  <button type="button" class="seg-btn" data-cursor-mode="off" aria-pressed="false">Off</button>
+                <div class="seg-btn-group" role="group" data-i18n-aria-label="controls.cursorAria" aria-label="AI Visual Cursor">
+                  <button type="button" class="seg-btn is-active" data-cursor-mode="fast" aria-pressed="true" data-i18n="controls.cursorFast">Fast</button>
+                  <button type="button" class="seg-btn" data-cursor-mode="normal" aria-pressed="false" data-i18n="controls.cursorNormal">Normal</button>
+                  <button type="button" class="seg-btn" data-cursor-mode="off" aria-pressed="false" data-i18n="controls.cursorOff">Off</button>
                 </div>
               </div>
 
-              <div id="cdp-control-tile" class="control-tile">
+              <div id="cdp-control-tile" class="control-tile control-tile-third">
                 <div class="control-tile-head">
-                  <span id="cdp-control-label" class="control-tile-label">Trusted CDP Input</span>
+                  <span id="cdp-control-label" class="control-tile-label" data-i18n="controls.cdpLabel">Trusted CDP Input</span>
                   <span id="cdp-input-badge" class="control-tile-hint">Chromium opt-in</span>
                 </div>
                 <div class="cdp-toggle-row">
@@ -174,43 +201,43 @@
                   >
                     <span class="dash-switch-thumb" aria-hidden="true"></span>
                   </button>
-                  <span id="cdp-input-status" class="cdp-status-text">Tắt · Dùng W3C DOM Events</span>
+                  <span id="cdp-input-status" class="cdp-status-text">Off · Using W3C DOM Events</span>
                 </div>
               </div>
 
-              <div class="control-tile">
+              <div class="control-tile control-tile-third">
                 <div class="control-tile-head">
-                  <span class="control-tile-label">Max Swarm Tabs</span>
-                  <span id="swarm-max-hint" class="control-tile-hint">4–12 GE tabs</span>
+                  <span class="control-tile-label" data-i18n="controls.swarmMaxLabel">Max Swarm Tabs</span>
+                  <span id="swarm-max-hint" class="control-tile-hint">4–12 tabs</span>
                 </div>
-                <select id="swarm-max-workers-select" class="field-select control-select" aria-label="Max Swarm Tabs">
-                  <option value="4">4 tabs</option>
-                  <option value="6">6 tabs</option>
-                  <option value="8" selected>8 tabs (Mặc định)</option>
-                  <option value="10">10 tabs</option>
-                  <option value="12">12 tabs (Tối đa)</option>
+                <select id="swarm-max-workers-select" class="field-select control-select" data-i18n-aria-label="controls.swarmMaxAria" aria-label="Max Swarm Tabs">
+                  <option value="4" data-i18n="controls.swarmMaxOpt4">4 tabs</option>
+                  <option value="6" data-i18n="controls.swarmMaxOpt6">6 tabs</option>
+                  <option value="8" selected data-i18n="controls.swarmMaxOpt8">8 tabs (Default)</option>
+                  <option value="10" data-i18n="controls.swarmMaxOpt10">10 tabs</option>
+                  <option value="12" data-i18n="controls.swarmMaxOpt12">12 tabs (Max)</option>
                 </select>
               </div>
             </div>
 
-            <div id="latency-breakdown-strip" class="latency-metrics-strip" aria-label="Chi tiết độ trễ MCP">
+            <div id="latency-breakdown-strip" class="latency-metrics-strip" data-i18n-aria-label="controls.latencyStripAria" aria-label="MCP latency breakdown">
               <span class="hub-env-pill">
-                <span class="hub-env-key">Exec TB</span>
+                <span class="hub-env-key" data-i18n="controls.latencyExec">Avg Exec</span>
                 <strong id="latency-exec-avg" class="hub-env-val">--</strong>
               </span>
               <span class="hub-env-pill">
-                <span class="hub-env-key">Insert TB</span>
+                <span class="hub-env-key" data-i18n="controls.latencyInsert">Avg Insert</span>
                 <strong id="latency-insert-avg" class="hub-env-val">--</strong>
               </span>
               <span class="hub-env-pill">
-                <span class="hub-env-key">Submit TB</span>
+                <span class="hub-env-key" data-i18n="controls.latencySubmit">Avg Submit</span>
                 <strong id="latency-submit-avg" class="hub-env-val">--</strong>
               </span>
               <span class="hub-env-pill">
-                <span class="hub-env-key">Mẫu đo</span>
+                <span class="hub-env-key" data-i18n="controls.latencySamples">Samples</span>
                 <strong id="latency-sample-count" class="hub-env-val">0</strong>
               </span>
-              <span id="latency-last-tool" class="muted-meta">Chưa có mẫu đo mcp_latency_metrics_v1</span>
+              <span id="latency-last-tool" class="muted-meta" data-i18n="controls.latencyEmpty">No samples in mcp_latency_metrics_v1 yet</span>
             </div>
           </article>
 
@@ -218,49 +245,49 @@
             <article class="glass-panel section-card">
               <div class="section-header">
                 <div>
-                  <h2 class="section-title">Heatmap hoạt động 12 tuần</h2>
-                  <p class="section-subtitle">84 ngày gần nhất theo múi giờ máy tính (bấm vào từng ngày để xem chi tiết)</p>
+                  <h2 class="section-title" data-i18n="heatmap.title">12-Week Activity Heatmap</h2>
+                  <p class="section-subtitle" data-i18n="heatmap.subtitle">Last 84 days in local timezone (click any day cell for details)</p>
                 </div>
-                <div class="heat-legend" aria-label="Thang mật độ hoạt động">
-                  <span>Ít</span>
+                <div class="heat-legend" data-i18n-aria-label="heatmap.legendAria" aria-label="Activity intensity scale">
+                  <span data-i18n="heatmap.less">Less</span>
                   <span class="heat-swatch heat-0"></span>
                   <span class="heat-swatch heat-1"></span>
                   <span class="heat-swatch heat-2"></span>
                   <span class="heat-swatch heat-3"></span>
                   <span class="heat-swatch heat-4"></span>
-                  <span>Nhiều</span>
+                  <span data-i18n="heatmap.more">More</span>
                 </div>
               </div>
               <div class="heatmap-wrapper">
                 <div id="heatmap-months" class="heatmap-months" aria-hidden="true"></div>
                 <div class="heatmap-body">
                   <div class="heatmap-weekdays" aria-hidden="true">
-                    <span>T2</span>
-                    <span>T4</span>
-                    <span>T6</span>
+                    <span data-i18n="heatmap.dayMon">Mon</span>
+                    <span data-i18n="heatmap.dayWed">Wed</span>
+                    <span data-i18n="heatmap.dayFri">Fri</span>
                   </div>
-                  <div id="heatmap-grid" class="heatmap-grid" role="grid" aria-label="Biểu đồ nhiệt hoạt động 84 ngày"></div>
+                  <div id="heatmap-grid" class="heatmap-grid" role="grid" data-i18n-aria-label="heatmap.gridAria" aria-label="84-day activity heatmap"></div>
                 </div>
               </div>
-              <div id="heatmap-detail" class="heatmap-detail">Chưa có ngày nào được chọn. Di chuột hoặc bấm vào ô ngày để xem chi tiết.</div>
+              <div id="heatmap-detail" class="heatmap-detail" data-i18n="heatmap.detailNone">No day selected. Hover or click a day cell for details.</div>
             </article>
 
             <article class="glass-panel section-card">
               <div class="section-header">
                 <div>
-                  <h2 class="section-title">Phân bổ theo Model</h2>
-                  <p class="section-subtitle">Tỷ trọng số lượt phản hồi và ước lượng token từng model</p>
+                  <h2 class="section-title" data-i18n="dist.title">Model Distribution</h2>
+                  <p class="section-subtitle" data-i18n="dist.subtitle">Turn share and estimated tokens per model</p>
                 </div>
               </div>
               <div class="distribution-layout">
                 <div class="donut-box">
-                  <svg id="model-donut-svg" class="donut-svg" viewBox="0 0 160 160" role="img" aria-label="Biểu đồ tròn phân bổ model">
+                  <svg id="model-donut-svg" class="donut-svg" viewBox="0 0 160 160" role="img" data-i18n-aria-label="dist.donutAria" aria-label="Model distribution donut chart">
                     <circle class="donut-track" cx="80" cy="80" r="58" fill="none" stroke-width="18"></circle>
                     <g id="model-donut-segments"></g>
                   </svg>
                   <div class="donut-center">
                     <strong id="donut-total-turns" class="donut-center-value">0</strong>
-                    <span class="donut-center-label">lượt</span>
+                    <span class="donut-center-label" data-i18n="dist.turns">turns</span>
                   </div>
                 </div>
                 <div id="model-distribution-list" class="distribution-list"></div>
@@ -271,8 +298,8 @@
           <article class="glass-panel section-card">
             <div class="section-header">
               <div>
-                <h2 class="section-title">Sức khỏe Model &amp; Soft Cap theo tài khoản</h2>
-                <p class="section-subtitle">Theo dõi cửa sổ 5 giờ &amp; hôm nay, trần thực tế khi chạm giới hạn và ngưỡng cảnh báo mềm riêng của tài khoản đang chọn</p>
+                <h2 class="section-title" data-i18n="health.title">Model Health &amp; Per-Account Soft Caps</h2>
+                <p class="section-subtitle" data-i18n="health.subtitle">Track 5-hour &amp; daily windows, observed rate-limit ceilings, and soft warning thresholds for the selected account</p>
               </div>
             </div>
 
@@ -280,11 +307,11 @@
               <table class="data-table">
                 <thead>
                   <tr>
-                    <th>Model</th>
-                    <th>5 giờ qua / Soft Cap 5h</th>
-                    <th>Hôm nay / Soft Cap ngày</th>
-                    <th>Trần thực tế &amp; Cooldown</th>
-                    <th>Chỉnh nhanh Soft Cap (5h / Ngày)</th>
+                    <th data-i18n="health.colModel">Model</th>
+                    <th data-i18n="health.col5h">Last 5h / 5h Soft Cap</th>
+                    <th data-i18n="health.colToday">Today / Daily Soft Cap</th>
+                    <th data-i18n="health.colCeiling">Observed Ceiling &amp; Cooldown</th>
+                    <th data-i18n="health.colQuickEdit">Quick Edit Soft Cap (5h / Daily)</th>
                   </tr>
                 </thead>
                 <tbody id="model-health-tbody"></tbody>
@@ -292,10 +319,10 @@
             </div>
 
             <form id="add-soft-cap-form" class="add-cap-form">
-              <input id="new-cap-model" type="text" class="field-input" placeholder="Tên model (vd: Gemini 3.1 Pro, Auto)" autocomplete="off" />
-              <input id="new-cap-five-hour" type="number" min="1" step="1" class="field-input field-num" placeholder="Cap / 5 giờ" />
-              <input id="new-cap-daily" type="number" min="1" step="1" class="field-input field-num" placeholder="Cap / ngày" />
-              <button type="submit" class="btn btn-gold">Thêm / Lưu Soft Cap</button>
+              <input id="new-cap-model" type="text" class="field-input" data-i18n-placeholder="health.formModelPlaceholder" placeholder="Model name (e.g. Gemini 2.5 Pro, Auto)" autocomplete="off" />
+              <input id="new-cap-five-hour" type="number" min="1" step="1" class="field-input field-num" data-i18n-placeholder="health.form5hPlaceholder" placeholder="Cap / 5h" />
+              <input id="new-cap-daily" type="number" min="1" step="1" class="field-input field-num" data-i18n-placeholder="health.formDailyPlaceholder" placeholder="Cap / day" />
+              <button type="submit" class="btn btn-gold" data-i18n="health.formSubmit">Add / Save Soft Cap</button>
             </form>
           </article>
         </section>
@@ -305,38 +332,38 @@
           <article class="glass-panel section-card">
             <div class="section-header">
               <div>
-                <h2 class="section-title">Nhật ký Request &amp; Tool</h2>
-                <p id="logs-count-label" class="section-subtitle">Đang hiển thị 0 bản ghi</p>
+                <h2 class="section-title" data-i18n="logs.title">Request &amp; Tool Logs</h2>
+                <p id="logs-count-label" class="section-subtitle" data-i18n="logs.countEmpty">Showing 0 records</p>
               </div>
               <div class="header-btn-group">
-                <button id="export-logs-btn" type="button" class="btn btn-ghost">Export JSON</button>
-                <button id="clear-logs-btn" type="button" class="btn btn-danger-soft">Xoá lịch sử account này</button>
+                <button id="export-logs-btn" type="button" class="btn btn-ghost" data-i18n="logs.exportJson">Export JSON</button>
+                <button id="clear-logs-btn" type="button" class="btn btn-danger-soft" data-i18n="logs.clearAccount">Clear this account history</button>
               </div>
             </div>
 
             <div class="filter-bar">
-              <select id="log-model-filter" class="field-select" aria-label="Lọc theo Model">
-                <option value="">Tất cả Model</option>
+              <select id="log-model-filter" class="field-select" data-i18n-aria-label="logs.filterModelAria" aria-label="Filter by model">
+                <option value="" data-i18n="logs.allModels">All Models</option>
               </select>
               <label class="checkbox-pill">
                 <input id="log-errors-only" type="checkbox" />
-                <span>Chỉ hiển thị lỗi / Rate limit</span>
+                <span data-i18n="logs.errorsOnly">Errors / Rate limits only</span>
               </label>
-              <input id="log-search-input" type="search" class="field-input filter-search" placeholder="Tìm theo model, tên tool, session hoặc nội dung lỗi…" />
+              <input id="log-search-input" type="search" class="field-input filter-search" data-i18n-placeholder="logs.searchPlaceholder" placeholder="Search by model, tool name, session, or error text…" />
             </div>
 
             <div class="table-scroll">
               <table class="data-table logs-table">
                 <thead>
                   <tr>
-                    <th>Thời gian</th>
-                    <th>Model</th>
-                    <th>Token (In / Out)</th>
-                    <th>TTFT</th>
-                    <th>Tốc độ</th>
-                    <th>Tools đã gọi</th>
-                    <th>Trạng thái</th>
-                    <th>Thao tác</th>
+                    <th data-i18n="logs.colTime">Time</th>
+                    <th data-i18n="logs.colModel">Model</th>
+                    <th data-i18n="logs.colTokens">Tokens (In / Out)</th>
+                    <th data-i18n="logs.colTtft">TTFT</th>
+                    <th data-i18n="logs.colSpeed">Speed</th>
+                    <th data-i18n="logs.colTools">Tools Called</th>
+                    <th data-i18n="logs.colStatus">Status</th>
+                    <th data-i18n="logs.colActions">Actions</th>
                   </tr>
                 </thead>
                 <tbody id="logs-tbody"></tbody>
@@ -344,7 +371,7 @@
             </div>
 
             <div id="logs-pagination" class="pagination-bar is-hidden">
-              <button id="logs-load-more-btn" type="button" class="btn btn-ghost">Xem thêm bản ghi</button>
+              <button id="logs-load-more-btn" type="button" class="btn btn-ghost" data-i18n="logs.loadMore">Load more records</button>
             </div>
           </article>
         </section>
@@ -354,17 +381,17 @@
           <article class="glass-panel section-card">
             <div class="section-header">
               <div>
-                <h2 class="section-title">VS Code MCP Hub &amp; Extra MCP Connectors</h2>
+                <h2 class="section-title" data-i18n="servers.title">VS Code MCP Hub &amp; Extra MCP Connectors</h2>
                 <p id="hub-endpoint-subtitle" class="section-subtitle">Endpoint: http://localhost:3006/health</p>
               </div>
-              <button id="refresh-servers-btn" type="button" class="btn btn-ghost">Làm mới trạng thái</button>
+              <button id="refresh-servers-btn" type="button" class="btn btn-ghost" data-i18n="servers.refresh">Refresh status</button>
             </div>
 
             <div id="hub-status-grid" class="hub-kpi-grid"></div>
             <div id="hub-offline-banner" class="empty-callout is-hidden"></div>
 
             <div class="subsection-header">
-              <h3 class="subsection-title">Extra MCP Servers (.vsix Aggregator)</h3>
+              <h3 class="subsection-title" data-i18n="servers.extraTitle">Extra MCP Servers (.vsix Aggregator)</h3>
               <span id="extra-servers-count" class="muted-meta">0 server</span>
             </div>
             <div id="extra-servers-container" class="servers-grid"></div>
@@ -374,57 +401,57 @@
             <article class="glass-panel section-card">
               <div class="section-header">
                 <div>
-                  <h2 class="section-title">Bảo mật Hub (5-Layer Defense)</h2>
-                  <p id="hub-security-subtitle" class="section-subtitle">Số liệu từ Hub qua background (mcp:get-hub-health)</p>
+                  <h2 class="section-title" data-i18n="security.title">Hub Security (5-Layer Defense)</h2>
+                  <p id="hub-security-subtitle" class="section-subtitle" data-i18n="security.subtitle">Live counters from Hub via background (mcp:get-hub-health)</p>
                 </div>
                 <span id="hub-security-pill" class="status-pill status-neutral">
                   <span class="status-dot" aria-hidden="true"></span>
-                  <span id="hub-security-pill-text">Đang kiểm tra…</span>
+                  <span id="hub-security-pill-text" data-i18n="security.checking">Checking…</span>
                 </span>
               </div>
               <div class="security-meta-grid">
                 <div class="hub-stat-tile">
-                  <span class="hub-stat-label">Transport</span>
+                  <span class="hub-stat-label" data-i18n="security.transport">Transport</span>
                   <strong id="hub-security-transport" class="hub-stat-value">--</strong>
                 </div>
                 <div class="hub-stat-tile">
-                  <span class="hub-stat-label">Auth</span>
+                  <span class="hub-stat-label" data-i18n="security.auth">Auth</span>
                   <strong id="hub-security-auth" class="hub-stat-value">--</strong>
                 </div>
               </div>
-              <div class="hub-env-pills" aria-label="Thông tin môi trường Hub">
+              <div class="hub-env-pills" data-i18n-aria-label="security.envAria" aria-label="Hub environment details">
                 <span class="hub-env-pill">
-                  <span class="hub-env-key">Host Mode</span>
+                  <span class="hub-env-key" data-i18n="security.envHost">Host Mode</span>
                   <strong id="hub-env-host" class="hub-env-val">--</strong>
                 </span>
                 <span class="hub-env-pill">
-                  <span class="hub-env-key">OS / Arch</span>
+                  <span class="hub-env-key" data-i18n="security.envOs">OS / Arch</span>
                   <strong id="hub-env-os" class="hub-env-val">--</strong>
                 </span>
                 <span class="hub-env-pill">
-                  <span class="hub-env-key">Active Editor</span>
+                  <span class="hub-env-key" data-i18n="security.envEditor">Active Editor</span>
                   <strong id="hub-env-editor" class="hub-env-val">--</strong>
                 </span>
                 <span class="hub-env-pill">
-                  <span class="hub-env-key">Browser</span>
+                  <span class="hub-env-key" data-i18n="security.envBrowser">Browser</span>
                   <strong id="hub-env-browser" class="hub-env-val">--</strong>
                 </span>
               </div>
               <div class="security-counter-grid">
                 <div class="counter-tile counter-rose">
-                  <span class="counter-label">CSRF chặn</span>
+                  <span class="counter-label" data-i18n="security.counterOrigins">Blocked CSRF</span>
                   <strong id="hub-counter-origins" class="counter-value">--</strong>
                 </div>
                 <div class="counter-tile counter-amber">
-                  <span class="counter-label">Đường dẫn mật chặn</span>
+                  <span class="counter-label" data-i18n="security.counterPaths">Blocked Sensitive Paths</span>
                   <strong id="hub-counter-paths" class="counter-value">--</strong>
                 </div>
                 <div class="counter-tile counter-gold">
-                  <span class="counter-label">Secret đã che</span>
+                  <span class="counter-label" data-i18n="security.counterSecrets">Redacted Secrets</span>
                   <strong id="hub-counter-secrets" class="counter-value">--</strong>
                 </div>
                 <div class="counter-tile counter-emerald">
-                  <span class="counter-label">Snapshot Undo</span>
+                  <span class="counter-label" data-i18n="security.counterUndo">Undo Snapshots</span>
                   <strong id="hub-counter-undo" class="counter-value">--</strong>
                 </div>
               </div>
@@ -434,21 +461,21 @@
             <article class="glass-panel section-card">
               <div class="section-header">
                 <div>
-                  <h2 class="section-title">Async Jobs Queue (FIFO)</h2>
-                  <p id="jobs-subtitle" class="section-subtitle">Hàng đợi job_submit trên Hub</p>
+                  <h2 class="section-title" data-i18n="jobs.title">Async Jobs Queue (FIFO)</h2>
+                  <p id="jobs-subtitle" class="section-subtitle" data-i18n="jobs.subtitle">Hub job_submit background queue</p>
                 </div>
               </div>
               <div class="security-meta-grid jobs-kpi-grid">
                 <div class="hub-stat-tile">
-                  <span class="hub-stat-label">Đang chạy</span>
+                  <span class="hub-stat-label" data-i18n="jobs.running">Running</span>
                   <strong id="jobs-running" class="hub-stat-value">--</strong>
                 </div>
                 <div class="hub-stat-tile">
-                  <span class="hub-stat-label">Đang chờ</span>
+                  <span class="hub-stat-label" data-i18n="jobs.queued">Queued</span>
                   <strong id="jobs-queued" class="hub-stat-value">--</strong>
                 </div>
                 <div class="hub-stat-tile">
-                  <span class="hub-stat-label">Tổng đã ghi</span>
+                  <span class="hub-stat-label" data-i18n="jobs.total">Total Recorded</span>
                   <strong id="jobs-total" class="hub-stat-value">--</strong>
                 </div>
               </div>
@@ -456,10 +483,10 @@
                 <table class="data-table">
                   <thead>
                     <tr>
-                      <th>Job ID</th>
-                      <th>Tool</th>
-                      <th>Trạng thái</th>
-                      <th>Thời lượng</th>
+                      <th data-i18n="jobs.colId">Job ID</th>
+                      <th data-i18n="jobs.colTool">Tool</th>
+                      <th data-i18n="jobs.colStatus">Status</th>
+                      <th data-i18n="jobs.colDuration">Duration</th>
                     </tr>
                   </thead>
                   <tbody id="jobs-tbody"></tbody>
@@ -471,26 +498,26 @@
           <article class="glass-panel section-card" aria-labelledby="terminals-heading">
             <div class="section-header">
               <div>
-                <h2 id="terminals-heading" class="section-title">Live Terminals (VS Code, Managed &amp; tmux)</h2>
-                <p class="section-subtitle">Theo dõi phiên terminal tương tác từ VS Code Shell Integration, Hub Managed Terminals &amp; tmux</p>
+                <h2 id="terminals-heading" class="section-title" data-i18n="terms.title">Live Terminals (VS Code, Managed &amp; tmux)</h2>
+                <p class="section-subtitle" data-i18n="terms.subtitle">Monitor interactive terminals from VS Code Shell Integration, Hub Managed Terminals &amp; tmux</p>
               </div>
               <span id="terminals-status-pill" class="status-pill status-neutral">
                 <span class="status-dot" aria-hidden="true"></span>
-                <span id="terminals-status-text">Đang kiểm tra…</span>
+                <span id="terminals-status-text" data-i18n="terms.checking">Checking…</span>
               </span>
             </div>
 
             <div class="security-meta-grid terminals-kpi-grid">
               <div class="hub-stat-tile">
-                <span class="hub-stat-label">Đang mở</span>
+                <span class="hub-stat-label" data-i18n="terms.open">Open</span>
                 <strong id="terminals-total" class="hub-stat-value">--</strong>
               </div>
               <div class="hub-stat-tile">
-                <span class="hub-stat-label">Đang chạy</span>
+                <span class="hub-stat-label" data-i18n="terms.running">Running</span>
                 <strong id="terminals-running" class="hub-stat-value">--</strong>
               </div>
               <div class="hub-stat-tile">
-                <span class="hub-stat-label">Managed</span>
+                <span class="hub-stat-label" data-i18n="terms.managed">Managed</span>
                 <strong id="terminals-managed" class="hub-stat-value">--</strong>
               </div>
             </div>
@@ -499,12 +526,12 @@
               <table class="data-table terminals-table">
                 <thead>
                   <tr>
-                    <th>ID</th>
-                    <th>Loại</th>
-                    <th>Tên / Shell</th>
-                    <th>Trạng thái</th>
-                    <th>Lệnh gần nhất</th>
-                    <th>Buffer KB</th>
+                    <th data-i18n="terms.colId">ID</th>
+                    <th data-i18n="terms.colKind">Type</th>
+                    <th data-i18n="terms.colName">Name / Shell</th>
+                    <th data-i18n="terms.colStatus">Status</th>
+                    <th data-i18n="terms.colLastCmd">Last Command</th>
+                    <th data-i18n="terms.colBuffer">Buffer KB</th>
                   </tr>
                 </thead>
                 <tbody id="terminals-tbody"></tbody>
@@ -515,10 +542,10 @@
           <article class="glass-panel section-card">
             <div class="section-header">
               <div>
-                <h2 class="section-title">Ảnh chụp Tab gần nhất (browser_screenshot_tab)</h2>
-                <p class="section-subtitle">Bộ đệm phiên của công cụ chụp ảnh tab để xem nhanh không làm đầy ngữ cảnh chat</p>
+                <h2 class="section-title" data-i18n="shot.title">Latest Tab Screenshot (browser_screenshot_tab)</h2>
+                <p class="section-subtitle" data-i18n="shot.subtitle">Session cache of tab screenshots for quick preview without filling chat context</p>
               </div>
-              <button id="refresh-screenshot-btn" type="button" class="btn btn-ghost">Tải lại ảnh</button>
+              <button id="refresh-screenshot-btn" type="button" class="btn btn-ghost" data-i18n="shot.reload">Reload image</button>
             </div>
             <div id="screenshot-preview-box" class="screenshot-box"></div>
           </article>
@@ -529,51 +556,55 @@
           <article class="glass-panel section-card">
             <div class="section-header">
               <div>
-                <h2 class="section-title">Unified Hybrid Swarm Console</h2>
-                <p id="swarm-summary-meta" class="section-subtitle">GE Tabs: 0 / 8 · CLI Pool: 0 / 6 · Hoàn tất: 0 · Lỗi: 0 · Board Seq: #0</p>
+                <h2 class="section-title" data-i18n="swarm.title">Unified Hybrid Swarm Console</h2>
+                <p id="swarm-summary-meta" class="section-subtitle">GE Tabs: 0 / 8 · CLI Pool: 0 / 6 · Done: 0 · Errors: 0 · Board Seq: #0</p>
               </div>
               <div class="header-btn-group">
-                <button id="refresh-swarm-btn" type="button" class="btn btn-ghost">Làm mới</button>
-                <button id="stop-all-swarm-btn" type="button" class="btn btn-danger">Dừng toàn bộ Swarm</button>
+                <button id="refresh-swarm-btn" type="button" class="btn btn-ghost" data-i18n="swarm.refresh">Refresh</button>
+                <button id="stop-all-swarm-btn" type="button" class="btn btn-danger" data-i18n="swarm.stopAll">Stop All Swarm</button>
               </div>
             </div>
 
             <div class="swarm-kpi-strip">
               <div class="hub-stat-tile">
-                <span class="hub-stat-label">GE Tab Workers</span>
+                <span class="hub-stat-label" data-i18n="swarm.kpiTabs">GE Tab Workers</span>
                 <strong id="swarm-kpi-tabs" class="hub-stat-value">0 / 8</strong>
               </div>
               <div class="hub-stat-tile">
-                <span class="hub-stat-label">Hub CLI Pool</span>
+                <span class="hub-stat-label" data-i18n="swarm.kpiCli">Hub CLI Pool</span>
                 <strong id="swarm-kpi-cli" class="hub-stat-value">0 / 6</strong>
               </div>
               <div class="hub-stat-tile">
-                <span class="hub-stat-label">CLI Engines Installed</span>
+                <span class="hub-stat-label" data-i18n="swarm.kpiEngines">CLI Engines Installed</span>
                 <div id="swarm-installed-engines" class="engine-badge-list">
-                  <span class="muted-meta">Đang kiểm tra…</span>
+                  <span class="muted-meta" data-i18n="swarm.checking">Checking…</span>
                 </div>
               </div>
               <div class="hub-stat-tile">
-                <span class="hub-stat-label">Board Sequence</span>
+                <span class="hub-stat-label" data-i18n="swarm.kpiSeq">Board Sequence</span>
                 <strong id="swarm-kpi-seq" class="hub-stat-value">#0</strong>
               </div>
             </div>
 
             <form id="swarm-fanout-form" class="swarm-fanout-form">
               <div class="fanout-header">
-                <h3 class="subsection-title">Quick Parallel Fan-out</h3>
-                <span id="swarm-fanout-hint" class="muted-meta">Tự chia prompt hoặc từng dòng task cho 4 GE Tabs (cửa sổ Swarm riêng)</span>
+                <h3 class="subsection-title" data-i18n="swarm.fanoutTitle">Quick Parallel Fan-out</h3>
+                <span id="swarm-fanout-hint" class="muted-meta">Will open 4 Gemini Tabs (business.gemini.google) in a dedicated Swarm window + Auto-Worktree</span>
               </div>
               <div class="fanout-controls-row">
-                <select id="swarm-fanout-mode" class="field-select" aria-label="Chế độ chạy Swarm">
-                  <option value="ge-tabs">GE Tabs (Gemini Enterprise)</option>
+                <select id="swarm-fanout-mode" class="field-select" data-i18n-aria-label="swarm.fanoutModeAria" aria-label="Swarm execution mode">
+                  <option value="ge-tabs" data-i18n="swarm.fanoutModeTabs">Browser Tabs (Gemini)</option>
                   <option value="cli-claude">CLI Pool · claude</option>
                   <option value="cli-codex">CLI Pool · codex</option>
                   <option value="cli-gemini">CLI Pool · gemini</option>
                   <option value="cli-agy">CLI Pool · agy</option>
-                  <option value="cli-mix">CLI Pool · Auto Mix (claude / codex / gemini / agy)</option>
+                  <option value="cli-mix" data-i18n="swarm.fanoutModeMix">CLI Pool · Auto Mix (claude / codex / gemini / agy)</option>
                 </select>
-                <select id="swarm-fanout-count" class="field-select swarm-count-select" aria-label="Số lượng Worker">
+                <select id="swarm-fanout-site" class="field-select swarm-site-select" data-i18n-aria-label="swarm.fanoutSiteAria" aria-label="Target Gemini site for browser tabs">
+                  <option value="business" selected data-i18n="swarm.fanoutSiteBusiness">business.gemini.google</option>
+                  <option value="gemini" data-i18n="swarm.fanoutSiteGemini">gemini.google.com</option>
+                </select>
+                <select id="swarm-fanout-count" class="field-select swarm-count-select" data-i18n-aria-label="swarm.fanoutCountAria" aria-label="Number of workers">
                   <option value="2">2 workers</option>
                   <option value="3">3 workers</option>
                   <option value="4" selected>4 workers</option>
@@ -586,28 +617,29 @@
                 </select>
                 <label class="checkbox-pill">
                   <input id="swarm-fanout-worktree" type="checkbox" checked />
-                  <span>Auto-Worktree</span>
+                  <span data-i18n="swarm.fanoutWorktree">Auto-Worktree</span>
                 </label>
-                <button id="swarm-fanout-submit" type="submit" class="btn btn-gold">Khởi chạy Fan-out</button>
+                <button id="swarm-fanout-submit" type="submit" class="btn btn-gold" data-i18n="swarm.fanoutSubmit">Launch Fan-out</button>
               </div>
               <textarea
                 id="swarm-fanout-prompt"
                 class="field-textarea"
                 rows="3"
-                placeholder="Nhập mục tiêu chung để tự chia thành N shard song song, hoặc nhập mỗi dòng 1 task riêng để phân bổ cho từng worker…"
+                data-i18n-placeholder="swarm.fanoutPromptPlaceholder"
+                placeholder="Enter a shared goal to auto-shard into N parallel workers, or put 1 task per line to distribute across workers…"
               ></textarea>
             </form>
 
             <div class="subsection-header">
               <div class="swarm-table-title-row">
-                <h3 class="subsection-title">Live Hybrid Workers (GE Tabs + CLI Pool)</h3>
+                <h3 class="subsection-title" data-i18n="swarm.workersTitle">Live Hybrid Workers (GE Tabs + CLI Pool)</h3>
                 <span id="swarm-unified-count" class="muted-meta">0 agents</span>
               </div>
-              <div class="seg-btn-group seg-btn-group-compact" role="group" aria-label="Lọc danh sách Swarm">
-                <button type="button" class="seg-btn is-active" data-swarm-filter="all" aria-pressed="true">Tất cả</button>
-                <button type="button" class="seg-btn" data-swarm-filter="browser" aria-pressed="false">GE Tabs</button>
-                <button type="button" class="seg-btn" data-swarm-filter="cli" aria-pressed="false">CLI Pool</button>
-                <button type="button" class="seg-btn" data-swarm-filter="active" aria-pressed="false">Đang chạy</button>
+              <div class="seg-btn-group seg-btn-group-compact" role="group" data-i18n-aria-label="swarm.filterAria" aria-label="Filter Swarm list">
+                <button type="button" class="seg-btn is-active" data-swarm-filter="all" aria-pressed="true" data-i18n="swarm.filterAll">All</button>
+                <button type="button" class="seg-btn" data-swarm-filter="browser" aria-pressed="false" data-i18n="swarm.filterBrowser">GE Tabs</button>
+                <button type="button" class="seg-btn" data-swarm-filter="cli" aria-pressed="false" data-i18n="swarm.filterCli">CLI Pool</button>
+                <button type="button" class="seg-btn" data-swarm-filter="active" aria-pressed="false" data-i18n="swarm.filterActive">Active</button>
               </div>
             </div>
 
@@ -615,21 +647,21 @@
               <table class="data-table swarm-unified-table">
                 <thead>
                   <tr>
-                    <th>Worker / Agent</th>
-                    <th>Engine</th>
-                    <th>Trạng thái</th>
-                    <th>Model</th>
-                    <th>Worktree / Branch</th>
-                    <th>Thời gian</th>
-                    <th>Git Diff / Báo cáo</th>
-                    <th>Thao tác</th>
+                    <th data-i18n="swarm.colAgent">Worker / Agent</th>
+                    <th data-i18n="swarm.colEngine">Engine</th>
+                    <th data-i18n="swarm.colStatus">Status</th>
+                    <th data-i18n="swarm.colModel">Model</th>
+                    <th data-i18n="swarm.colBranch">Worktree / Branch</th>
+                    <th data-i18n="swarm.colElapsed">Elapsed</th>
+                    <th data-i18n="swarm.colDiff">Git Diff / Report</th>
+                    <th data-i18n="swarm.colActions">Actions</th>
                   </tr>
                 </thead>
                 <tbody id="swarm-unified-tbody"></tbody>
               </table>
             </div>
 
-            <section id="swarm-inspector-drawer" class="swarm-drawer is-hidden" aria-label="Chi tiết CLI Logs và Worktree Diff">
+            <section id="swarm-inspector-drawer" class="swarm-drawer is-hidden" data-i18n-aria-label="swarm.drawerAria" aria-label="CLI Logs and Worktree Diff Inspector">
               <div class="swarm-drawer-header">
                 <div class="swarm-drawer-title-group">
                   <span id="swarm-drawer-mode-pill" class="engine-pill engine-cli-claude">CLI LOGS</span>
@@ -637,14 +669,14 @@
                   <span id="swarm-drawer-branch-chip" class="meta-chip is-hidden"></span>
                 </div>
                 <div class="header-btn-group">
-                  <select id="swarm-drawer-strategy" class="field-select field-select-sm is-hidden" aria-label="Chiến lược Merge">
-                    <option value="merge">Merge commit</option>
-                    <option value="squash">Squash merge</option>
+                  <select id="swarm-drawer-strategy" class="field-select field-select-sm is-hidden" data-i18n-aria-label="swarm.drawerStrategyAria" aria-label="Merge strategy">
+                    <option value="merge" data-i18n="swarm.drawerStrategyMerge">Merge commit</option>
+                    <option value="squash" data-i18n="swarm.drawerStrategySquash">Squash merge</option>
                   </select>
-                  <button id="swarm-drawer-merge-btn" type="button" class="btn btn-gold btn-sm is-hidden">Merge Worktree</button>
-                  <button id="swarm-drawer-refresh-btn" type="button" class="btn btn-ghost btn-sm">Tải lại</button>
-                  <button id="swarm-drawer-copy-btn" type="button" class="btn btn-ghost btn-sm">Copy</button>
-                  <button id="swarm-drawer-close-btn" type="button" class="btn btn-danger-soft btn-sm">Đóng</button>
+                  <button id="swarm-drawer-merge-btn" type="button" class="btn btn-gold btn-sm is-hidden" data-i18n="swarm.drawerMergeBtn">Merge Worktree</button>
+                  <button id="swarm-drawer-refresh-btn" type="button" class="btn btn-ghost btn-sm" data-i18n="swarm.drawerRefresh">Reload</button>
+                  <button id="swarm-drawer-copy-btn" type="button" class="btn btn-ghost btn-sm" data-i18n="swarm.drawerCopy">Copy</button>
+                  <button id="swarm-drawer-close-btn" type="button" class="btn btn-danger-soft btn-sm" data-i18n="swarm.drawerClose">Close</button>
                 </div>
               </div>
               <div id="swarm-drawer-meta" class="swarm-drawer-meta"></div>
@@ -652,8 +684,8 @@
             </section>
 
             <div class="subsection-header">
-              <h3 class="subsection-title">Bảng tin Swarm (Live Board)</h3>
-              <span id="swarm-board-count" class="muted-meta">0 tin nhắn</span>
+              <h3 class="subsection-title" data-i18n="swarm.boardTitle">Swarm Live Board</h3>
+              <span id="swarm-board-count" class="muted-meta">0</span>
             </div>
             <div id="swarm-board-feed" class="board-feed"></div>
           </article>

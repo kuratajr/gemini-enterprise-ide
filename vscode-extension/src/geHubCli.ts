@@ -35,7 +35,7 @@ import { HubAuthManager, HubHttpError, getHubStateDir } from './hubSecurity.ts';
 import { detectInstalledCliAgents } from './hubSwarmPool.ts';
 import type { McpHubOptions } from './mcpHub.ts';
 
-export const GE_HUB_CLI_VERSION = '0.7.0';
+export const GE_HUB_CLI_VERSION = '0.8.0';
 
 type DaemonCompatibleHubOptions = McpHubOptions & {
   hostMode?: 'vscode' | 'daemon';

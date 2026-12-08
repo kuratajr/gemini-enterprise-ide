@@ -7,7 +7,11 @@ import {
   resetSpaNavigationForTests,
   wasUserInitiatedRouteChange,
 } from "./spaNavigation";
-import { analyzeJSONSegment, extractJSONParameters, splitJSONFunctionSegments } from "../parser/jsonFunctionParser";
+import {
+  analyzeJSONSegment,
+  extractJSONParameters,
+  splitJSONFunctionSegments,
+} from "../parser/jsonFunctionParser";
 
 const GEMINI_HOST = "gemini.google.com";
 
@@ -210,12 +214,13 @@ const collectTurnIds = (mr: Element | null, container: Element | null): string[]
 
 const blockSnapshotKeys = (element: Element): string[] => {
   const content = element.textContent ?? "";
-  if (!content.includes('"function_call_start"')) {
+  const segments = splitJSONFunctionSegments(content);
+  if (segments.length === 0) {
     const text = normalizeText(content);
     return text ? [text] : [];
   }
   const keys: string[] = [];
-  for (const segment of splitJSONFunctionSegments(content)) {
+  for (const segment of segments) {
     const { functionName, callId, isComplete } = analyzeJSONSegment(segment);
     if (!isComplete || !functionName) continue;
     // A remount can expose one call before its siblings. Compare each invocation

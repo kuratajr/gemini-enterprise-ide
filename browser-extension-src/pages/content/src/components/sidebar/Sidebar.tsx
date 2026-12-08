@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
-import { useI18n } from '@extension/shared';
+import { useI18n, setLanguagePreference, type LanguagePreference } from '@extension/shared';
 import { useCurrentAdapter } from '@src/hooks/useAdapter';
 import { useTheme, useSidebarState, useUserPreferences, useConnectionStatus } from '@src/hooks';
 import { useToolStore } from '@src/stores';
@@ -8,6 +8,10 @@ import ConsentBanner from './ConsentBanner';
 import AvailableTools from './AvailableTools/AvailableTools';
 import InstructionManager from './Instructions/InstructionManager';
 import Settings, {
+  CHAT_LAYOUT_STORAGE_KEY,
+  DEFAULT_CHAT_LAYOUT_MODE,
+  normalizeChatLayoutMode,
+  type ChatLayoutMode,
   EXECUTION_MODE_EVENT,
   EXECUTION_MODE_KEY,
   DEFAULT_EXECUTION_MODE,
@@ -84,6 +88,23 @@ interface SwarmStatePayload {
 }
 
 const DASHBOARD_INITIAL_TAB_KEY = 'mcp_dashboard_initial_tab';
+const UI_LANGUAGE_SYNC_KEY = 'mcp_ui_language';
+const CHAT_LAYOUT_CYCLE: ChatLayoutMode[] = ['pro-wide', 'ultra-wide', 'native'];
+
+function getBrowserApi(): any {
+  return (globalThis as any).browser ?? (globalThis as any).chrome;
+}
+
+function getExtensionVersion(): string {
+  try {
+    const browserApi = getBrowserApi();
+    return String(browserApi?.runtime?.getManifest?.()?.version || '0.8.0');
+  } catch {
+    return '0.8.0';
+  }
+}
+
+type StorageChangeMap = Record<string, { oldValue?: unknown; newValue?: unknown }>;
 
 interface HubHealthSnapshot {
   hasSecurity: boolean;
@@ -157,10 +178,52 @@ function parseHubHealth(res: unknown): HubHealthSnapshot | null {
   };
 }
 
-const EXECUTION_MODE_CHIP: Record<ExecutionMode, { label: string; title: string }> = {
-  'safe-auto': { label: 'Safe Auto', title: 'Safe Auto: tự chạy tool đọc, hỏi duyệt + Diff cho tool ghi / chạy lệnh' },
-  manual: { label: 'Manual', title: 'Thủ công: hỏi duyệt trước mọi tool' },
-  'full-auto': { label: 'YOLO', title: 'Full Auto: tự chạy tất cả tool, kể cả ghi / xoá / chạy lệnh' },
+const EXECUTION_MODE_CHIP: Record<
+  ExecutionMode,
+  { labelEn: string; labelVi: string; titleEn: string; titleVi: string }
+> = {
+  'safe-auto': {
+    labelEn: 'Safe Auto',
+    labelVi: 'Safe Auto',
+    titleEn: 'Safe Auto: auto-run read tools, ask approval + Diff for write / shell tools',
+    titleVi: 'Safe Auto: tự chạy tool đọc, hỏi duyệt + Diff cho tool ghi / chạy lệnh',
+  },
+  manual: {
+    labelEn: 'Manual',
+    labelVi: 'Thủ công',
+    titleEn: 'Manual: ask approval before every tool',
+    titleVi: 'Thủ công: hỏi duyệt trước mọi tool',
+  },
+  'full-auto': {
+    labelEn: 'YOLO',
+    labelVi: 'YOLO',
+    titleEn: 'Full Auto: auto-run ALL tools including write / delete / shell commands',
+    titleVi: 'Full Auto: tự chạy tất cả tool, kể cả ghi / xoá / chạy lệnh',
+  },
+};
+
+const CHAT_LAYOUT_CHIP: Record<
+  ChatLayoutMode,
+  { shortLabel: string; fullLabel: string; hintEn: string; hintVi: string }
+> = {
+  'pro-wide': {
+    shortLabel: 'Pro Wide',
+    fullLabel: 'Pro Wide (1120px)',
+    hintEn: 'Widened 1120px chat column on Gemini & Gemini Business',
+    hintVi: 'Khung chat rộng 1120px trên Gemini & Gemini Business',
+  },
+  'ultra-wide': {
+    shortLabel: 'Ultra',
+    fullLabel: 'Ultra Wide (1440px)',
+    hintEn: 'Maximum 1440px ultrawide chat column on Gemini & Gemini Business',
+    hintVi: 'Khung chat siêu rộng 1440px trên Gemini & Gemini Business',
+  },
+  native: {
+    shortLabel: 'Native',
+    fullLabel: 'Native',
+    hintEn: 'Original Google Gemini layout (no CSS override)',
+    hintVi: 'Bố cục gốc Google Gemini (không can thiệp CSS)',
+  },
 };
 
 function formatCompactTokens(tokens: number): string {
@@ -293,7 +356,10 @@ interface SidebarProps {
 }
 
 const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const isVi = locale === 'vi';
+  const bi = useCallback((enText: string, viText: string) => (isVi ? viText : enText), [isVi]);
+  const extVersion = useMemo(() => getExtensionVersion(), []);
   const componentId = useRef(`sidebar-${Date.now()}-${Math.random().toString(36).substring(2, 11)}`);
   logMessage(
     `[Sidebar] Component initializing with preferences: ${initialPreferences ? 'loaded' : 'null'} (ID: ${componentId.current})`,
@@ -363,6 +429,7 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
   const [isReconnectingHeader, setIsReconnectingHeader] = useState(false);
   const [showServerDrawer, setShowServerDrawer] = useState(false);
   const [displayMode, setDisplayModeState] = useState<SidebarDisplayMode>('on-click');
+  const [chatLayoutMode, setChatLayoutMode] = useState<ChatLayoutMode>(DEFAULT_CHAT_LAYOUT_MODE);
   const [autoLaunchVsCode, setAutoLaunchVsCode] = useState<boolean>(false);
   const lastAutoLaunchAtRef = useRef<number>(0);
 
@@ -400,11 +467,12 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
   // Load persisted Floating Orb position & sync across tabs / Settings reset
   useEffect(() => {
     let mounted = true;
+    const browserApi = getBrowserApi();
 
     const loadOrbPos = async () => {
       try {
-        if (typeof chrome !== 'undefined' && chrome.storage?.local) {
-          const result = await chrome.storage.local.get(FLOATING_ORB_POS_KEY);
+        if (browserApi?.storage?.local) {
+          const result = await browserApi.storage.local.get(FLOATING_ORB_POS_KEY);
           const stored = result?.[FLOATING_ORB_POS_KEY] as StoredOrbPct | undefined;
           if (mounted && stored && typeof stored.xPct === 'number' && typeof stored.yPct === 'number') {
             storedPctRef.current = stored;
@@ -425,8 +493,8 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
     window.addEventListener('mcp:reset-orb-position', handleResetEvent);
 
     let removeStorageListener: (() => void) | null = null;
-    if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
-      const onStorageChanged = (changes: Record<string, chrome.storage.StorageChange>, areaName: string) => {
+    if (browserApi?.storage?.onChanged) {
+      const onStorageChanged = (changes: StorageChangeMap, areaName: string) => {
         if (areaName !== 'local') return;
         if (changes[FLOATING_ORB_POS_KEY]) {
           const next = changes[FLOATING_ORB_POS_KEY].newValue as StoredOrbPct | undefined;
@@ -439,10 +507,10 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
           }
         }
       };
-      chrome.storage.onChanged.addListener(onStorageChanged);
+      browserApi.storage.onChanged.addListener(onStorageChanged);
       removeStorageListener = () => {
         try {
-          chrome.storage.onChanged.removeListener(onStorageChanged);
+          browserApi.storage.onChanged.removeListener(onStorageChanged);
         } catch {
           // ignore invalidated context
         }
@@ -474,32 +542,31 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
     return () => window.removeEventListener('resize', handleWindowResize);
   }, []);
 
-  // Sync display mode ('on-click' default vs 'always') & auto-launch VS Code flag with chrome.storage.local
+  // Sync display mode ('on-click' default vs 'always'), Pro Chat Layout, & auto-launch VS Code flag with extension storage
   useEffect(() => {
     let mounted = true;
+    const browserApi = getBrowserApi();
     void getSidebarDisplayMode().then(mode => {
       if (mounted) setDisplayModeState(mode);
     });
 
-    const loadAutoLaunchFlag = async () => {
+    const loadSidebarFlags = async () => {
       try {
-        if (typeof chrome !== 'undefined' && chrome.storage?.local) {
-          const result = await chrome.storage.local.get(AUTO_LAUNCH_VSCODE_KEY);
+        if (browserApi?.storage?.local) {
+          const result = await browserApi.storage.local.get([AUTO_LAUNCH_VSCODE_KEY, CHAT_LAYOUT_STORAGE_KEY]);
           if (mounted) {
             setAutoLaunchVsCode(result?.[AUTO_LAUNCH_VSCODE_KEY] === true);
+            setChatLayoutMode(normalizeChatLayoutMode(result?.[CHAT_LAYOUT_STORAGE_KEY]));
           }
         }
       } catch {
-        // default false
+        // retain defaults
       }
     };
-    void loadAutoLaunchFlag();
+    void loadSidebarFlags();
 
-    if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
-      const handleStorageChanged = (
-        changes: Record<string, chrome.storage.StorageChange>,
-        areaName: string,
-      ) => {
+    if (browserApi?.storage?.onChanged) {
+      const handleStorageChanged = (changes: StorageChangeMap, areaName: string) => {
         if (areaName !== 'local') return;
         if (changes[SIDEBAR_DISPLAY_MODE_KEY]) {
           const nextMode: SidebarDisplayMode =
@@ -509,12 +576,15 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
         if (changes[AUTO_LAUNCH_VSCODE_KEY]) {
           setAutoLaunchVsCode(changes[AUTO_LAUNCH_VSCODE_KEY].newValue === true);
         }
+        if (changes[CHAT_LAYOUT_STORAGE_KEY]) {
+          setChatLayoutMode(normalizeChatLayoutMode(changes[CHAT_LAYOUT_STORAGE_KEY].newValue));
+        }
       };
-      chrome.storage.onChanged.addListener(handleStorageChanged);
+      browserApi.storage.onChanged.addListener(handleStorageChanged);
       return () => {
         mounted = false;
         try {
-          chrome.storage.onChanged.removeListener(handleStorageChanged);
+          browserApi.storage.onChanged.removeListener(handleStorageChanged);
         } catch {
           // ignore invalidated context
         }
@@ -670,11 +740,12 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
     let mounted = true;
 
     const loadStatsData = async () => {
-      if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) return;
+      const browserApi = getBrowserApi();
+      if (!browserApi?.runtime?.sendMessage) return;
       try {
         const [usageRes, swarmRes] = await Promise.all([
-          chrome.runtime.sendMessage({ type: 'mcp:usage-get-summary' }).catch(() => null),
-          chrome.runtime.sendMessage({ type: 'mcp:swarm-get-state' }).catch(() => null),
+          Promise.resolve(browserApi.runtime.sendMessage({ type: 'mcp:usage-get-summary' })).catch(() => null),
+          Promise.resolve(browserApi.runtime.sendMessage({ type: 'mcp:swarm-get-state' })).catch(() => null),
         ]);
         if (!mounted) return;
         if (usageRes?.ok && usageRes.data) {
@@ -707,11 +778,14 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
 
   const handleOpenDashboard = useCallback((initialTab?: 'overview' | 'logs' | 'servers' | 'swarm') => {
     try {
-      if (initialTab && typeof chrome !== 'undefined' && chrome.storage?.local) {
-        void chrome.storage.local.set({ [DASHBOARD_INITIAL_TAB_KEY]: initialTab });
+      const browserApi = getBrowserApi();
+      if (initialTab && browserApi?.storage?.local) {
+        void browserApi.storage.local.set({ [DASHBOARD_INITIAL_TAB_KEY]: initialTab });
       }
-      if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
-        void chrome.runtime.sendMessage(initialTab ? { type: 'mcp:open-dashboard', tab: initialTab } : { type: 'mcp:open-dashboard' });
+      if (browserApi?.runtime?.sendMessage) {
+        void browserApi.runtime.sendMessage(
+          initialTab ? { type: 'mcp:open-dashboard', tab: initialTab } : { type: 'mcp:open-dashboard' },
+        );
       }
     } catch {
       // ignore invalidated context
@@ -721,6 +795,7 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
   // Execution mode chip: storage is the source of truth, the window event gives same-tab updates instantly.
   useEffect(() => {
     let mounted = true;
+    const browserApi = getBrowserApi();
     void readExecutionMode().then(mode => {
       if (mounted) setExecutionMode(mode);
     });
@@ -732,16 +807,16 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
     window.addEventListener(EXECUTION_MODE_EVENT, onModeEvent);
 
     let removeStorageListener: (() => void) | null = null;
-    if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
-      const onStorageChanged = (changes: Record<string, chrome.storage.StorageChange>, areaName: string) => {
+    if (browserApi?.storage?.onChanged) {
+      const onStorageChanged = (changes: StorageChangeMap, areaName: string) => {
         if (areaName === 'local' && changes[EXECUTION_MODE_KEY]) {
           setExecutionMode(normalizeExecutionMode(changes[EXECUTION_MODE_KEY].newValue));
         }
       };
-      chrome.storage.onChanged.addListener(onStorageChanged);
+      browserApi.storage.onChanged.addListener(onStorageChanged);
       removeStorageListener = () => {
         try {
-          chrome.storage.onChanged.removeListener(onStorageChanged);
+          browserApi.storage.onChanged.removeListener(onStorageChanged);
         } catch {
           // ignore invalidated context
         }
@@ -763,9 +838,10 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
     }
     let mounted = true;
     const loadHubHealth = async () => {
-      if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) return;
+      const browserApi = getBrowserApi();
+      if (!browserApi?.runtime?.sendMessage) return;
       try {
-        const res = await chrome.runtime.sendMessage({ type: 'mcp:get-hub-health' });
+        const res = await browserApi.runtime.sendMessage({ type: 'mcp:get-hub-health' });
         if (mounted) setHubHealth(parseHubHealth(res));
       } catch {
         if (mounted) setHubHealth(null);
@@ -792,8 +868,8 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
     if (activeAccountId && usageSummary?.accounts?.[activeAccountId]?.label) {
       return usageSummary.accounts[activeAccountId].label;
     }
-    return liveLabel || 'Account hiện tại';
-  }, [liveTelemetry.accountLabel, activeAccountId, usageSummary?.accounts]);
+    return liveLabel || bi('Current account', 'Tài khoản hiện tại');
+  }, [liveTelemetry.accountLabel, activeAccountId, usageSummary?.accounts, bi]);
 
   const accountUsageStats = useMemo(() => {
     const events = usageSummary?.events;
@@ -875,13 +951,14 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
     return { totalTurns5h, totalTurnsToday, totalTokensToday, byModel };
   }, [usageSummary, activeAccountId]);
 
-  // Persist orb position to chrome.storage.local after a drag
+  // Persist orb position to extension local storage after a drag
   const persistOrbPos = useCallback((pos: OrbPos) => {
     const pct = orbPosToPct(pos, window.innerWidth, window.innerHeight);
     storedPctRef.current = pct;
     try {
-      if (typeof chrome !== 'undefined' && chrome.storage?.local) {
-        void chrome.storage.local.set({ [FLOATING_ORB_POS_KEY]: pct });
+      const browserApi = getBrowserApi();
+      if (browserApi?.storage?.local) {
+        void browserApi.storage.local.set({ [FLOATING_ORB_POS_KEY]: pct });
       }
     } catch {
       // ignore storage errors
@@ -1032,6 +1109,33 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
     setTheme(nextTheme);
   }, [theme, setTheme]);
 
+  const handleToggleLanguage = useCallback(() => {
+    const nextLang: LanguagePreference = locale === 'vi' ? 'en' : 'vi';
+    void setLanguagePreference(nextLang);
+    try {
+      const browserApi = getBrowserApi();
+      if (browserApi?.storage?.local) {
+        void browserApi.storage.local.set({ [UI_LANGUAGE_SYNC_KEY]: nextLang });
+      }
+    } catch {
+      // ignore invalidated context
+    }
+  }, [locale]);
+
+  const handleCycleChatLayout = useCallback(() => {
+    const currentIndex = CHAT_LAYOUT_CYCLE.indexOf(chatLayoutMode);
+    const nextMode = CHAT_LAYOUT_CYCLE[(currentIndex + 1) % CHAT_LAYOUT_CYCLE.length];
+    setChatLayoutMode(nextMode);
+    try {
+      const browserApi = getBrowserApi();
+      if (browserApi?.storage?.local) {
+        void browserApi.storage.local.set({ [CHAT_LAYOUT_STORAGE_KEY]: nextMode });
+      }
+    } catch {
+      // ignore invalidated context
+    }
+  }, [chatLayoutMode]);
+
   // Preserve global availableTools reference for MCPPopover
   const formattedTools = useMemo(
     () =>
@@ -1083,9 +1187,17 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
         : 'disconnected';
 
   const panelPosition = useMemo(
-    () => computePanelPosition(orbPos.x, orbPos.y, 368, 540, viewport.vw, viewport.vh),
+    () => computePanelPosition(orbPos.x, orbPos.y, 388, 568, viewport.vw, viewport.vh),
     [orbPos.x, orbPos.y, viewport.vw, viewport.vh],
   );
+
+  const hubVersion = hubHealth?.version || null;
+  const hubVersionMatches = Boolean(hubVersion && hubVersion === extVersion);
+  const hubVersionMismatch = Boolean(hubVersion && hubVersion !== extVersion);
+  const nextChatLayoutMode = CHAT_LAYOUT_CYCLE[(CHAT_LAYOUT_CYCLE.indexOf(chatLayoutMode) + 1) % CHAT_LAYOUT_CYCLE.length];
+  const activeLayoutMeta = CHAT_LAYOUT_CHIP[chatLayoutMode];
+  const nextLayoutMeta = CHAT_LAYOUT_CHIP[nextChatLayoutMode];
+  const activeExecChip = EXECUTION_MODE_CHIP[executionMode];
 
   const brandEmblem = (size: number, gradId: string) => (
     <svg
@@ -1140,152 +1252,266 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
           }}
           role="dialog"
           aria-label="Supper Assistant GE">
-          {/* Draggable 44px Compact Header */}
+          {/* Draggable Compact 2-Row Header (Brand + Actions, Hub Status + Version Sync + Layout + EN|VI) */}
           <div
-            className={cn('sidebar-header', isDragging && 'dragging')}
+            className={cn(
+              'sidebar-header h-auto py-1.5 px-2.5 flex-col items-stretch gap-1.5',
+              isDragging && 'dragging',
+            )}
             onPointerDown={e => startDrag(e, 'header')}
             onPointerMove={moveDrag}
             onPointerUp={endDrag}
             onPointerCancel={cancelDrag}>
-            <div className="flex min-w-0 flex-1 items-center gap-2">
-              {brandEmblem(18, 'mcp-emblem-header-grad')}
-              <span className="sidebar-wordmark">Supper Assistant GE</span>
-              <button
-                type="button"
-                onClick={() => setShowServerDrawer(prev => !prev)}
-                className={cn('sidebar-status-pill', statusStateClass, showServerDrawer && 'active')}
-                title={t('sidebar.serverStatusAria', { status: getServerStatusLabel() })}
-                aria-expanded={showServerDrawer}>
-                <span className={cn('sidebar-header-dot', statusStateClass, effectiveStatus === 'reconnecting' && 'animate-pulse')} />
-                <span>
-                  {effectiveStatus === 'connected'
-                    ? String(availableTools.length)
-                    : effectiveStatus === 'reconnecting'
-                      ? '...'
-                      : 'Offline'}
-                </span>
-              </button>
-            </div>
+            {/* Header Row 1: Brand + Quick Actions */}
+            <div className="flex min-w-0 items-center justify-between gap-1.5">
+              <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                {brandEmblem(18, 'mcp-emblem-header-grad')}
+                <span className="sidebar-wordmark">Supper Assistant GE</span>
+              </div>
 
-            <div className="flex shrink-0 items-center gap-0.5">
-              {/* 1-Click Open Powertools Dashboard */}
-              <button
-                type="button"
-                onClick={() => handleOpenDashboard()}
-                className="sidebar-icon-btn dashboard-btn"
-                title="Mở Powertools Dashboard"
-                aria-label="Open Powertools Dashboard">
-                <svg
-                  width="13"
-                  height="13"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  aria-hidden="true">
-                  <path d="M3 3v18h18" />
-                  <path d="M18 17V9" />
-                  <path d="M13 17V5" />
-                  <path d="M8 17v-3" />
-                </svg>
-              </button>
-
-              {/* Mode-Aware Quick Action: Hub Daemon (opens Dashboard Servers tab) vs Mở VS Code */}
-              {hubHealth?.hostMode === 'daemon' ? (
+              <div className="flex shrink-0 items-center gap-0.5">
+                {/* 1-Click Open Powertools Dashboard */}
                 <button
                   type="button"
-                  onClick={() => handleOpenDashboard('servers')}
-                  className="sidebar-setup-chip"
-                  title="Hub Daemon — Mở Powertools Dashboard (tab Servers & Terminals)"
-                  aria-label="Hub Daemon">
-                  <span>Hub Daemon</span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={handleLaunchVsCode}
-                  className="sidebar-icon-btn vscode-btn"
-                  title="Mở VS Code"
-                  aria-label="Open VS Code">
+                  onClick={() => handleOpenDashboard()}
+                  className="sidebar-icon-btn dashboard-btn"
+                  title={bi('Open Powertools Dashboard', 'Mở Powertools Dashboard')}
+                  aria-label={bi('Open Powertools Dashboard', 'Mở Powertools Dashboard')}>
                   <svg
                     width="13"
                     height="13"
                     viewBox="0 0 24 24"
                     fill="none"
                     stroke="currentColor"
-                    strokeWidth="1.9"
+                    strokeWidth="2"
                     strokeLinecap="round"
                     strokeLinejoin="round"
                     aria-hidden="true">
-                    <path d="M16 3v18l4 -2.5v-13z" />
-                    <path d="M9.165 13.903l-4.165 3.597l-2 -1l4.333 -4.5m1.735 -1.802l6.932 -7.198v5l-4.795 4.141" />
-                    <path d="M16 16.5l-11 -10l-2 1l13 13.5" />
+                    <path d="M3 3v18h18" />
+                    <path d="M18 17V9" />
+                    <path d="M13 17V5" />
+                    <path d="M8 17v-3" />
                   </svg>
                 </button>
-              )}
 
-              {/* Inline Reconnect */}
-              <button
-                type="button"
-                onClick={handleHeaderReconnect}
-                disabled={isReconnectingHeader}
-                className="sidebar-icon-btn"
-                title={t('server.reconnectTooltip')}
-                aria-label={t('server.reconnectTooltip')}>
-                <Icon name="refresh" size="xs" className={cn(isReconnectingHeader && 'animate-spin')} />
-              </button>
+                {/* Mode-Aware Quick Action: Hub Daemon (opens Dashboard Servers tab) vs Open VS Code */}
+                {hubHealth?.hostMode === 'daemon' ? (
+                  <button
+                    type="button"
+                    onClick={() => handleOpenDashboard('servers')}
+                    className="sidebar-setup-chip"
+                    title={bi(
+                      'Hub Daemon — Open Powertools Dashboard (Servers & Terminals tab)',
+                      'Hub Daemon — Mở Powertools Dashboard (tab Servers & Terminals)',
+                    )}
+                    aria-label="Hub Daemon">
+                    <span>Hub Daemon</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleLaunchVsCode}
+                    className="sidebar-icon-btn vscode-btn"
+                    title={bi('Open VS Code', 'Mở VS Code')}
+                    aria-label={bi('Open VS Code', 'Mở VS Code')}>
+                    <svg
+                      width="13"
+                      height="13"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.9"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true">
+                      <path d="M16 3v18l4 -2.5v-13z" />
+                      <path d="M9.165 13.903l-4.165 3.597l-2 -1l4.333 -4.5m1.735 -1.802l6.932 -7.198v5l-4.795 4.141" />
+                      <path d="M16 16.5l-11 -10l-2 1l13 13.5" />
+                    </svg>
+                  </button>
+                )}
 
-              {/* Pin Display Mode ('always' vs 'on-click') */}
-              <button
-                type="button"
-                onClick={handleToggleDisplayMode}
-                aria-label={
-                  displayMode === 'always'
-                    ? 'Luôn mở bảng (bấm để chuyển sang Thu gọn Icon)'
-                    : 'Thu gọn Icon (bấm để chuyển sang Luôn mở bảng)'
-                }
-                title={
-                  displayMode === 'always'
-                    ? 'Luôn mở bảng (bấm để chuyển sang Icon nổi)'
-                    : 'Icon nổi (bấm để chuyển sang Luôn mở bảng)'
-                }
-                className={cn('sidebar-icon-btn', displayMode === 'always' && 'active')}>
-                <svg
-                  width="13"
-                  height="13"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2"
-                  strokeLinecap="round"
-                  strokeLinejoin="round">
-                  <path d="M12 17v5" />
-                  <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
-                </svg>
-              </button>
+                {/* Inline Reconnect */}
+                <button
+                  type="button"
+                  onClick={handleHeaderReconnect}
+                  disabled={isReconnectingHeader}
+                  className="sidebar-icon-btn"
+                  title={t('server.reconnectTooltip')}
+                  aria-label={t('server.reconnectTooltip')}>
+                  <Icon name="refresh" size="xs" className={cn(isReconnectingHeader && 'animate-spin')} />
+                </button>
 
-              {/* Theme Toggle */}
-              <button
-                type="button"
-                onClick={handleThemeToggle}
-                aria-label={t('sidebar.toggleThemeAria', { theme: getThemeLabel() })}
-                title={t('sidebar.toggleTheme')}
-                className="sidebar-icon-btn">
-                <Icon name={getCurrentThemeIcon()} size="xs" />
-                <span className="sr-only">{t('sidebar.toggleTheme')}</span>
-              </button>
+                {/* Pin Display Mode ('always' vs 'on-click') */}
+                <button
+                  type="button"
+                  onClick={handleToggleDisplayMode}
+                  aria-label={
+                    displayMode === 'always'
+                      ? bi('Always open panel (click to switch to Floating Orb)', 'Luôn mở bảng (bấm để chuyển sang Icon nổi)')
+                      : bi('Floating Orb (click to switch to Always open)', 'Icon nổi (bấm để chuyển sang Luôn mở bảng)')
+                  }
+                  title={
+                    displayMode === 'always'
+                      ? bi('Always open panel (click to switch to Floating Orb)', 'Luôn mở bảng (bấm để chuyển sang Icon nổi)')
+                      : bi('Floating Orb (click to switch to Always open)', 'Icon nổi (bấm để chuyển sang Luôn mở bảng)')
+                  }
+                  className={cn('sidebar-icon-btn', displayMode === 'always' && 'active')}>
+                  <svg
+                    width="13"
+                    height="13"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round">
+                    <path d="M12 17v5" />
+                    <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
+                  </svg>
+                </button>
 
-              {/* Close Panel -> Collapse to Floating Orb */}
-              <button
-                type="button"
-                onClick={() => setFloatingPanelOpen(false)}
-                aria-label={t('common.close')}
-                title="Thu gọn về Icon nổi (Esc)"
-                className="sidebar-icon-btn">
-                <Icon name="x" size="xs" />
-              </button>
+                {/* Theme Toggle */}
+                <button
+                  type="button"
+                  onClick={handleThemeToggle}
+                  aria-label={t('sidebar.toggleThemeAria', { theme: getThemeLabel() })}
+                  title={t('sidebar.toggleTheme')}
+                  className="sidebar-icon-btn">
+                  <Icon name={getCurrentThemeIcon()} size="xs" />
+                  <span className="sr-only">{t('sidebar.toggleTheme')}</span>
+                </button>
+
+                {/* Close Panel -> Collapse to Floating Orb */}
+                <button
+                  type="button"
+                  onClick={() => setFloatingPanelOpen(false)}
+                  aria-label={t('common.close')}
+                  title={bi('Collapse to Floating Orb (Esc)', 'Thu gọn về Icon nổi (Esc)')}
+                  className="sidebar-icon-btn">
+                  <Icon name="x" size="xs" />
+                </button>
+              </div>
+            </div>
+
+            {/* Header Row 2: Hub Status + Live Synchronized Version Pill | Layout Toggle + EN|VI Switcher */}
+            <div className="flex min-w-0 items-center justify-between gap-1.5">
+              <div className="flex min-w-0 items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => setShowServerDrawer(prev => !prev)}
+                  className={cn('sidebar-status-pill', statusStateClass, showServerDrawer && 'active')}
+                  title={t('sidebar.serverStatusAria', { status: getServerStatusLabel() })}
+                  aria-expanded={showServerDrawer}>
+                  <span
+                    className={cn(
+                      'sidebar-header-dot',
+                      statusStateClass,
+                      effectiveStatus === 'reconnecting' && 'animate-pulse',
+                    )}
+                  />
+                  <span>
+                    {effectiveStatus === 'connected'
+                      ? String(availableTools.length)
+                      : effectiveStatus === 'reconnecting'
+                        ? '...'
+                        : bi('Offline', 'Ngoại tuyến')}
+                  </span>
+                </button>
+
+                {/* Live Synchronized Extension / Hub Version Pill */}
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('settings')}
+                  className={cn(
+                    hubVersionMismatch
+                      ? 'exec-mode-chip mode-full-auto h-[22px] text-[10px]'
+                      : hubVersionMatches
+                        ? 'sidebar-status-pill connected text-[10px] px-1.5'
+                        : 'sidebar-setup-chip text-[10px] px-1.5',
+                  )}
+                  title={
+                    hubVersionMatches
+                      ? bi(
+                          `Extension v${extVersion} · Hub v${hubVersion} (Synced) — click to open Settings`,
+                          `Extension v${extVersion} · Hub v${hubVersion} (Đã đồng bộ) — bấm để mở Cài đặt`,
+                        )
+                      : hubVersionMismatch
+                        ? bi(
+                            `Version mismatch: Extension v${extVersion} vs Hub v${hubVersion} — click to open Settings`,
+                            `Lệch phiên bản: Extension v${extVersion} khác Hub v${hubVersion} — bấm để mở Cài đặt`,
+                          )
+                        : bi(
+                            `Extension v${extVersion} · Hub offline — click to open Settings`,
+                            `Extension v${extVersion} · Hub ngoại tuyến — bấm để mở Cài đặt`,
+                          )
+                  }
+                  aria-label={`Extension v${extVersion}${hubVersion ? ` Hub v${hubVersion}` : ''}`}>
+                  <span>{hubVersionMismatch ? `v${extVersion} ≠ v${hubVersion}` : `v${extVersion}`}</span>
+                </button>
+              </div>
+
+              <div className="flex shrink-0 items-center gap-1">
+                {/* 1-Click Pro Chat Layout Toggle (Pro Wide / Ultra / Native) */}
+                <button
+                  type="button"
+                  onClick={handleCycleChatLayout}
+                  className={cn(
+                    'sidebar-setup-chip text-[10px] px-1.5',
+                    chatLayoutMode !== 'native' &&
+                      'border-emerald-500/35 text-emerald-700 dark:text-emerald-300',
+                  )}
+                  title={bi(
+                    `Chat Layout: ${activeLayoutMeta.fullLabel} (${activeLayoutMeta.hintEn}) — click for ${nextLayoutMeta.fullLabel}`,
+                    `Bố cục Chat: ${activeLayoutMeta.fullLabel} (${activeLayoutMeta.hintVi}) — bấm để đổi sang ${nextLayoutMeta.fullLabel}`,
+                  )}
+                  aria-label={bi(
+                    `Switch chat layout (current: ${activeLayoutMeta.fullLabel})`,
+                    `Đổi bố cục chat (hiện tại: ${activeLayoutMeta.fullLabel})`,
+                  )}>
+                  <svg
+                    width="11"
+                    height="11"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true">
+                    <rect x="3" y="4" width="18" height="16" rx="2" />
+                    <path d="M9 4v16" />
+                    <path d="M15 4v16" />
+                  </svg>
+                  <span>{activeLayoutMeta.shortLabel}</span>
+                </button>
+
+                {/* 1-Click EN | VI Language Toggle Pill */}
+                <button
+                  type="button"
+                  onClick={handleToggleLanguage}
+                  className="sidebar-setup-chip text-[10px] px-1.5 gap-1"
+                  title={
+                    isVi
+                      ? 'Ngôn ngữ: Tiếng Việt — bấm để chuyển nhanh sang English'
+                      : 'Language: English — click to switch immediately to Tiếng Việt'
+                  }
+                  aria-label={
+                    isVi
+                      ? 'Chuyển ngôn ngữ giao diện sang English'
+                      : 'Switch interface language to Vietnamese'
+                  }>
+                  <span className={cn(!isVi ? 'font-bold text-indigo-600 dark:text-emerald-300' : 'opacity-55')}>
+                    EN
+                  </span>
+                  <span className="opacity-35" aria-hidden="true">
+                    |
+                  </span>
+                  <span className={cn(isVi ? 'font-bold text-indigo-600 dark:text-emerald-300' : 'opacity-55')}>
+                    VI
+                  </span>
+                </button>
+              </div>
             </div>
           </div>
 
@@ -1332,16 +1558,19 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
               </div>
             )}
 
-            {/* Inline Server Drawer / Disconnected Prompt + 3-Tab Pill Switcher */}
+            {/* Inline Server Drawer / Disconnected Prompt + 4-Tab Pill Switcher */}
             <div className="px-2.5 pt-2.5 pb-2 space-y-2 flex-shrink-0">
               {/* Execution mode + Host/OS + Hub security status strip */}
               <div className="panel-mode-strip">
                 <button
                   type="button"
                   className={cn('exec-mode-chip', `mode-${executionMode}`)}
-                  title={`${EXECUTION_MODE_CHIP[executionMode].title} — bấm để đổi trong Cài đặt`}
+                  title={bi(
+                    `${activeExecChip.titleEn} — click to change in Settings`,
+                    `${activeExecChip.titleVi} — bấm để đổi trong Cài đặt`,
+                  )}
                   onClick={() => setActiveTab('settings')}>
-                  {EXECUTION_MODE_CHIP[executionMode].label}
+                  {isVi ? activeExecChip.labelVi : activeExecChip.labelEn}
                 </button>
                 <div className="flex items-center gap-1 min-w-0">
                   {(() => {
@@ -1354,6 +1583,7 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
                         : null,
                       hubHealth?.activeEditor ? `Editor: ${hubHealth.activeEditor}` : null,
                       hubHealth?.browserFamily ? `Browser: ${hubHealth.browserFamily}` : null,
+                      hubHealth?.version ? `Hub: v${hubHealth.version}` : null,
                     ]
                       .filter(Boolean)
                       .join(' · ');
@@ -1370,12 +1600,21 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
                   {hubHealth?.hasSecurity && (
                     <span
                       className={cn('hub-shield-badge', hubHealth.authRequired ? 'secured' : 'guard-only')}
-                      title={[
-                        hubHealth.authRequired ? 'Hub: Bearer token bật' : 'Hub: Bearer token tắt (chỉ Origin guard)',
-                        hubHealth.streamableHttp ? 'Transport: Streamable HTTP /mcp + /sse' : 'Transport: SSE /sse',
-                        `CSRF chặn: ${hubHealth.blockedOrigins} · Auth chặn: ${hubHealth.blockedAuth}`,
-                        `Đường dẫn mật chặn: ${hubHealth.blockedPaths} · Secret đã che: ${hubHealth.redactedSecrets}`,
-                      ].join('\n')}>
+                      title={
+                        isVi
+                          ? [
+                              hubHealth.authRequired ? 'Hub: Bearer token bật' : 'Hub: Bearer token tắt (chỉ Origin guard)',
+                              hubHealth.streamableHttp ? 'Transport: Streamable HTTP /mcp + /sse' : 'Transport: SSE /sse',
+                              `CSRF chặn: ${hubHealth.blockedOrigins} · Auth chặn: ${hubHealth.blockedAuth}`,
+                              `Đường dẫn mật chặn: ${hubHealth.blockedPaths} · Secret đã che: ${hubHealth.redactedSecrets}`,
+                            ].join('\n')
+                          : [
+                              hubHealth.authRequired ? 'Hub: Bearer token enabled' : 'Hub: Bearer token off (Origin guard only)',
+                              hubHealth.streamableHttp ? 'Transport: Streamable HTTP /mcp + /sse' : 'Transport: SSE /sse',
+                              `CSRF blocked: ${hubHealth.blockedOrigins} · Auth blocked: ${hubHealth.blockedAuth}`,
+                              `Sensitive paths blocked: ${hubHealth.blockedPaths} · Secrets redacted: ${hubHealth.redactedSecrets}`,
+                            ].join('\n')
+                      }>
                       <svg
                         width="11"
                         height="11"
@@ -1401,7 +1640,7 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
               />
               <ConsentBanner />
 
-              <div className="sidebar-tabs-pill" role="tablist" aria-label="Sidebar sections">
+              <div className="sidebar-tabs-pill" role="tablist" aria-label={bi('Sidebar sections', 'Các mục thanh bên')}>
                 <button
                   type="button"
                   role="tab"
@@ -1424,16 +1663,16 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
                   className={cn('sidebar-tab-btn', activeTab === 'instructions' && 'active')}
                   title={t('sidebar.tabInstructions')}
                   onClick={() => setActiveTab('instructions')}>
-                  Rules
+                  {bi('Rules', 'Quy tắc')}
                 </button>
                 <button
                   type="button"
                   role="tab"
                   aria-selected={activeTab === 'stats'}
                   className={cn('sidebar-tab-btn', activeTab === 'stats' && 'active')}
-                  title="Thống kê phiên & Powertools Dashboard"
+                  title={bi('Session stats & Powertools Dashboard', 'Thống kê phiên & Powertools Dashboard')}
                   onClick={() => setActiveTab('stats')}>
-                  <span>Stats</span>
+                  <span>{bi('Stats', 'Thống kê')}</span>
                   {activeSwarmWorkers > 0 && <span className="sidebar-tab-badge">{activeSwarmWorkers}</span>}
                 </button>
                 <button
@@ -1471,14 +1710,14 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
                       <span aria-hidden="true">👤</span>
                       <span className="truncate">{activeAccountLabel}</span>
                     </span>
-                    <span className="stats-chip muted">Riêng account này</span>
+                    <span className="stats-chip muted">{bi('This account only', 'Riêng tài khoản này')}</span>
                   </div>
 
                   {/* Live Session Telemetry */}
                   <div className="sidebar-glass-card space-y-2">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
-                        Phiên hiện tại
+                        {bi('Current session', 'Phiên hiện tại')}
                       </span>
                       <div className="flex items-center gap-1.5 min-w-0">
                         {liveTelemetry.isStreaming && (
@@ -1495,7 +1734,9 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
 
                     <div className="space-y-1">
                       <div className="flex items-center justify-between text-[11px]">
-                        <span className="text-slate-500 dark:text-slate-400">Ngữ cảnh ước lượng</span>
+                        <span className="text-slate-500 dark:text-slate-400">
+                          {bi('Estimated context', 'Ngữ cảnh ước lượng')}
+                        </span>
                         <span
                           className={cn(
                             'font-semibold tabular-nums',
@@ -1526,7 +1767,9 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
                           ~{formatCompactTokens(liveTelemetry.estContextTokens)} /{' '}
                           {formatCompactTokens(liveTelemetry.maxContextTokens)} tok
                         </span>
-                        <span>{liveTelemetry.sessionTurns} lượt</span>
+                        <span>
+                          {bi(`${liveTelemetry.sessionTurns} turns`, `${liveTelemetry.sessionTurns} lượt`)}
+                        </span>
                       </div>
                     </div>
 
@@ -1536,7 +1779,7 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
                         <span className="stats-metric-value">{formatTtft(liveTelemetry.lastTtftMs)}</span>
                       </div>
                       <div className="stats-metric-box">
-                        <span className="stats-metric-label">Tốc độ</span>
+                        <span className="stats-metric-label">{bi('Speed', 'Tốc độ')}</span>
                         <span className="stats-metric-value">
                           {liveTelemetry.lastTokPerSec !== null ? `${liveTelemetry.lastTokPerSec.toFixed(1)} t/s` : '--'}
                         </span>
@@ -1545,7 +1788,7 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
 
                     {liveTelemetry.rateLimitedMessage && (
                       <div className="stats-alert-banner" role="alert">
-                        <span className="font-semibold">Giới hạn tốc độ:</span>{' '}
+                        <span className="font-semibold">{bi('Rate limit:', 'Giới hạn tốc độ:')}</span>{' '}
                         <span>{liveTelemetry.rateLimitedMessage}</span>
                       </div>
                     )}
@@ -1555,11 +1798,21 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
                   <div className="sidebar-glass-card space-y-2">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
-                        5h: {accountUsageStats.totalTurns5h} · Hôm nay: {accountUsageStats.totalTurnsToday}
+                        {bi(
+                          `5h: ${accountUsageStats.totalTurns5h} · Today: ${accountUsageStats.totalTurnsToday}`,
+                          `5h: ${accountUsageStats.totalTurns5h} · Hôm nay: ${accountUsageStats.totalTurnsToday}`,
+                        )}
                       </span>
-                      <span className={cn('stats-chip', activeSwarmWorkers > 0 ? 'streaming' : 'muted')}>
-                        Swarm: {activeSwarmWorkers > 0 ? `${activeSwarmWorkers} đang chạy` : `${totalSwarmWorkers} tab`}
-                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleOpenDashboard('swarm')}
+                        className={cn('stats-chip cursor-pointer', activeSwarmWorkers > 0 ? 'streaming' : 'muted')}
+                        title={bi('Open Swarm Orchestrator in Dashboard', 'Mở Swarm Orchestrator trong Dashboard')}>
+                        Swarm:{' '}
+                        {activeSwarmWorkers > 0
+                          ? bi(`${activeSwarmWorkers} running`, `${activeSwarmWorkers} đang chạy`)
+                          : bi(`${totalSwarmWorkers} tabs`, `${totalSwarmWorkers} tab`)}
+                      </button>
                     </div>
 
                     {accountUsageStats.byModel.length > 0 ? (
@@ -1585,8 +1838,14 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
                               : '';
                           const rowTitle =
                             row.effectiveLimit5h !== null
-                              ? `${row.model}: ${row.turns5h}/${row.effectiveLimit5h} lượt trong 5h (${row.limitSource === 'cap' ? 'Soft Cap' : 'trần thực tế ghi nhận'}) · Hôm nay: ${row.turnsToday} lượt (~${formatCompactTokens(row.tokensToday)} tok)`
-                              : `${row.model}: 5h ${row.turns5h} lượt · Hôm nay ${row.turnsToday} lượt (~${formatCompactTokens(row.tokensToday)} tok)`;
+                              ? bi(
+                                  `${row.model}: ${row.turns5h}/${row.effectiveLimit5h} turns in 5h (${row.limitSource === 'cap' ? 'Soft Cap' : 'observed limit'}) · Today: ${row.turnsToday} turns (~${formatCompactTokens(row.tokensToday)} tok)`,
+                                  `${row.model}: ${row.turns5h}/${row.effectiveLimit5h} lượt trong 5h (${row.limitSource === 'cap' ? 'Soft Cap' : 'trần thực tế ghi nhận'}) · Hôm nay: ${row.turnsToday} lượt (~${formatCompactTokens(row.tokensToday)} tok)`,
+                                )
+                              : bi(
+                                  `${row.model}: 5h ${row.turns5h} turns · Today ${row.turnsToday} turns (~${formatCompactTokens(row.tokensToday)} tok)`,
+                                  `${row.model}: 5h ${row.turns5h} lượt · Hôm nay ${row.turnsToday} lượt (~${formatCompactTokens(row.tokensToday)} tok)`,
+                                );
                           return (
                             <div key={row.model} className="space-y-0.5" title={rowTitle}>
                               <div className="flex items-center justify-between gap-2 text-[11px]">
@@ -1595,7 +1854,7 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
                                 </span>
                                 <span className="shrink-0 tabular-nums text-slate-500 dark:text-slate-400">
                                   5h: {row.turns5h}
-                                  {limitLabel} · Hôm nay: {row.turnsToday}
+                                  {limitLabel} · {bi('Today', 'Hôm nay')}: {row.turnsToday}
                                 </span>
                               </div>
                               <div className="stats-mini-bar-track">
@@ -1610,18 +1869,24 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
                       </div>
                     ) : (
                       <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                        Chưa có lượt chat nào của tài khoản này trong 5h / hôm nay.
+                        {bi(
+                          'No chat turns recorded for this account in the last 5h / today.',
+                          'Chưa có lượt chat nào của tài khoản này trong 5h / hôm nay.',
+                        )}
                       </p>
                     )}
 
                     <p className="text-[10px] text-slate-400 dark:text-slate-500">
-                      Đo riêng cho tài khoản đang đăng nhập (không cộng dồn tài khoản khác).
+                      {bi(
+                        'Measured exclusively for the signed-in account (never pooled across accounts).',
+                        'Đo riêng cho tài khoản đang đăng nhập (không cộng dồn tài khoản khác).',
+                      )}
                     </p>
                   </div>
 
                   {/* Primary Powertools Dashboard CTA */}
                   <button type="button" onClick={() => handleOpenDashboard()} className="sidebar-dashboard-cta">
-                    <span>Mở Powertools Dashboard</span>
+                    <span>{bi('Open Powertools Dashboard', 'Mở Powertools Dashboard')}</span>
                     <span aria-hidden="true">↗</span>
                   </button>
                 </div>
@@ -1652,14 +1917,20 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
         }}
         aria-label={
           sidebarVisible
-            ? 'Thu gọn bảng điều khiển Supper Assistant GE'
-            : `Mở bảng điều khiển Supper Assistant GE (${getServerStatusLabel()})`
+            ? bi('Collapse Supper Assistant GE panel', 'Thu gọn bảng điều khiển Supper Assistant GE')
+            : bi(
+                `Open Supper Assistant GE panel (${getServerStatusLabel()})`,
+                `Mở bảng điều khiển Supper Assistant GE (${getServerStatusLabel()})`,
+              )
         }
         aria-expanded={sidebarVisible}
         title={
           sidebarVisible
-            ? 'Bấm để thu gọn • Kéo để di chuyển'
-            : `Supper Assistant GE (${getServerStatusLabel()}${effectiveStatus === 'connected' ? ` · ${availableTools.length} tools` : ''}) • Kéo để di chuyển`
+            ? bi('Click to collapse • Drag to move', 'Bấm để thu gọn • Kéo để di chuyển')
+            : bi(
+                `Supper Assistant GE v${extVersion} (${getServerStatusLabel()}${effectiveStatus === 'connected' ? ` · ${availableTools.length} tools` : ''}) • Drag to move`,
+                `Supper Assistant GE v${extVersion} (${getServerStatusLabel()}${effectiveStatus === 'connected' ? ` · ${availableTools.length} tools` : ''}) • Kéo để di chuyển`,
+              )
         }>
         {brandEmblem(20, 'mcp-emblem-orb-grad')}
         <span

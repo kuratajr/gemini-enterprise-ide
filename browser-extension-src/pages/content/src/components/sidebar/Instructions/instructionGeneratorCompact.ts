@@ -37,6 +37,7 @@ const WEBCODEX_CORE_ORDER = [
 ] as const;
 
 export const IDE_CORE_ORDER = [
+  'repo_read_files',
   'repo_read_file',
   'repo_search_text',
   'repo_patch_file',
@@ -419,14 +420,11 @@ const isClaudeHost = (): boolean => {
 
 const getCurrentHost = (): string => (typeof location !== 'undefined' ? location.hostname : '');
 
-const CALL_FORMAT = `CALL FORMAT
+const CALL_FORMAT = `CALL FORMAT (1 JSON line/call; omit "args" if empty)
 \`\`\`jsonl
-{"type": "function_call_start", "name": "TOOL_NAME", "call_id": 1}
-{"type": "description", "text": "one line on why"}
-{"type": "parameter", "key": "PARAM", "value": "VALUE"}
-{"type": "function_call_end", "call_id": 1}
+{"tool":"TOOL_NAME","id":1,"args":{"PARAM":"VALUE"}}
 \`\`\`
-Scalars inline; objects/arrays as valid JSON.`;
+Multiple calls = multiple lines in one block (incrementing id).`;
 
 /**
  * Minimal primer emitted when a user attaches page/tab content without full MCP instructions.
@@ -463,11 +461,9 @@ const formatReminderBody = (coreList: string[], deferredCount: number, wcHint: s
       ? `Core: ${coreNames}${moreHint}. Bare tool_lookup/get_tool_schema for other tools/optional params.`
       : `Tools: ${deferredCount} available via tool_lookup. Bare tool_lookup/get_tool_schema for tools/optional params.`;
   return `[MCP SuperAssistant reminder]
-Emit raw \`\`\`jsonl call(s) (no Python/tool_code), incrementing call_id, then STOP for <function_result> (never fabricate):
+Emit raw \`\`\`jsonl (1 line/call, no Python/tool_code), incrementing id, then STOP for <function_result> (never fabricate):
 \`\`\`jsonl
-{"type": "function_call_start", "name": "TOOL_NAME", "call_id": 1}
-{"type": "parameter", "key": "PARAM", "value": "VALUE"}
-{"type": "function_call_end", "call_id": 1}
+{"tool":"TOOL_NAME","id":1,"args":{"PARAM":"VALUE"}}
 \`\`\`
 ${summaryLine}${wcHint}${rtkHint}`;
 };

@@ -29,17 +29,18 @@ export interface AutomationProfilePreset {
 }
 
 export const AUTOMATION_PROFILE_PRESETS: Record<AutomationProfile, AutomationProfilePreset> = {
+  hyper: { autoExecuteDelay: 0, autoInsertDelay: 0, autoSubmitDelay: 0 },
   turbo: { autoExecuteDelay: 0, autoInsertDelay: 0, autoSubmitDelay: 0 },
   balanced: { autoExecuteDelay: 0.3, autoInsertDelay: 0.2, autoSubmitDelay: 0.5 },
   careful: { autoExecuteDelay: 2, autoInsertDelay: 2, autoSubmitDelay: 2 },
 };
 
 export function isAutomationProfile(value: unknown): value is AutomationProfile {
-  return value === 'turbo' || value === 'balanced' || value === 'careful';
+  return value === 'hyper' || value === 'turbo' || value === 'balanced' || value === 'careful';
 }
 
 export function normalizeAutomationProfile(value: unknown): AutomationProfile {
-  return isAutomationProfile(value) ? value : 'turbo';
+  return isAutomationProfile(value) ? value : 'hyper';
 }
 
 function getBrowserApi(): any {
@@ -121,10 +122,10 @@ export const initialUserPreferences: UserPreferences = {
   promptMode: 'compact', // Default to the token-efficient compact generator
   autoDiscovery: true,   // Auto-run discovery meta-tools even when autoExecute is off
   useRtkWithWebCodex: false, // Opt-in: add RTK guidance for WebCodex projects
-  automationProfile: 'turbo',
-  autoInsertDelay: 0,  // Default delay in seconds (Turbo)
-  autoExecuteDelay: 0, // Default delay in seconds (Turbo)
-  autoSubmitDelay: 0,  // Default delay in seconds (Turbo)
+  automationProfile: 'hyper',
+  autoInsertDelay: 0,  // Default delay in seconds (Hyper)
+  autoExecuteDelay: 0, // Default delay in seconds (Hyper)
+  autoSubmitDelay: 0,  // Default delay in seconds (Hyper)
 };
 
 const initialState: Omit<UIState, 'toggleSidebar' | 'toggleMinimize' | 'resizeSidebar' | 'setSidebarVisibility' | 'updatePreferences' | 'addNotification' | 'addRemoteNotification' | 'removeNotification' | 'dismissNotification' | 'clearNotifications' | 'openModal' | 'closeModal' | 'setGlobalLoading' | 'setTheme' | 'setMCPEnabled'> = {
@@ -416,13 +417,13 @@ export const useUIStore = create<UIState>()(
             ...persistedPrefs,
             ...(isLegacyDefaultDelays
               ? {
-                  automationProfile: 'turbo' as AutomationProfile,
-                  ...AUTOMATION_PROFILE_PRESETS.turbo,
+                  automationProfile: 'hyper' as AutomationProfile,
+                  ...AUTOMATION_PROFILE_PRESETS.hyper,
                 }
               : {
                   automationProfile: hasStoredProfile
                     ? persistedPrefs.automationProfile
-                    : current.preferences.automationProfile ?? 'turbo',
+                    : current.preferences.automationProfile ?? 'hyper',
                 }),
           };
           return {
