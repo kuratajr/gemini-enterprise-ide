@@ -46,7 +46,9 @@ export function buildBrowserSpecificSettings(isFirefox: boolean) {
     browser_specific_settings: {
       gecko: {
         // Project-owned add-on ID; never the upstream mcpsuperassistant.ai address.
-        id: 'mcp-superassistant-g@andrewngcanton-gif.github.io',
+        id: 'supper-assistant-ge@kuratajr.github.io',
+        // Guarantees MV3 optional_host_permissions, scripting, host_permissions, and ESM background.type: 'module'.
+        strict_min_version: '121.0',
         // Firefox 140+ built-in consent; telemetry.ts honours it.
         data_collection_permissions: { required: ['none'], optional: ['technicalAndInteraction'] },
       },

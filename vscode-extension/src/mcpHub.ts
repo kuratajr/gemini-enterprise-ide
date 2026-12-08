@@ -47,6 +47,29 @@ import {
   execProcessBounded,
   tryRipgrepSearch,
 } from './hubExecAndJobs.ts';
+import {
+  TerminalSessionManager,
+  type TerminalInfo,
+  type TerminalShellKind,
+  type TerminalSignalKind,
+} from './hubTerminals.ts';
+import {
+  getDefaultHubConfigPath,
+  readHubSharedConfig,
+  type HubSharedConfig,
+} from './hubConfigStore.ts';
+import {
+  listTmuxPanes,
+  readTmuxPaneOutput,
+  runInTmuxPane,
+  sendTmuxInput,
+} from './tmuxObserver.ts';
+import {
+  detectAndRunCliDiagnostics,
+  openFileInExternalEditor,
+  queryNeovimContext,
+  type SupportedEditor,
+} from './editorAdapters.ts';
 
 export interface McpHubOptions {
   port: number;
@@ -60,6 +83,27 @@ export interface McpHubOptions {
   isSensitiveReadAllowed?: () => boolean;
   /** Require `Authorization: Bearer <token>` (or `?token=`) on /mcp, /sse, /message and /v1/bridge/info. Default false. */
   requireBearerAuth?: boolean;
+  /** Enable interactive terminal tools (terminal_*). Default true. */
+  isTerminalControlEnabled?: () => boolean;
+  /** Restrict terminal tools to read-only inspection (terminal_list, terminal_read_output only). Default false. */
+  isTerminalReadOnly?: () => boolean;
+  /** Host runtime mode ('vscode' extension vs standalone 'daemon'). Default 'vscode'. */
+  hostMode?: 'vscode' | 'daemon';
+  /** Override path to shared ~/.gemini-enterprise-ide/config.json. */
+  getSharedConfigPath?: () => string;
+  /** Preferred external editor for editor_open_file / fallback open. */
+  getPreferredEditor?: () => SupportedEditor;
+  /** Optional Neovim RPC socket/pipe path for diagnostics & external open. */
+  getNvimSocket?: () => string;
+  /** Include live tmux panes in terminal_list / terminal_* tools. Default true. */
+  isTmuxObserverEnabled?: () => boolean;
+  onManagedTerminalOpen?: (
+    info: TerminalInfo,
+    writeToStdin: (data: string) => void,
+    closeTerminal: () => Promise<void>,
+  ) => void;
+  onManagedTerminalOutput?: (terminalId: string, rawChunk: string) => void;
+  onManagedTerminalExit?: (terminalId: string, exitCode: number | null) => void;
   /** Directory holding hub-token, audit logs, undo snapshots, job state and empty git hooks. Default ~/.gemini-enterprise-ide. */
   securityStateDir?: string;
   /** Persist audit JSONL and async job history to disk under securityStateDir. Default true. */
@@ -75,15 +119,37 @@ export interface McpHubJobsSummary {
   total: number;
 }
 
+export interface McpHubTerminalsSummary {
+  managed: number;
+  running: number;
+  total: number;
+  items: Array<{
+    id: string;
+    kind: 'managed' | 'vscode' | 'tmux';
+    name: string;
+    shell: string;
+    cwd: string;
+    status: string;
+    lastCommand: string | null;
+    bufferedBytes: number;
+  }>;
+}
+
 export interface McpHubStatus {
   role: 'leader' | 'standby' | 'stopped';
   port: number;
   activeSessions: number;
   lastError: string | null;
+  version?: string;
+  platform?: NodeJS.Platform;
+  arch?: string;
+  hostMode?: 'vscode' | 'daemon';
+  activeEditor?: string;
   extraServers?: AggregatedServerStatus[];
   authRequired?: boolean;
   security?: HubSecurityMetrics;
   jobs?: McpHubJobsSummary;
+  terminals?: McpHubTerminalsSummary;
   undoCount?: number;
 }
 
@@ -143,7 +209,7 @@ class PathPolicyError extends Error {
 }
 
 const HUB_SERVER_NAME = 'gemini-enterprise-ide';
-const HUB_SERVER_VERSION = '0.4.0';
+const HUB_SERVER_VERSION = '0.6.0';
 const MAX_MCP_BODY_BYTES = 8 * 1024 * 1024;
 const MAX_JSONRPC_BATCH = 64;
 const MAX_STREAMABLE_SESSIONS = 256;
@@ -156,6 +222,23 @@ const EXEC_TOOL_STREAM_BYTES = 32 * 1024;
 const SAFE_SESSION_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 const SAFE_UNDO_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const SAFE_JOB_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const SAFE_TERMINAL_ID_RE = /^[A-Za-z0-9.%_:-]{1,128}$/;
+const ALLOWED_TERMINAL_SHELLS = new Set<string>(['auto', 'powershell', 'cmd', 'zsh', 'bash', 'sh']);
+const ALLOWED_TERMINAL_SIGNALS = new Set<string>(['ctrl+c', 'ctrl+d', 'enter', 'escape']);
+const SUPPORTED_EXTERNAL_EDITORS = new Set<string>([
+  'auto',
+  'vscode',
+  'cursor',
+  'nvim',
+  'vim',
+  'idea',
+  'webstorm',
+  'pycharm',
+  'zed',
+  'subl',
+  'none',
+]);
+const SUPPORTED_DIAG_TOOLS = new Set<string>(['auto', 'tsc', 'ruff', 'go', 'cargo']);
 const REGISTRY_CACHE_TTL_MS = 1_500;
 const AUTOSCAN_CACHE_TTL_MS = 5_000;
 const SEARCH_CONCURRENCY = 16;
@@ -1746,6 +1829,194 @@ export const HUB_TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'terminal_list',
+    annotations: ANN_READ,
+    description:
+      'List active interactive terminals across Hub-managed persistent shells (term-*), open VS Code Integrated Terminals (vsc-term-*), and live tmux panes (tmux-%*).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspaceId: {
+          type: 'string',
+          description: 'Optional VS Code instance ID or workspace folder name.',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'terminal_open',
+    annotations: ANN_WRITE,
+    description:
+      'Open a new persistent interactive shell terminal (PowerShell, cmd, zsh, bash, or sh) inside a path-jailed workspace directory, preserving cwd and env across calls and mirroring inside VS Code.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: 'Optional display name for the terminal.' },
+        cwd: { type: 'string', description: 'Optional working directory inside an allowed workspace root.' },
+        shell: {
+          type: 'string',
+          enum: ['auto', 'powershell', 'cmd', 'zsh', 'bash', 'sh'],
+          description: 'Shell kind to launch (default: "auto").',
+        },
+        workspaceId: {
+          type: 'string',
+          description: 'Optional VS Code instance ID, workspace folder name, or repo name.',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'terminal_run',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+    description:
+      'Run a command in an interactive terminal (a managed term-* shell, live VS Code terminal vsc-term-*, live tmux pane tmux-%*, or automatically reusing/opening a matching managed terminal for cwd). Supports interactive prompts and waitForPattern.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        command: { type: 'string', description: 'Command text to execute inside the terminal.' },
+        terminalId: { type: 'string', description: 'Optional target terminal ID (term-*, vsc-term-*, or tmux-%*). When omitted, reuses the most recent matching running managed terminal or opens one.' },
+        cwd: { type: 'string', description: 'Optional path-jailed working directory when opening/selecting a managed terminal.' },
+        shell: {
+          type: 'string',
+          enum: ['auto', 'powershell', 'cmd', 'zsh', 'bash', 'sh'],
+          description: 'Optional shell kind when opening/matching a managed terminal (default: "auto").',
+        },
+        waitMs: { type: 'integer', minimum: 100, maximum: 30000, description: 'Maximum milliseconds to wait for command completion or pattern (default: 8000).' },
+        waitForPattern: { type: 'string', description: 'Optional regex pattern to return early as soon as matching output appears (e.g., dev server ready or prompt).' },
+        idleMs: { type: 'integer', minimum: 50, maximum: 10000, description: 'Optional idle settle window after output stops before returning.' },
+        workspaceId: { type: 'string', description: 'Optional VS Code instance ID, workspace folder name, or repo name.' },
+      },
+      required: ['command'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'terminal_send_input',
+    annotations: ANN_WRITE,
+    description:
+      'Send stdin text, Enter, Escape, Ctrl+C interrupt, or Ctrl+D EOF to a running interactive terminal (managed term-*, VS Code vsc-term-*, or tmux pane tmux-%*).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        terminalId: { type: 'string', description: 'Target terminal ID (term-*, vsc-term-*, or tmux-%*).' },
+        text: { type: 'string', description: 'Optional text to write to terminal stdin.' },
+        appendNewline: { type: 'boolean', description: 'Append newline after text when true (default: true when text is provided).' },
+        signal: {
+          type: 'string',
+          enum: ['ctrl+c', 'ctrl+d', 'enter', 'escape'],
+          description: 'Optional terminal control signal to send.',
+        },
+        waitMs: { type: 'integer', minimum: 50, maximum: 15000, description: 'Milliseconds to wait for output delta after sending input (default: 300).' },
+        workspaceId: { type: 'string', description: 'Optional VS Code instance ID or workspace folder name.' },
+      },
+      required: ['terminalId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'terminal_read_output',
+    annotations: ANN_READ,
+    description:
+      'Read incremental buffered output (via sinceOffset or tail lastLines) from a managed (term-*), VS Code (vsc-term-*), or tmux (tmux-%*) terminal, optionally waiting for new output or a regex pattern.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        terminalId: { type: 'string', description: 'Target terminal ID (term-*, vsc-term-*, or tmux-%*).' },
+        sinceOffset: { type: 'integer', minimum: 0, description: 'Byte offset returned by a previous call to read only new output.' },
+        lastLines: { type: 'integer', minimum: 1, maximum: 2000, description: 'Return only the trailing N lines.' },
+        waitMs: { type: 'integer', minimum: 50, maximum: 30000, description: 'Optional milliseconds to wait for new output or waitForPattern.' },
+        waitForPattern: { type: 'string', description: 'Optional regex pattern to wait for in terminal output.' },
+        rawAnsi: { type: 'boolean', description: 'Preserve raw ANSI escape codes instead of stripping them (default: false).' },
+        workspaceId: { type: 'string', description: 'Optional VS Code instance ID or workspace folder name.' },
+      },
+      required: ['terminalId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'terminal_close',
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+    description: 'Terminate and close a managed (term-*) or VS Code user terminal (vsc-term-*).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        terminalId: { type: 'string', description: 'Target terminal ID (term-* or vsc-term-*).' },
+        workspaceId: { type: 'string', description: 'Optional VS Code instance ID or workspace folder name.' },
+      },
+      required: ['terminalId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'project_diagnostics',
+    annotations: ANN_READ,
+    description:
+      'Get compiler/linter diagnostics across any workspace or directory: checks live VS Code diagnostics first (when tool="auto" and a VS Code window owns the workspace), then Neovim RPC diagnostics if configured, or falls back to CLI diagnostics (tsc, ruff, go vet, cargo check).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: {
+          type: 'string',
+          description: 'Optional file or directory path inside an allowed workspace root.',
+        },
+        tool: {
+          type: 'string',
+          enum: ['auto', 'tsc', 'ruff', 'go', 'cargo'],
+          description: 'Diagnostics runner to use (default: "auto").',
+        },
+        maxItems: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 200,
+          description: 'Maximum diagnostic items to return (default: 100).',
+        },
+        workspaceId: {
+          type: 'string',
+          description: 'Optional VS Code instance ID, workspace folder name, or repo name.',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'editor_open_file',
+    annotations: ANN_UI,
+    description:
+      'Open a path-jailed workspace file in the owning live VS Code window (when editor is "auto" or "vscode") or in the configured/detected external editor (Cursor, Neovim, JetBrains, Zed, Sublime, or "none").',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: {
+          type: 'string',
+          description: 'Absolute path or path relative to the target workspace.',
+        },
+        line: {
+          type: 'integer',
+          minimum: 1,
+          description: 'Optional 1-based line number to reveal.',
+        },
+        column: {
+          type: 'integer',
+          minimum: 1,
+          description: 'Optional 1-based column number.',
+        },
+        editor: {
+          type: 'string',
+          enum: ['auto', 'vscode', 'cursor', 'nvim', 'vim', 'idea', 'webstorm', 'pycharm', 'zed', 'subl', 'none'],
+          description: 'Optional external editor override (default: Hub configured editor or "auto").',
+        },
+        workspaceId: {
+          type: 'string',
+          description: 'Optional VS Code instance ID, workspace folder name, or repo name.',
+        },
+      },
+      required: ['path'],
+      additionalProperties: false,
+    },
+  },
 ] as const;
 
 export class McpHubLeader {
@@ -1759,6 +2030,9 @@ export class McpHubLeader {
   private readonly undo: UndoManager;
   private jobQueue: HubJobQueue;
   private jobQueueStopped = false;
+  private terminals: TerminalSessionManager;
+  private terminalsStopped = false;
+  private readonly vscTerminalOwnerCache = new Map<string, string>();
   private emptyGitHooksDir: string | null = null;
   private tempHooksParentDir: string | null = null;
   private readonly streamableSessions = new Map<string, { createdAt: number; lastSeenAt: number }>();
@@ -1791,6 +2065,12 @@ export class McpHubLeader {
     autoScanRef: DiscoveredRepo[];
     ctx: WorkspaceContext;
   } | null = null;
+  private cachedSharedConfig: {
+    path: string;
+    mtimeMs: number;
+    size: number;
+    config: HubSharedConfig | null;
+  } | null = null;
 
   constructor(options: McpHubOptions) {
     this.options = options;
@@ -1811,6 +2091,7 @@ export class McpHubLeader {
       ...(this.persistSecurityState ? { snapshotDir: path.join(this.stateDir, 'undo') } : {}),
     });
     this.jobQueue = this.createJobQueue();
+    this.terminals = this.createTerminalManager();
     this.aggregator = new McpAggregator({
       log: msg => this.logMsg(msg),
       onChange: () => {
@@ -1825,6 +2106,36 @@ export class McpHubLeader {
       statePath: this.persistSecurityState ? path.join(this.stateDir, 'jobs.json') : null,
       redactFn: text => redactSecrets(text, this.getLiveSecretStrings()),
       onRedacted: n => this.audit.addRedactedSecrets(n),
+    });
+  }
+
+  private createTerminalManager(): TerminalSessionManager {
+    return new TerminalSessionManager({
+      redactFn: text => redactSecrets(text, this.getLiveSecretStrings()),
+      onRedacted: n => this.audit.addRedactedSecrets(n),
+      onTerminalOpen: (info, writeToStdin, closeTerminal) => {
+        this.emitState();
+        try {
+          this.options.onManagedTerminalOpen?.(info, writeToStdin, closeTerminal);
+        } catch (err: unknown) {
+          this.logMsg(`onManagedTerminalOpen error: ${(err as Error)?.message || err}`);
+        }
+      },
+      onTerminalOutput: (terminalId, rawChunk) => {
+        try {
+          this.options.onManagedTerminalOutput?.(terminalId, rawChunk);
+        } catch {
+          // ignore mirror errors
+        }
+      },
+      onTerminalExit: (terminalId, exitCode) => {
+        this.emitState();
+        try {
+          this.options.onManagedTerminalExit?.(terminalId, exitCode);
+        } catch {
+          // ignore mirror errors
+        }
+      },
     });
   }
 
@@ -1887,15 +2198,22 @@ export class McpHubLeader {
 
   public getStatus(): McpHubStatus {
     this.pruneExpiredStreamableSessions();
+    this.refreshSharedConfigSync();
     return {
       role: this.role,
       port: this.boundPort,
       activeSessions: this.sessions.size + this.streamableSessions.size,
       lastError: this.lastError,
+      version: HUB_SERVER_VERSION,
+      platform: process.platform,
+      arch: process.arch,
+      hostMode: this.getHostMode(),
+      activeEditor: this.getActiveEditorLabel(),
       extraServers: this.aggregator.getServerStatuses(),
       authRequired: this.auth.isEnabled(),
       security: this.audit.getMetrics(),
       jobs: this.jobQueue.getSummary(),
+      terminals: this.terminals.getSummary(),
       undoCount: this.undo.count(),
     };
   }
@@ -1939,6 +2257,10 @@ export class McpHubLeader {
       this.jobQueue = this.createJobQueue();
       this.jobQueueStopped = false;
     }
+    if (this.terminalsStopped) {
+      this.terminals = this.createTerminalManager();
+      this.terminalsStopped = false;
+    }
 
     if (this.role === 'leader' && this.httpServerV4) {
       return this.getStatus();
@@ -1972,6 +2294,9 @@ export class McpHubLeader {
 
     this.jobQueueStopped = true;
     await this.jobQueue.stopAll();
+    this.terminalsStopped = true;
+    this.vscTerminalOwnerCache.clear();
+    await this.terminals.disposeAll();
     await this.undo.dispose();
     await this.aggregator.stopAll();
 
@@ -1997,6 +2322,7 @@ export class McpHubLeader {
     this.cachedRegistry = null;
     this.cachedAutoScan = null;
     this.cachedWorkspaceCtx = null;
+    this.cachedSharedConfig = null;
     await this.audit.flush();
     this.emitState();
   }
@@ -2541,6 +2867,7 @@ export class McpHubLeader {
 
       if (method === 'GET' && url.pathname === '/health') {
         this.pruneExpiredStreamableSessions();
+        this.refreshSharedConfigSync();
         const builtInTools = HUB_TOOLS.length;
         const aggregatedTools = this.aggregator.listAggregatedTools().length;
         this.sendJsonResponse(
@@ -2555,10 +2882,15 @@ export class McpHubLeader {
             builtInTools,
             aggregatedTools,
             tools: builtInTools + aggregatedTools,
+            platform: process.platform,
+            arch: process.arch,
+            hostMode: this.getHostMode(),
+            activeEditor: this.getActiveEditorLabel(),
             streamableHttp: true,
             authRequired: this.auth.isEnabled(),
             security: this.audit.getMetrics(),
             jobs: this.jobQueue.getSummary(),
+            terminals: this.terminals.getSummary(),
             undoCount: this.undo.count(),
             extraServers: this.aggregator.getServerStatuses(),
           },
@@ -2605,6 +2937,7 @@ export class McpHubLeader {
             ...(ann ? { annotations: ann } : {}),
           };
         });
+        this.refreshSharedConfigSync();
         this.sendJsonResponse(
           res,
           200,
@@ -2613,12 +2946,18 @@ export class McpHubLeader {
             server: HUB_SERVER_NAME,
             version: HUB_SERVER_VERSION,
             port: this.boundPort,
+            platform: process.platform,
+            arch: process.arch,
+            hostMode: this.getHostMode(),
+            activeEditor: this.getActiveEditorLabel(),
             streamableHttp: true,
             authRequired: this.auth.isEnabled(),
+            builtInTools: HUB_TOOLS.length,
             toolCount: tools.length,
             tools,
             security: this.audit.getMetrics(),
             jobs: this.jobQueue.getSummary(),
+            terminals: this.terminals.getSummary(),
             undoCount: this.undo.count(),
           },
           { 'Cache-Control': 'no-store' },
@@ -2748,6 +3087,152 @@ export class McpHubLeader {
     return getDefaultRegistryPath(this.options.registryPath);
   }
 
+  private getSharedConfigPath(): string | null {
+    if (this.options.getSharedConfigPath) {
+      try {
+        const val = this.options.getSharedConfigPath();
+        return typeof val === 'string' && val.trim().length > 0 ? path.resolve(val.trim()) : null;
+      } catch {
+        return null;
+      }
+    }
+    const envConfig = process.env.GEMINI_IDE_CONFIG;
+    if (typeof envConfig === 'string' && envConfig.trim().length > 0) {
+      return getDefaultHubConfigPath();
+    }
+    if (this.options.securityStateDir) {
+      return path.join(this.stateDir, 'config.json');
+    }
+    if (!this.persistSecurityState) {
+      return null;
+    }
+    return getDefaultHubConfigPath();
+  }
+
+  private refreshSharedConfigSync(): HubSharedConfig | null {
+    const cfgPath = this.getSharedConfigPath();
+    if (!cfgPath) return null;
+    let mtimeMs = -1;
+    let size = -1;
+    try {
+      const st = fs.statSync(cfgPath);
+      mtimeMs = st.mtimeMs;
+      size = st.size;
+    } catch {
+      // Missing config.json -> sentinel (-1, -1)
+    }
+    if (
+      this.cachedSharedConfig &&
+      this.cachedSharedConfig.path === cfgPath &&
+      this.cachedSharedConfig.mtimeMs === mtimeMs &&
+      this.cachedSharedConfig.size === size
+    ) {
+      return this.cachedSharedConfig.config;
+    }
+    const config = mtimeMs === -1 ? null : readHubSharedConfig(cfgPath);
+    this.cachedSharedConfig = { path: cfgPath, mtimeMs, size, config };
+    return config;
+  }
+
+  private async loadSharedConfigCached(): Promise<HubSharedConfig | null> {
+    const cfgPath = this.getSharedConfigPath();
+    if (!cfgPath) return null;
+    let mtimeMs = -1;
+    let size = -1;
+    try {
+      const st = await fs.promises.stat(cfgPath);
+      mtimeMs = st.mtimeMs;
+      size = st.size;
+    } catch {
+      // Missing config.json -> sentinel (-1, -1)
+    }
+    if (
+      this.cachedSharedConfig &&
+      this.cachedSharedConfig.path === cfgPath &&
+      this.cachedSharedConfig.mtimeMs === mtimeMs &&
+      this.cachedSharedConfig.size === size
+    ) {
+      return this.cachedSharedConfig.config;
+    }
+    const config = mtimeMs === -1 ? null : readHubSharedConfig(cfgPath);
+    this.cachedSharedConfig = { path: cfgPath, mtimeMs, size, config };
+    return config;
+  }
+
+  private getHostMode(): 'vscode' | 'daemon' {
+    return this.options.hostMode === 'daemon' ? 'daemon' : 'vscode';
+  }
+
+  private getPreferredEditorSetting(): SupportedEditor {
+    if (this.options.getPreferredEditor) {
+      try {
+        const val = this.options.getPreferredEditor();
+        if (typeof val === 'string' && SUPPORTED_EXTERNAL_EDITORS.has(val)) {
+          return val as SupportedEditor;
+        }
+      } catch {
+        // ignore option lookup failure
+      }
+    }
+    const cachedCfg = this.refreshSharedConfigSync();
+    if (cachedCfg && SUPPORTED_EXTERNAL_EDITORS.has(cachedCfg.editor)) {
+      return cachedCfg.editor as SupportedEditor;
+    }
+    return 'auto';
+  }
+
+  private getNvimSocketSetting(): string {
+    if (this.options.getNvimSocket) {
+      try {
+        const val = this.options.getNvimSocket();
+        if (typeof val === 'string') return val.trim();
+      } catch {
+        // ignore option lookup failure
+      }
+    }
+    return this.refreshSharedConfigSync()?.nvimSocket ?? '';
+  }
+
+  private getActiveEditorLabel(): string {
+    if (this.getHostMode() === 'vscode') {
+      return 'vscode';
+    }
+    const pref = this.getPreferredEditorSetting();
+    if (pref !== 'auto') {
+      return pref;
+    }
+    const live = this.cachedRegistry?.instances;
+    if (live && live.length > 0) {
+      return 'vscode';
+    }
+    if (this.getNvimSocketSetting().length > 0) {
+      return 'nvim';
+    }
+    return 'auto';
+  }
+
+  private isTmuxObserverEnabled(): boolean {
+    if (this.options.isTmuxObserverEnabled) {
+      try {
+        return this.options.isTmuxObserverEnabled() !== false;
+      } catch {
+        return true;
+      }
+    }
+    const cfg = this.refreshSharedConfigSync();
+    if (cfg) {
+      return cfg.enableTmuxObserver;
+    }
+    return true;
+  }
+
+  private getTmuxRedactionOpts() {
+    return {
+      redactFn: (text: string) => redactSecrets(text, this.getLiveSecretStrings()),
+      onRedacted: (n: number) => this.audit.addRedactedSecrets(n),
+    };
+  }
+
   private getRawAutoScanRoots(): string[] {
     try {
       const val = this.options.getAutoScanRoots();
@@ -2802,7 +3287,21 @@ export class McpHubLeader {
       this.cachedRegistry = { path: registryPath, mtimeMs, size, checkedAt: now, instances: liveInstances };
     }
 
-    const rawConfigured = this.getRawAutoScanRoots();
+    const sharedConfig = await this.loadSharedConfigCached();
+    const rawSeen = new Set<string>();
+    const rawConfigured: string[] = [];
+    for (const rawEntry of [
+      ...this.getRawAutoScanRoots(),
+      ...(sharedConfig?.workspaces ?? []),
+      ...(sharedConfig?.autoScanRoots ?? []),
+    ]) {
+      if (typeof rawEntry !== 'string' || rawEntry.trim().length === 0) continue;
+      const trimmed = rawEntry.trim();
+      const key = process.platform === 'win32' ? trimmed.toLowerCase() : trimmed;
+      if (rawSeen.has(key)) continue;
+      rawSeen.add(key);
+      rawConfigured.push(trimmed);
+    }
     const scanKey = `${rawConfigured.join('\0')}\x01${process.env.AUTO_SCAN_ROOTS || ''}`;
     let configuredRoots: string[];
     let autoScanRepos: DiscoveredRepo[];
@@ -3001,6 +3500,22 @@ export class McpHubLeader {
         return this.handleJobList(args);
       case 'job_cancel':
         return this.handleJobCancel(args);
+      case 'terminal_list':
+        return this.handleTerminalList(args);
+      case 'terminal_open':
+        return this.handleTerminalOpen(args);
+      case 'terminal_run':
+        return this.handleTerminalRun(args);
+      case 'terminal_send_input':
+        return this.handleTerminalSendInput(args);
+      case 'terminal_read_output':
+        return this.handleTerminalReadOutput(args);
+      case 'terminal_close':
+        return this.handleTerminalClose(args);
+      case 'project_diagnostics':
+        return this.handleProjectDiagnostics(args);
+      case 'editor_open_file':
+        return this.handleEditorOpenFile(args);
       case 'repo_worktree_manage':
         return this.handleRepoWorktreeManage(args);
       case 'repo_run_command':
@@ -3059,6 +3574,144 @@ export class McpHubLeader {
     });
   }
 
+  private async resolveDiagnosticsTarget(
+    rawPath: unknown,
+    ctx: WorkspaceContext,
+    workspaceId: string | undefined,
+  ): Promise<{ safePath?: string; diagCwd: string; filterFile?: string }> {
+    if (rawPath !== undefined) {
+      if (typeof rawPath !== 'string' || rawPath.trim().length === 0) {
+        throw new Error('Parameter "path" must be a non-empty string when provided.');
+      }
+      const resolvedInfo = await this.resolveSecureWorkspacePath(rawPath, ctx, workspaceId, 'stat');
+      const resolvedPath = resolvedInfo.resolved;
+      try {
+        const st = await fs.promises.stat(resolvedPath);
+        if (st.isDirectory()) {
+          return { safePath: resolvedPath, diagCwd: resolvedPath };
+        }
+      } catch {
+        // Non-existent file target falls back to closest manifest root below.
+      }
+      const manifests = ['tsconfig.json', 'pyproject.toml', 'ruff.toml', '.ruff.toml', 'go.mod', 'Cargo.toml'];
+      let cursor = path.dirname(resolvedPath);
+      const stopRoot = resolvedInfo.matchedRoot;
+      let diagCwd = stopRoot;
+      while (isPathInsideRoot(cursor, stopRoot)) {
+        if (manifests.some(m => fs.existsSync(path.join(cursor, m)))) {
+          diagCwd = cursor;
+          break;
+        }
+        const parent = path.dirname(cursor);
+        if (parent === cursor || normalizePathForCompare(cursor) === normalizePathForCompare(stopRoot)) {
+          break;
+        }
+        cursor = parent;
+      }
+      return { safePath: resolvedPath, diagCwd, filterFile: resolvedPath };
+    }
+    const diagCwd = resolveWorkspaceBaseDir(ctx.allowedRoots, workspaceId, ctx);
+    return { diagCwd };
+  }
+
+  private findOwningVsCodeInstanceForTarget(
+    ctx: WorkspaceContext,
+    targetDirOrFile: string,
+    workspaceId: string | undefined,
+    hadExplicitPath: boolean,
+  ): LiveBridgeInstance | null {
+    if (ctx.liveInstances.length === 0) return null;
+    if (hadExplicitPath) {
+      return findInstanceForPath(targetDirOrFile, ctx.liveInstances, workspaceId);
+    }
+    if (workspaceId) {
+      return (
+        findInstanceForPath(targetDirOrFile, ctx.liveInstances, workspaceId) ||
+        ctx.liveInstances.find(inst => {
+          const trimmed = workspaceId.trim();
+          const lower = trimmed.toLowerCase();
+          return inst.id === trimmed || inst.folders.some(f => f.name.toLowerCase() === lower);
+        }) ||
+        null
+      );
+    }
+    return findInstanceForPath(targetDirOrFile, ctx.liveInstances, undefined) || ctx.liveInstances[0];
+  }
+
+  private async runFallbackDiagnostics(
+    diagCwd: string,
+    filterFile: string | undefined,
+    opts: { tool: 'auto' | 'tsc' | 'ruff' | 'go' | 'cargo'; severity?: 'all' | 'error' | 'warning'; maxItems: number },
+  ): Promise<{
+    source: 'neovim' | 'cli';
+    runner: string;
+    cwd: string;
+    totalCount: number;
+    truncated: boolean;
+    durationMs: number;
+    diagnostics: Array<Record<string, unknown>>;
+    note?: string;
+    socket?: string;
+    activeFile?: string | null;
+  }> {
+    const filterByTargetAndSeverity = <
+      T extends { file?: string; severity?: string },
+    >(
+      list: T[],
+      baseDir: string,
+    ): T[] => {
+      const targetNorm = filterFile ? normalizePathForCompare(filterFile) : null;
+      return list.filter(item => {
+        if (targetNorm && item.file) {
+          const itemAbs = path.isAbsolute(item.file) ? item.file : path.resolve(baseDir, item.file);
+          if (normalizePathForCompare(itemAbs) !== targetNorm) {
+            return false;
+          }
+        }
+        if (opts.severity && opts.severity !== 'all' && item.severity && item.severity !== opts.severity) {
+          return false;
+        }
+        return true;
+      });
+    };
+
+    const nvimSocket = this.getNvimSocketSetting();
+    if (opts.tool === 'auto' && nvimSocket.length > 0) {
+      const nvimRes = await queryNeovimContext(nvimSocket);
+      if (nvimRes.ok) {
+        const filtered = filterByTargetAndSeverity(nvimRes.diagnostics, diagCwd);
+        return {
+          source: 'neovim',
+          runner: 'neovim',
+          cwd: diagCwd,
+          socket: nvimRes.socket,
+          activeFile: nvimRes.activeFile,
+          totalCount: filtered.length,
+          truncated: filtered.length > opts.maxItems,
+          durationMs: 0,
+          diagnostics: filtered.slice(0, opts.maxItems) as unknown as Array<Record<string, unknown>>,
+        };
+      }
+    }
+
+    const cliRes = await detectAndRunCliDiagnostics(diagCwd, {
+      tool: opts.tool,
+      maxItems: filterFile || (opts.severity && opts.severity !== 'all') ? 200 : opts.maxItems,
+    });
+    const filtered = filterByTargetAndSeverity(cliRes.diagnostics, cliRes.cwd);
+    const limited = filtered.slice(0, opts.maxItems);
+    return {
+      source: 'cli',
+      runner: cliRes.runner,
+      cwd: cliRes.cwd,
+      totalCount: filtered.length,
+      truncated: cliRes.truncated || filtered.length > opts.maxItems,
+      durationMs: cliRes.durationMs,
+      diagnostics: limited as unknown as Array<Record<string, unknown>>,
+      ...(cliRes.note ? { note: cliRes.note } : {}),
+    };
+  }
+
   private async handleGetDiagnostics(args: Record<string, unknown>): Promise<ToolResult> {
     const severity = typeof args.severity === 'string' ? args.severity : 'all';
     if (!['all', 'error', 'warning'].includes(severity)) {
@@ -3066,35 +3719,104 @@ export class McpHubLeader {
     }
 
     const ctx = await this.getWorkspaceContext(true);
-    if (ctx.liveInstances.length === 0) {
+    const workspaceId = typeof args.workspaceId === 'string' ? args.workspaceId : undefined;
+    if (ctx.liveInstances.length === 0 && ctx.allowedRoots.length === 0) {
       return errorResult(noVsCodeMessage());
     }
 
-    const workspaceId = typeof args.workspaceId === 'string' ? args.workspaceId : undefined;
-    let safePath: string | undefined;
-    let inst: LiveBridgeInstance;
+    const target = await this.resolveDiagnosticsTarget(args.path, ctx, workspaceId);
+    const inst = this.findOwningVsCodeInstanceForTarget(
+      ctx,
+      target.safePath ?? target.diagCwd,
+      workspaceId,
+      args.path !== undefined,
+    );
 
-    if (args.path !== undefined) {
-      if (typeof args.path !== 'string' || args.path.trim().length === 0) {
-        return errorResult('Parameter "path" must be a non-empty string when provided.');
+    if (inst) {
+      const params = new URLSearchParams({ severity });
+      if (target.safePath) params.set('path', target.safePath);
+      try {
+        const data = await callBridge(inst, 'GET', `/diagnostics?${params.toString()}`);
+        const items = Array.isArray(data.items) ? data.items.slice(0, 200) : [];
+        return okResult({
+          workspaceId: inst.id,
+          total: typeof data.total === 'number' ? data.total : items.length,
+          items,
+        });
+      } catch (err: unknown) {
+        if (ctx.allowedRoots.length === 0) {
+          throw err;
+        }
       }
-      safePath = (await this.resolveSecureWorkspacePath(args.path, ctx, workspaceId, 'stat')).resolved;
-      inst =
-        findInstanceForPath(safePath, ctx.liveInstances, workspaceId) ||
-        selectVsCodeInstance(ctx.liveInstances, workspaceId);
-    } else {
-      inst = selectVsCodeInstance(ctx.liveInstances, workspaceId);
     }
 
-    const params = new URLSearchParams({ severity });
-    if (safePath) params.set('path', safePath);
-
-    const data = await callBridge(inst, 'GET', `/diagnostics?${params.toString()}`);
-    const items = Array.isArray(data.items) ? data.items.slice(0, 200) : [];
+    const fallback = await this.runFallbackDiagnostics(target.diagCwd, target.filterFile, {
+      tool: 'auto',
+      severity: severity as 'all' | 'error' | 'warning',
+      maxItems: 200,
+    });
     return okResult({
-      workspaceId: inst.id,
-      total: typeof data.total === 'number' ? data.total : items.length,
-      items,
+      workspaceId: null,
+      fallback: true,
+      source: fallback.source,
+      runner: fallback.runner,
+      cwd: fallback.cwd,
+      total: fallback.totalCount,
+      truncated: fallback.truncated,
+      items: fallback.diagnostics,
+      ...(fallback.note ? { note: fallback.note } : {}),
+    });
+  }
+
+  private async handleProjectDiagnostics(args: Record<string, unknown>): Promise<ToolResult> {
+    const toolRaw = typeof args.tool === 'string' ? args.tool.trim() : 'auto';
+    if (!SUPPORTED_DIAG_TOOLS.has(toolRaw)) {
+      return errorResult('Parameter "tool" must be one of "auto", "tsc", "ruff", "go", or "cargo".');
+    }
+    const maxItems = args.maxItems !== undefined ? clampInt(args.maxItems, 1, 200, 100) : 100;
+    const workspaceId = typeof args.workspaceId === 'string' ? args.workspaceId : undefined;
+
+    const ctx = await this.getWorkspaceContext(true);
+    const target = await this.resolveDiagnosticsTarget(args.path, ctx, workspaceId);
+
+    if (toolRaw === 'auto') {
+      const inst = this.findOwningVsCodeInstanceForTarget(
+        ctx,
+        target.safePath ?? target.diagCwd,
+        workspaceId,
+        args.path !== undefined,
+      );
+      if (inst) {
+        const params = new URLSearchParams({ severity: 'all' });
+        if (target.safePath) params.set('path', target.safePath);
+        try {
+          const data = await callBridge(inst, 'GET', `/diagnostics?${params.toString()}`);
+          const rawItems = Array.isArray(data.items) ? data.items : [];
+          const items = rawItems.slice(0, maxItems);
+          const totalCount = typeof data.total === 'number' ? data.total : rawItems.length;
+          return okResult({
+            ok: true,
+            source: 'vscode',
+            runner: 'vscode',
+            workspaceId: inst.id,
+            cwd: target.diagCwd,
+            totalCount,
+            truncated: totalCount > items.length || rawItems.length > items.length,
+            diagnostics: items,
+          });
+        } catch {
+          // Fall through cleanly to Neovim RPC or CLI diagnostics if VS Code window closed mid-call.
+        }
+      }
+    }
+
+    const fallback = await this.runFallbackDiagnostics(target.diagCwd, target.filterFile, {
+      tool: toolRaw as 'auto' | 'tsc' | 'ruff' | 'go' | 'cargo',
+      maxItems,
+    });
+    return okResult({
+      ok: true,
+      ...fallback,
     });
   }
 
@@ -3114,7 +3836,11 @@ export class McpHubLeader {
     });
   }
 
-  private async handleOpenFile(args: Record<string, unknown>): Promise<ToolResult> {
+  private async openFileWithEditorOrVsCode(
+    args: Record<string, unknown>,
+    requestedEditor: SupportedEditor,
+    includeFallbackFlag: boolean,
+  ): Promise<ToolResult> {
     if (typeof args.path !== 'string' || args.path.trim().length === 0) {
       return errorResult('Parameter "path" is required and must be a non-empty string.');
     }
@@ -3123,24 +3849,60 @@ export class McpHubLeader {
     const workspaceId = typeof args.workspaceId === 'string' ? args.workspaceId : undefined;
 
     const ctx = await this.getWorkspaceContext(true);
-    if (ctx.liveInstances.length === 0) {
+    if (ctx.liveInstances.length === 0 && ctx.allowedRoots.length === 0) {
       return errorResult(noVsCodeMessage());
     }
 
     const safePath = (await this.resolveSecureWorkspacePath(args.path, ctx, workspaceId, 'read')).resolved;
-    const inst = findInstanceForPath(safePath, ctx.liveInstances, workspaceId);
-    if (!inst) {
-      return errorResult(
-        `No open VS Code window owns "${safePath}". Open its repository folder in VS Code to use vscode_open_file.`,
-      );
+    if ((requestedEditor === 'auto' || requestedEditor === 'vscode') && ctx.liveInstances.length > 0) {
+      const inst = findInstanceForPath(safePath, ctx.liveInstances, workspaceId);
+      if (inst) {
+        const payload: Record<string, unknown> = { path: safePath };
+        if (line !== undefined) payload.line = line;
+        if (column !== undefined) payload.column = column;
+        const result = await callBridge(inst, 'POST', '/open-file', payload);
+        return okResult({
+          editor: 'vscode',
+          opened: true,
+          workspaceId: inst.id,
+          path: safePath,
+          ...result,
+        });
+      }
     }
 
-    const payload: Record<string, unknown> = { path: safePath };
-    if (line !== undefined) payload.line = line;
-    if (column !== undefined) payload.column = column;
+    const extRes = await openFileInExternalEditor(safePath, {
+      editor: requestedEditor,
+      line,
+      column,
+      nvimSocket: this.getNvimSocketSetting(),
+    });
+    if (!extRes.ok) {
+      return errorResult(extRes.message);
+    }
+    return okResult({
+      ...(includeFallbackFlag ? { fallback: true } : {}),
+      ...extRes,
+    });
+  }
 
-    const result = await callBridge(inst, 'POST', '/open-file', payload);
-    return okResult({ workspaceId: inst.id, path: safePath, ...result });
+  private async handleOpenFile(args: Record<string, unknown>): Promise<ToolResult> {
+    return this.openFileWithEditorOrVsCode(args, this.getPreferredEditorSetting(), true);
+  }
+
+  private async handleEditorOpenFile(args: Record<string, unknown>): Promise<ToolResult> {
+    let requestedEditor: SupportedEditor;
+    if (args.editor !== undefined) {
+      if (typeof args.editor !== 'string' || !SUPPORTED_EXTERNAL_EDITORS.has(args.editor.trim())) {
+        return errorResult(
+          'Parameter "editor" must be one of "auto", "vscode", "cursor", "nvim", "vim", "idea", "webstorm", "pycharm", "zed", "subl", or "none".',
+        );
+      }
+      requestedEditor = args.editor.trim() as SupportedEditor;
+    } else {
+      requestedEditor = this.getPreferredEditorSetting();
+    }
+    return this.openFileWithEditorOrVsCode(args, requestedEditor, false);
   }
 
   private async handleApplyEdit(args: Record<string, unknown>): Promise<ToolResult> {
@@ -4279,12 +5041,7 @@ export class McpHubLeader {
     }
 
     const built = buildAllowlistedExecCommand(toolName, cmdArgs, safeCwd);
-    const execArgs =
-      toolName === 'git'
-        ? [...getSafeGitPrefixArgs(this.getEmptyGitHooksDir()), ...built.args]
-        : built.args;
-
-    const res = await execProcessBounded(built.command, execArgs, {
+    const res = await execProcessBounded(built.command, built.args, {
       cwd: built.cwd,
       env: buildSafeSubprocessEnv(),
       timeoutMs: timeoutSec * 1000,
@@ -4671,5 +5428,444 @@ export class McpHubLeader {
       stderr: res.stderr,
       gitDiffStat,
     });
+  }
+
+  private checkTerminalPolicy(isWriteOp: boolean): ToolResult | null {
+    if ((this.options.isTerminalControlEnabled?.() ?? true) === false) {
+      return errorResult(
+        'Interactive terminal control is disabled. Enable "geminiIde.enableTerminalControl" in VS Code Settings.',
+      );
+    }
+    if (isWriteOp && this.options.isTerminalReadOnly?.() === true) {
+      return errorResult(
+        'Interactive terminals are currently in read-only mode ("geminiIde.terminalReadOnly" = true). Only terminal_list and terminal_read_output are allowed.',
+      );
+    }
+    return null;
+  }
+
+  private async resolveVsCodeTerminalInstance(
+    terminalId: string,
+    workspaceId?: string,
+  ): Promise<LiveBridgeInstance> {
+    const liveInstances = await loadLiveInstances(this.getRegistryPath(), true);
+    if (liveInstances.length === 0) {
+      throw new Error(noVsCodeMessage());
+    }
+    if (workspaceId) {
+      return selectVsCodeInstance(liveInstances, workspaceId);
+    }
+    const cachedInstId = this.vscTerminalOwnerCache.get(terminalId);
+    if (cachedInstId) {
+      const cached = liveInstances.find(inst => inst.id === cachedInstId);
+      if (cached) return cached;
+    }
+    if (liveInstances.length === 1) {
+      return liveInstances[0];
+    }
+    const probes = await Promise.allSettled(
+      liveInstances.map(async inst => {
+        const res = await callBridge(inst, 'GET', '/terminals', undefined, 2000);
+        const list = Array.isArray(res.terminals) ? (res.terminals as Array<{ id?: string }>) : [];
+        return list.some(t => t && t.id === terminalId) ? inst : null;
+      }),
+    );
+    for (const r of probes) {
+      if (r.status === 'fulfilled' && r.value) {
+        this.vscTerminalOwnerCache.set(terminalId, r.value.id);
+        return r.value;
+      }
+    }
+    return liveInstances[0];
+  }
+
+  private async resolveTerminalCwd(
+    rawCwd: unknown,
+    workspaceId?: string,
+  ): Promise<string> {
+    const ctx = await this.getWorkspaceContext(false);
+    const safeCwd =
+      typeof rawCwd === 'string' && rawCwd.trim().length > 0
+        ? (await this.resolveSecureWorkspacePath(rawCwd, ctx, workspaceId, 'stat')).resolved
+        : resolveWorkspaceBaseDir(ctx.allowedRoots, workspaceId, ctx);
+
+    let cwdStat: fs.Stats;
+    try {
+      cwdStat = await fs.promises.stat(safeCwd);
+    } catch {
+      throw new Error(`Working directory not found: "${safeCwd}"`);
+    }
+    if (!cwdStat.isDirectory()) {
+      throw new Error(`Working directory is not a directory: "${safeCwd}"`);
+    }
+    return safeCwd;
+  }
+
+  private async handleTerminalList(args: Record<string, unknown>): Promise<ToolResult> {
+    const blocked = this.checkTerminalPolicy(false);
+    if (blocked) return blocked;
+
+    const managed = this.terminals.list();
+    const workspaceId = typeof args.workspaceId === 'string' ? args.workspaceId : undefined;
+    const ctx = await this.getWorkspaceContext(true);
+
+    let targets: LiveBridgeInstance[] = [];
+    if (ctx.liveInstances.length > 0) {
+      targets = workspaceId
+        ? [selectVsCodeInstance(ctx.liveInstances, workspaceId)]
+        : ctx.liveInstances;
+    }
+
+    const vscodeTerminals: Array<Record<string, unknown>> = [];
+    const bridgeErrors: string[] = [];
+
+    if (targets.length > 0) {
+      const results = await Promise.allSettled(
+        targets.map(async inst => {
+          const data = await callBridge(inst, 'GET', '/terminals', undefined, 2000);
+          return { inst, data };
+        }),
+      );
+      // Iterate in reverse so focused/most-recent instances win owner cache on ID collisions
+      for (let i = results.length - 1; i >= 0; i--) {
+        const r = results[i];
+        if (r.status !== 'fulfilled') {
+          bridgeErrors.push((r.reason as Error)?.message || String(r.reason));
+          continue;
+        }
+        const items = Array.isArray(r.value.data.terminals)
+          ? (r.value.data.terminals as Array<Record<string, unknown>>)
+          : [];
+        for (const item of items) {
+          if (!item || typeof item.id !== 'string') continue;
+          this.vscTerminalOwnerCache.set(item.id, r.value.inst.id);
+        }
+      }
+      for (const r of results) {
+        if (r.status !== 'fulfilled') continue;
+        const items = Array.isArray(r.value.data.terminals)
+          ? (r.value.data.terminals as Array<Record<string, unknown>>)
+          : [];
+        for (const item of items) {
+          if (!item || typeof item.id !== 'string') continue;
+          vscodeTerminals.push({
+            workspaceId: r.value.inst.id,
+            ...item,
+          });
+        }
+      }
+    }
+
+    const tmuxPanes = this.isTmuxObserverEnabled() ? await listTmuxPanes() : [];
+    const combined = [...managed, ...vscodeTerminals, ...tmuxPanes];
+    return okResult({
+      ok: true,
+      managedCount: managed.length,
+      vscodeCount: vscodeTerminals.length,
+      tmuxCount: tmuxPanes.length,
+      total: combined.length,
+      terminals: combined,
+      ...(bridgeErrors.length > 0 ? { bridgeWarnings: bridgeErrors } : {}),
+    });
+  }
+
+  private async handleTerminalOpen(args: Record<string, unknown>): Promise<ToolResult> {
+    const blocked = this.checkTerminalPolicy(true);
+    if (blocked) return blocked;
+
+    const shellRaw = typeof args.shell === 'string' ? args.shell.trim() : 'auto';
+    if (!ALLOWED_TERMINAL_SHELLS.has(shellRaw)) {
+      return errorResult('Parameter "shell" must be one of "auto", "powershell", "cmd", "zsh", "bash", or "sh".');
+    }
+
+    const name = typeof args.name === 'string' && args.name.trim().length > 0
+      ? args.name.trim().slice(0, 80)
+      : undefined;
+    const workspaceId = typeof args.workspaceId === 'string' ? args.workspaceId : undefined;
+    const safeCwd = await this.resolveTerminalCwd(args.cwd, workspaceId);
+
+    const terminal = this.terminals.open({
+      ...(name ? { name } : {}),
+      cwd: safeCwd,
+      shell: shellRaw as TerminalShellKind,
+    });
+    this.emitState();
+
+    return okResult({
+      ok: true,
+      terminal,
+    });
+  }
+
+  private async handleTerminalRun(args: Record<string, unknown>): Promise<ToolResult> {
+    const blocked = this.checkTerminalPolicy(true);
+    if (blocked) return blocked;
+
+    if (typeof args.command !== 'string' || args.command.trim().length === 0) {
+      return errorResult('Parameter "command" is required and must be a non-empty string.');
+    }
+    const command = args.command;
+    if (command.includes('\0') || command.length > 32_768) {
+      return errorResult('Parameter "command" contains disallowed characters or exceeds 32 KB.');
+    }
+
+    const waitMs = args.waitMs !== undefined ? clampInt(args.waitMs, 100, 30_000, 8_000) : undefined;
+    const idleMs = args.idleMs !== undefined ? clampInt(args.idleMs, 50, 10_000, 250) : undefined;
+    let waitForPattern: string | undefined;
+    if (args.waitForPattern !== undefined) {
+      if (typeof args.waitForPattern !== 'string' || args.waitForPattern.length === 0 || args.waitForPattern.length > 512) {
+        return errorResult('Parameter "waitForPattern" must be a non-empty string (<= 512 chars).');
+      }
+      waitForPattern = args.waitForPattern;
+    }
+
+    const workspaceId = typeof args.workspaceId === 'string' ? args.workspaceId : undefined;
+    const hasExplicitTid = typeof args.terminalId === 'string' && args.terminalId.trim().length > 0;
+
+    if (hasExplicitTid) {
+      const tid = String(args.terminalId).trim();
+      if (!SAFE_TERMINAL_ID_RE.test(tid)) {
+        return errorResult('Parameter "terminalId" contains invalid characters.');
+      }
+      // Validate optional cwd even when targeting an explicit terminalId if caller passed it.
+      if (args.cwd !== undefined && typeof args.cwd === 'string' && args.cwd.trim().length > 0) {
+        await this.resolveTerminalCwd(args.cwd, workspaceId);
+      }
+
+      if (tid.startsWith('vsc-term-')) {
+        const inst = await this.resolveVsCodeTerminalInstance(tid, workspaceId);
+        const bridgeRes = await callBridge(
+          inst,
+          'POST',
+          '/terminals/run',
+          {
+            terminalId: tid,
+            command,
+            ...(waitMs !== undefined ? { waitMs } : {}),
+            ...(waitForPattern !== undefined ? { waitForPattern } : {}),
+          },
+          (waitMs ?? 8_000) + 5_000,
+        );
+        return okResult({ workspaceId: inst.id, ...bridgeRes });
+      }
+
+      if (tid.startsWith('tmux-')) {
+        const tmuxRes = await runInTmuxPane(tid, command, {
+          ...(waitMs !== undefined ? { waitMs } : {}),
+          ...(waitForPattern !== undefined ? { waitForPattern } : {}),
+          ...this.getTmuxRedactionOpts(),
+        });
+        return okResult(tmuxRes);
+      }
+
+      const runRes = await this.terminals.run(tid, command, {
+        ...(waitMs !== undefined ? { waitMs } : {}),
+        ...(waitForPattern !== undefined ? { waitForPattern } : {}),
+        ...(idleMs !== undefined ? { idleMs } : {}),
+      });
+      this.emitState();
+      return okResult(runRes);
+    }
+
+    const shellRaw = typeof args.shell === 'string' ? args.shell.trim() : 'auto';
+    if (!ALLOWED_TERMINAL_SHELLS.has(shellRaw)) {
+      return errorResult('Parameter "shell" must be one of "auto", "powershell", "cmd", "zsh", "bash", or "sh".');
+    }
+
+    const hasExplicitCwd = typeof args.cwd === 'string' && args.cwd.trim().length > 0;
+    const safeCwd = await this.resolveTerminalCwd(args.cwd, workspaceId);
+    const targetCwdNorm = normalizePathForCompare(safeCwd);
+
+    // Reuse the most recent running managed terminal matching cwd (or inside workspace root if cwd omitted)
+    const candidates = this.terminals
+      .list()
+      .filter(t => {
+        if (t.status !== 'running') return false;
+        const cwdMatches = hasExplicitCwd
+          ? normalizePathForCompare(t.cwd) === targetCwdNorm
+          : normalizePathForCompare(t.cwd) === targetCwdNorm || isPathInsideRoot(t.cwd, safeCwd);
+        if (!cwdMatches) return false;
+        if (shellRaw !== 'auto' && t.shell.toLowerCase() !== shellRaw.toLowerCase()) return false;
+        return true;
+      })
+      .sort((a, b) => b.lastActivityAt - a.lastActivityAt);
+
+    const terminalId =
+      candidates.length > 0
+        ? candidates[0].id
+        : this.terminals.open({ cwd: safeCwd, shell: shellRaw as TerminalShellKind }).id;
+
+    const runRes = await this.terminals.run(terminalId, command, {
+      ...(waitMs !== undefined ? { waitMs } : {}),
+      ...(waitForPattern !== undefined ? { waitForPattern } : {}),
+      ...(idleMs !== undefined ? { idleMs } : {}),
+    });
+    this.emitState();
+    return okResult(runRes);
+  }
+
+  private async handleTerminalSendInput(args: Record<string, unknown>): Promise<ToolResult> {
+    const blocked = this.checkTerminalPolicy(true);
+    if (blocked) return blocked;
+
+    if (typeof args.terminalId !== 'string' || !SAFE_TERMINAL_ID_RE.test(args.terminalId.trim())) {
+      return errorResult('Parameter "terminalId" is required and must be a valid terminal ID.');
+    }
+    const tid = args.terminalId.trim();
+
+    const hasText = args.text !== undefined;
+    const hasSignal = args.signal !== undefined;
+    if (!hasText && !hasSignal) {
+      return errorResult('Provide "text" and/or "signal" ("ctrl+c", "ctrl+d", "enter", "escape").');
+    }
+
+    let text: string | undefined;
+    if (hasText) {
+      if (typeof args.text !== 'string' || args.text.includes('\0') || args.text.length > 16_384) {
+        return errorResult('Parameter "text" must be a string (<= 16 KB) without NUL bytes.');
+      }
+      text = args.text;
+    }
+
+    let signal: TerminalSignalKind | undefined;
+    if (hasSignal) {
+      if (typeof args.signal !== 'string' || !ALLOWED_TERMINAL_SIGNALS.has(args.signal)) {
+        return errorResult('Parameter "signal" must be one of "ctrl+c", "ctrl+d", "enter", or "escape".');
+      }
+      signal = args.signal as TerminalSignalKind;
+    }
+
+    const appendNewline = args.appendNewline !== undefined ? Boolean(args.appendNewline) : undefined;
+    const waitMs = args.waitMs !== undefined ? clampInt(args.waitMs, 50, 15_000, 300) : undefined;
+    const workspaceId = typeof args.workspaceId === 'string' ? args.workspaceId : undefined;
+
+    if (tid.startsWith('vsc-term-')) {
+      const inst = await this.resolveVsCodeTerminalInstance(tid, workspaceId);
+      const bridgeRes = await callBridge(
+        inst,
+        'POST',
+        '/terminals/send',
+        {
+          terminalId: tid,
+          ...(text !== undefined ? { text } : {}),
+          ...(appendNewline !== undefined ? { appendNewline } : {}),
+          ...(signal !== undefined ? { signal } : {}),
+          ...(waitMs !== undefined ? { waitMs } : {}),
+        },
+        (waitMs ?? 300) + 5_000,
+      );
+      return okResult({ workspaceId: inst.id, ...bridgeRes });
+    }
+
+    if (tid.startsWith('tmux-')) {
+      const tmuxRes = await sendTmuxInput(tid, {
+        ...(text !== undefined ? { text } : {}),
+        ...(appendNewline !== undefined ? { appendNewline } : {}),
+        ...(signal !== undefined ? { signal } : {}),
+        ...(waitMs !== undefined ? { waitMs } : {}),
+        ...this.getTmuxRedactionOpts(),
+      });
+      return okResult(tmuxRes);
+    }
+
+    const res = await this.terminals.sendInput(tid, {
+      ...(text !== undefined ? { text } : {}),
+      ...(appendNewline !== undefined ? { appendNewline } : {}),
+      ...(signal !== undefined ? { signal } : {}),
+      ...(waitMs !== undefined ? { waitMs } : {}),
+    });
+    this.emitState();
+    return okResult(res);
+  }
+
+  private async handleTerminalReadOutput(args: Record<string, unknown>): Promise<ToolResult> {
+    const blocked = this.checkTerminalPolicy(false);
+    if (blocked) return blocked;
+
+    if (typeof args.terminalId !== 'string' || !SAFE_TERMINAL_ID_RE.test(args.terminalId.trim())) {
+      return errorResult('Parameter "terminalId" is required and must be a valid terminal ID.');
+    }
+    const tid = args.terminalId.trim();
+
+    const sinceOffset =
+      args.sinceOffset !== undefined ? clampInt(args.sinceOffset, 0, Number.MAX_SAFE_INTEGER, 0) : undefined;
+    const lastLines =
+      args.lastLines !== undefined ? clampInt(args.lastLines, 1, 2000, 100) : undefined;
+    const waitMs = args.waitMs !== undefined ? clampInt(args.waitMs, 50, 30_000, 1_000) : undefined;
+    const rawAnsi = args.rawAnsi !== undefined ? Boolean(args.rawAnsi) : undefined;
+    let waitForPattern: string | undefined;
+    if (args.waitForPattern !== undefined) {
+      if (typeof args.waitForPattern !== 'string' || args.waitForPattern.length === 0 || args.waitForPattern.length > 512) {
+        return errorResult('Parameter "waitForPattern" must be a non-empty string (<= 512 chars).');
+      }
+      waitForPattern = args.waitForPattern;
+    }
+
+    const workspaceId = typeof args.workspaceId === 'string' ? args.workspaceId : undefined;
+
+    if (tid.startsWith('vsc-term-')) {
+      const inst = await this.resolveVsCodeTerminalInstance(tid, workspaceId);
+      const bridgeRes = await callBridge(
+        inst,
+        'POST',
+        '/terminals/read',
+        {
+          terminalId: tid,
+          ...(sinceOffset !== undefined ? { sinceOffset } : {}),
+          ...(lastLines !== undefined ? { lastLines } : {}),
+          ...(waitMs !== undefined ? { waitMs } : {}),
+          ...(waitForPattern !== undefined ? { waitForPattern } : {}),
+          ...(rawAnsi !== undefined ? { rawAnsi } : {}),
+        },
+        (waitMs ?? 1_000) + 5_000,
+      );
+      return okResult({ workspaceId: inst.id, ...bridgeRes });
+    }
+
+    if (tid.startsWith('tmux-')) {
+      const tmuxRes = await readTmuxPaneOutput(tid, {
+        ...(lastLines !== undefined ? { lastLines } : {}),
+        ...(rawAnsi !== undefined ? { rawAnsi } : {}),
+        ...this.getTmuxRedactionOpts(),
+      });
+      return okResult(tmuxRes);
+    }
+
+    const res = await this.terminals.readOutput(tid, {
+      ...(sinceOffset !== undefined ? { sinceOffset } : {}),
+      ...(lastLines !== undefined ? { lastLines } : {}),
+      ...(waitMs !== undefined ? { waitMs } : {}),
+      ...(waitForPattern !== undefined ? { waitForPattern } : {}),
+      ...(rawAnsi !== undefined ? { rawAnsi } : {}),
+    });
+    return okResult(res);
+  }
+
+  private async handleTerminalClose(args: Record<string, unknown>): Promise<ToolResult> {
+    const blocked = this.checkTerminalPolicy(true);
+    if (blocked) return blocked;
+
+    if (typeof args.terminalId !== 'string' || !SAFE_TERMINAL_ID_RE.test(args.terminalId.trim())) {
+      return errorResult('Parameter "terminalId" is required and must be a valid terminal ID.');
+    }
+    const tid = args.terminalId.trim();
+    const workspaceId = typeof args.workspaceId === 'string' ? args.workspaceId : undefined;
+
+    if (tid.startsWith('vsc-term-')) {
+      const inst = await this.resolveVsCodeTerminalInstance(tid, workspaceId);
+      const bridgeRes = await callBridge(inst, 'POST', '/terminals/close', { terminalId: tid });
+      this.vscTerminalOwnerCache.delete(tid);
+      return okResult({ workspaceId: inst.id, ...bridgeRes });
+    }
+
+    if (tid.startsWith('tmux-')) {
+      return errorResult(
+        `Cannot close external tmux pane "${tid}" via terminal_close. Send "exit" with terminal_send_input instead.`,
+      );
+    }
+
+    const res = await this.terminals.close(tid);
+    this.emitState();
+    return okResult(res);
   }
 }

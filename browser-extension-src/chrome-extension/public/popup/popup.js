@@ -1,10 +1,66 @@
 'use strict';
 
 (function initPopup() {
+  const extApi =
+    typeof globalThis.browser !== 'undefined' && globalThis.browser?.runtime
+      ? globalThis.browser
+      : globalThis.chrome;
+  const usesPromiseApi =
+    typeof globalThis.browser !== 'undefined' && globalThis.browser?.runtime === extApi?.runtime;
+
+  function callExtApi(fn, ...args) {
+    return new Promise((resolve, reject) => {
+      if (typeof fn !== 'function') {
+        resolve(undefined);
+        return;
+      }
+      let settled = false;
+      const done = (val, err) => {
+        if (settled) return;
+        settled = true;
+        if (err) reject(err);
+        else resolve(val);
+      };
+      try {
+        if (usesPromiseApi) {
+          Promise.resolve(fn(...args)).then(
+            val => done(val, null),
+            err => done(null, err),
+          );
+          return;
+        }
+        const maybePromise = fn(...args, result => {
+          const lastErr = extApi?.runtime?.lastError;
+          if (lastErr) done(null, new Error(lastErr.message || String(lastErr)));
+          else done(result, null);
+        });
+        if (maybePromise && typeof maybePromise.then === 'function') {
+          maybePromise.then(
+            val => done(val, null),
+            err => done(null, err),
+          );
+        }
+      } catch (err) {
+        done(null, err);
+      }
+    });
+  }
+
+  function sendRuntimeMessage(message) {
+    if (!extApi?.runtime?.sendMessage) {
+      return Promise.resolve({ ok: false, error: 'Extension runtime API unavailable' });
+    }
+    return callExtApi(extApi.runtime.sendMessage.bind(extApi.runtime), message).catch(err => ({
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    }));
+  }
+
   const STORAGE_KEY_DISPLAY_MODE = 'mcp_sidebar_display_mode';
   const STORAGE_KEY_FLOATING_ORB_POS = 'mcp_floating_orb_pos';
   const STORAGE_KEY_AUTO_LAUNCH_VSCODE = 'mcp_auto_launch_vscode';
   const STORAGE_KEY_USAGE = 'mcp_ge_usage_v1';
+  const STORAGE_KEY_DASHBOARD_TAB = 'mcp_dashboard_initial_tab';
 
   const els = {
     versionLabel: document.getElementById('version-label'),
@@ -21,6 +77,9 @@
     ctaPill: document.getElementById('cta-pill'),
     modeOnClickBtn: document.getElementById('mode-onclick-btn'),
     modeAlwaysBtn: document.getElementById('mode-always-btn'),
+    vscodeHeading: document.getElementById('vscode-heading'),
+    hostOsBadge: document.getElementById('host-os-badge'),
+    hubModeHint: document.getElementById('hub-mode-hint'),
     openVsCodeLink: document.getElementById('open-vscode-link'),
     vscodeIconDefault: document.getElementById('vscode-icon-default'),
     vscodeIconDone: document.getElementById('vscode-icon-done'),
@@ -33,7 +92,7 @@
     openOptionsBtn: document.getElementById('open-options-btn'),
   };
 
-  /** @type {{ supported: boolean, host: string, sidebarVisible: boolean, displayMode: 'always' | 'on-click', autoLaunchVsCode: boolean, serverStatus: string, enabledTools: number, totalTools: number, accountLabel: string, turns5h: number, todayTurns: number }} */
+  /** @type {{ supported: boolean, host: string, sidebarVisible: boolean, displayMode: 'always' | 'on-click', autoLaunchVsCode: boolean, serverStatus: string, enabledTools: number, totalTools: number, accountLabel: string, turns5h: number, todayTurns: number, hostMode: string | null, platform: string | null, arch: string | null, activeEditor: string | null, browserFamily: string | null }} */
   let state = {
     supported: false,
     host: '',
@@ -46,6 +105,11 @@
     accountLabel: 'Account hiện tại',
     turns5h: 0,
     todayTurns: 0,
+    hostMode: null,
+    platform: null,
+    arch: null,
+    activeEditor: null,
+    browserFamily: null,
   };
 
   /** @type {number | null} */
@@ -58,6 +122,33 @@
 
   function normalizeDisplayMode(value) {
     return value === 'always' ? 'always' : 'on-click';
+  }
+
+  function formatPlatformShort(platform) {
+    switch (String(platform || '').toLowerCase()) {
+      case 'win32':
+        return 'Win';
+      case 'darwin':
+        return 'macOS';
+      case 'linux':
+        return 'Linux';
+      default:
+        return '';
+    }
+  }
+
+  function formatHostModeLabel(hostMode) {
+    if (hostMode === 'daemon') return 'Daemon';
+    if (hostMode === 'vscode') return 'VS Code';
+    return '';
+  }
+
+  function detectClientBrowserFamily() {
+    if (typeof globalThis.browser !== 'undefined' && typeof globalThis.browser?.runtime?.getBrowserInfo === 'function') {
+      return 'Firefox';
+    }
+    const ua = typeof navigator !== 'undefined' ? String(navigator.userAgent || '') : '';
+    return /firefox/i.test(ua) ? 'Firefox' : 'Chromium';
   }
 
   function summarizeUsageStore(raw) {
@@ -107,7 +198,7 @@
 
   async function readStoredPreferences() {
     try {
-      if (!chrome?.storage?.local) {
+      if (!extApi?.storage?.local?.get) {
         return {
           displayMode: 'on-click',
           autoLaunchVsCode: false,
@@ -116,7 +207,7 @@
           todayTurns: 0,
         };
       }
-      const data = await chrome.storage.local.get([
+      const data = await callExtApi(extApi.storage.local.get.bind(extApi.storage.local), [
         STORAGE_KEY_DISPLAY_MODE,
         STORAGE_KEY_AUTO_LAUNCH_VSCODE,
         STORAGE_KEY_USAGE,
@@ -142,8 +233,10 @@
 
   async function saveStoredDisplayMode(mode) {
     try {
-      if (!chrome?.storage?.local) return;
-      await chrome.storage.local.set({ [STORAGE_KEY_DISPLAY_MODE]: normalizeDisplayMode(mode) });
+      if (!extApi?.storage?.local?.set) return;
+      await callExtApi(extApi.storage.local.set.bind(extApi.storage.local), {
+        [STORAGE_KEY_DISPLAY_MODE]: normalizeDisplayMode(mode),
+      });
     } catch {
       // Ignore storage errors if context is unavailable.
     }
@@ -151,8 +244,10 @@
 
   async function saveAutoLaunchVsCode(enabled) {
     try {
-      if (!chrome?.storage?.local) return;
-      await chrome.storage.local.set({ [STORAGE_KEY_AUTO_LAUNCH_VSCODE]: Boolean(enabled) });
+      if (!extApi?.storage?.local?.set) return;
+      await callExtApi(extApi.storage.local.set.bind(extApi.storage.local), {
+        [STORAGE_KEY_AUTO_LAUNCH_VSCODE]: Boolean(enabled),
+      });
     } catch {
       // Ignore storage errors if context is unavailable.
     }
@@ -160,7 +255,8 @@
 
   async function queryActiveTabId() {
     try {
-      const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (!extApi?.tabs?.query) return null;
+      const tabs = await callExtApi(extApi.tabs.query.bind(extApi.tabs), { active: true, currentWindow: true });
       const tab = tabs?.[0];
       if (!tab || typeof tab.id !== 'number') return null;
       const url = typeof tab.url === 'string' ? tab.url : '';
@@ -172,9 +268,9 @@
   }
 
   async function sendToActiveTab(message) {
-    if (activeTabId === null) return null;
+    if (activeTabId === null || !extApi?.tabs?.sendMessage) return null;
     try {
-      const response = await chrome.tabs.sendMessage(activeTabId, message);
+      const response = await callExtApi(extApi.tabs.sendMessage.bind(extApi.tabs), activeTabId, message);
       if (response && typeof response === 'object') {
         return response;
       }
@@ -182,6 +278,29 @@
     } catch {
       return null;
     }
+  }
+
+  async function loadHubRuntimeInfo() {
+    const res = await sendRuntimeMessage({ type: 'mcp:get-hub-health' });
+    const h = res && res.ok && res.health && typeof res.health === 'object' ? res.health : null;
+    if (!h) {
+      state.hostMode = null;
+      state.platform = null;
+      state.arch = null;
+      state.activeEditor = null;
+      state.browserFamily = detectClientBrowserFamily();
+      return;
+    }
+    state.hostMode = h.hostMode === 'daemon' || h.hostMode === 'vscode' ? h.hostMode : null;
+    state.platform = typeof h.platform === 'string' && h.platform ? h.platform : null;
+    state.arch = typeof h.arch === 'string' && h.arch ? h.arch : null;
+    state.activeEditor = typeof h.activeEditor === 'string' && h.activeEditor ? h.activeEditor : null;
+    state.browserFamily =
+      h.browserFamily === 'firefox'
+        ? 'Firefox'
+        : h.browserFamily === 'chromium'
+          ? 'Chromium'
+          : detectClientBrowserFamily();
   }
 
   function applyTabState(response) {
@@ -233,8 +352,50 @@
     }
   }
 
+  function renderHostOsSummary() {
+    const isDaemon = state.hostMode === 'daemon';
+    const hostLabel = formatHostModeLabel(state.hostMode);
+    const osShort = formatPlatformShort(state.platform);
+    const browserLabel = state.browserFamily || detectClientBrowserFamily();
+
+    if (els.hostOsBadge) {
+      const pillParts = [hostLabel, osShort].filter(Boolean);
+      els.hostOsBadge.textContent = pillParts.length > 0 ? pillParts.join(' \u00b7 ') : `Hub :3006 \u00b7 ${browserLabel}`;
+      const tooltipParts = [
+        hostLabel ? `Host: ${hostLabel}` : 'Host: chưa kết nối',
+        osShort ? `OS: ${osShort}${state.arch ? ` (${state.arch})` : ''}` : null,
+        state.activeEditor ? `Editor: ${state.activeEditor}` : null,
+        `Browser: ${browserLabel}`,
+      ].filter(Boolean);
+      els.hostOsBadge.title = tooltipParts.join(' \u00b7 ');
+    }
+
+    if (els.vscodeHeading) {
+      els.vscodeHeading.textContent = isDaemon ? 'Hub Daemon' : 'VS Code Hub';
+    }
+    if (els.hubModeHint) {
+      els.hubModeHint.textContent = isDaemon
+        ? 'Đang chạy độc lập (ge-hub) :3006'
+        : 'Khởi chạy cầu nối MCP :3006';
+    }
+    if (els.openVsCodeLink && els.openVsCodeLabel && vsCodeFeedbackTimer === null) {
+      if (isDaemon) {
+        els.openVsCodeLink.removeAttribute('target');
+        els.openVsCodeLink.setAttribute('href', '#servers');
+        els.openVsCodeLink.title = 'Mở Powertools Dashboard (tab Servers & Terminals)';
+        els.openVsCodeLabel.textContent = 'Hub Daemon';
+      } else {
+        els.openVsCodeLink.setAttribute('target', '_blank');
+        els.openVsCodeLink.setAttribute('href', 'vscode://');
+        els.openVsCodeLink.title = 'Mở VS Code để kích hoạt MCP Hub';
+        els.openVsCodeLabel.textContent = 'Mở VS Code';
+      }
+    }
+  }
+
   function render() {
     renderStatusBadge();
+    renderHostOsSummary();
 
     // Context bar
     if (els.contextBar && els.contextText) {
@@ -286,7 +447,7 @@
   }
 
   async function refreshState() {
-    const prefs = await readStoredPreferences();
+    const [prefs] = await Promise.all([readStoredPreferences(), loadHubRuntimeInfo()]);
     state.displayMode = prefs.displayMode;
     state.autoLaunchVsCode = prefs.autoLaunchVsCode;
     state.accountLabel = prefs.accountLabel;
@@ -352,7 +513,12 @@
     await saveAutoLaunchVsCode(nextEnabled);
   }
 
-  function handleOpenVsCodeFeedback() {
+  function handleOpenVsCodeClick(event) {
+    if (state.hostMode === 'daemon') {
+      event.preventDefault();
+      void handleOpenDashboard('servers');
+      return;
+    }
     if (!els.openVsCodeLink || !els.openVsCodeLabel || !els.vscodeIconDefault || !els.vscodeIconDone) return;
     els.openVsCodeLink.classList.add('is-done');
     els.vscodeIconDefault.classList.add('is-hidden');
@@ -367,16 +533,14 @@
       els.openVsCodeLink?.classList.remove('is-done');
       els.vscodeIconDefault?.classList.remove('is-hidden');
       els.vscodeIconDone?.classList.add('is-hidden');
-      if (els.openVsCodeLabel) {
-        els.openVsCodeLabel.textContent = 'Mở VS Code';
-      }
+      renderHostOsSummary();
     }, 1600);
   }
 
   async function handleResetOrbPosition() {
     try {
-      if (chrome?.storage?.local) {
-        await chrome.storage.local.remove(STORAGE_KEY_FLOATING_ORB_POS);
+      if (extApi?.storage?.local?.remove) {
+        await callExtApi(extApi.storage.local.remove.bind(extApi.storage.local), STORAGE_KEY_FLOATING_ORB_POS);
       }
     } catch {
       // Ignore storage errors if context is unavailable.
@@ -403,19 +567,30 @@
     }
   }
 
-  async function handleOpenDashboard() {
+  async function handleOpenDashboard(initialTab) {
     try {
-      const dashboardUrl = chrome?.runtime?.getURL?.('dashboard/index.html');
-      if (!dashboardUrl || !chrome?.tabs) return;
-      const existing = await chrome.tabs.query({ url: dashboardUrl });
-      const targetTab = existing?.[0];
+      const targetTabName = typeof initialTab === 'string' && initialTab ? initialTab : null;
+      if (targetTabName && extApi?.storage?.local?.set) {
+        await callExtApi(extApi.storage.local.set.bind(extApi.storage.local), {
+          [STORAGE_KEY_DASHBOARD_TAB]: targetTabName,
+        }).catch(() => undefined);
+      }
+      const baseDashboardUrl = extApi?.runtime?.getURL?.('dashboard/index.html');
+      if (!baseDashboardUrl || !extApi?.tabs?.query) return;
+      const targetUrl = targetTabName ? `${baseDashboardUrl}#${targetTabName}` : baseDashboardUrl;
+      const allTabs = await callExtApi(extApi.tabs.query.bind(extApi.tabs), {});
+      const targetTab = Array.isArray(allTabs)
+        ? allTabs.find(t => typeof t?.url === 'string' && t.url.startsWith(baseDashboardUrl) && typeof t.id === 'number')
+        : null;
       if (targetTab && typeof targetTab.id === 'number') {
-        await chrome.tabs.update(targetTab.id, { active: true });
-        if (typeof targetTab.windowId === 'number' && chrome.windows?.update) {
-          await chrome.windows.update(targetTab.windowId, { focused: true }).catch(() => undefined);
+        await callExtApi(extApi.tabs.update.bind(extApi.tabs), targetTab.id, { active: true });
+        if (typeof targetTab.windowId === 'number' && extApi.windows?.update) {
+          await callExtApi(extApi.windows.update.bind(extApi.windows), targetTab.windowId, { focused: true }).catch(
+            () => undefined,
+          );
         }
-      } else {
-        await chrome.tabs.create({ url: dashboardUrl });
+      } else if (extApi.tabs.create) {
+        await callExtApi(extApi.tabs.create.bind(extApi.tabs), { url: targetUrl });
       }
       window.close();
     } catch {
@@ -425,8 +600,8 @@
 
   function handleOpenOptions() {
     try {
-      if (chrome?.runtime?.openOptionsPage) {
-        chrome.runtime.openOptionsPage();
+      if (extApi?.runtime?.openOptionsPage) {
+        void callExtApi(extApi.runtime.openOptionsPage.bind(extApi.runtime)).catch(() => undefined);
         window.close();
       }
     } catch {
@@ -437,7 +612,7 @@
   function hydrateVersion() {
     if (!els.versionLabel) return;
     try {
-      const manifest = chrome?.runtime?.getManifest?.();
+      const manifest = extApi?.runtime?.getManifest?.();
       const version = manifest?.version_name || (manifest?.version ? `v${manifest.version}` : '');
       els.versionLabel.textContent = version;
     } catch {
@@ -447,16 +622,16 @@
 
   // Wire listeners (zero inline handlers for strict MV3 CSP)
   els.toggleSidebarBtn?.addEventListener('click', handleToggleSidebar);
-  els.openDashboardBtn?.addEventListener('click', handleOpenDashboard);
+  els.openDashboardBtn?.addEventListener('click', () => void handleOpenDashboard());
   els.modeOnClickBtn?.addEventListener('click', () => handleSetDisplayMode('on-click'));
   els.modeAlwaysBtn?.addEventListener('click', () => handleSetDisplayMode('always'));
-  els.openVsCodeLink?.addEventListener('click', handleOpenVsCodeFeedback);
+  els.openVsCodeLink?.addEventListener('click', handleOpenVsCodeClick);
   els.autoLaunchVsCodeBtn?.addEventListener('click', handleToggleAutoLaunchVsCode);
   els.resetOrbPosBtn?.addEventListener('click', handleResetOrbPosition);
   els.openOptionsBtn?.addEventListener('click', handleOpenOptions);
 
   try {
-    chrome?.storage?.onChanged?.addListener((changes, areaName) => {
+    extApi?.storage?.onChanged?.addListener((changes, areaName) => {
       if (areaName !== 'local') return;
       let changed = false;
       if (changes[STORAGE_KEY_DISPLAY_MODE]) {
@@ -479,7 +654,7 @@
       }
     });
   } catch {
-    // Ignore if chrome.storage is unavailable.
+    // Ignore if extension storage is unavailable.
   }
 
   hydrateVersion();

@@ -359,6 +359,9 @@ export const STATIC_READ_ONLY_TOOLS = new Set<string>([
   'job_wait',
   'job_status',
   'job_list',
+  'terminal_list',
+  'terminal_read_output',
+  'project_diagnostics',
   'swarm_status',
   'swarm_read_board',
   'browser_list_tabs',
@@ -460,7 +463,7 @@ const getToolRiskTier = (
   functionName: string,
 ): { tier: 'destructive' | 'exec' | 'write'; label: string } => {
   const match = getRuntimeToolCatalog().find(t => t && t.name === functionName);
-  if (functionName === 'repo_delete' || match?.annotations?.destructiveHint === true) {
+  if (functionName === 'repo_delete' || functionName === 'terminal_close' || match?.annotations?.destructiveHint === true) {
     return { tier: 'destructive', label: 'DESTRUCTIVE' };
   }
   if (
@@ -468,7 +471,10 @@ const getToolRiskTier = (
     functionName === 'job_submit' ||
     functionName === 'repo_run_command' ||
     functionName === 'swarm_dispatch_cli' ||
-    functionName === 'repo_worktree_manage'
+    functionName === 'repo_worktree_manage' ||
+    functionName === 'terminal_open' ||
+    functionName === 'terminal_run' ||
+    functionName === 'terminal_send_input'
   ) {
     return { tier: 'exec', label: 'WRITE / EXEC' };
   }
@@ -607,8 +613,179 @@ const appendDiffLines = (
   }
 };
 
-const buildApprovalPreviewElement = (functionName: string, params: Record<string, any>): HTMLElement | null => {
+const clipPreviewText = (value: string, maxLen: number): string =>
+  value.length > maxLen ? `${value.slice(0, maxLen)}…` : value;
+
+const appendTermMetaPill = (metaRow: HTMLElement, label: string): void => {
+  const pill = document.createElement('span');
+  pill.className = 'mcp-approval-term-meta';
+  pill.textContent = label;
+  metaRow.appendChild(pill);
+};
+
+const appendTmuxBadge = (metaRow: HTMLElement, termId: string): void => {
+  if (!termId.startsWith('tmux-')) return;
+  const tmuxBadge = document.createElement('span');
+  tmuxBadge.className = 'mcp-approval-term-signal';
+  tmuxBadge.setAttribute('data-tone', 'info');
+  tmuxBadge.textContent = 'tmux';
+  metaRow.appendChild(tmuxBadge);
+};
+
+const appendTerminalIdPills = (metaRow: HTMLElement, termId: string): void => {
+  if (!termId) return;
+  appendTmuxBadge(metaRow, termId);
+  appendTermMetaPill(metaRow, `term: ${termId}`);
+};
+
+const buildEditorOpenPreview = (params: Record<string, any>): HTMLElement => {
+  const strParam = (key: string): string => (typeof params[key] === 'string' ? params[key].trim() : '');
+  const box = document.createElement('div');
+  box.className = 'mcp-exec-preview mcp-approval-term';
+
+  const cmdRow = document.createElement('div');
+  cmdRow.className = 'mcp-approval-term-cmd';
+
+  const openBadge = document.createElement('span');
+  openBadge.className = 'mcp-approval-term-signal';
+  openBadge.setAttribute('data-tone', 'info');
+  openBadge.textContent = 'OPEN IN EDITOR';
+  cmdRow.appendChild(openBadge);
+
+  const rawPath = strParam('path') || '(missing path)';
+  const lineStr = params.line !== undefined && params.line !== null ? String(params.line).trim() : '';
+  const colStr = params.column !== undefined && params.column !== null ? String(params.column).trim() : '';
+  const locSuffix = lineStr ? `:${lineStr}${colStr ? `:${colStr}` : ''}` : '';
+
+  const pathSpan = document.createElement('span');
+  pathSpan.textContent = clipPreviewText(`${rawPath}${locSuffix}`, 360);
+  cmdRow.appendChild(pathSpan);
+  box.appendChild(cmdRow);
+
+  const metaRow = document.createElement('div');
+  metaRow.className = 'mcp-approval-term-meta-row';
+  appendTermMetaPill(metaRow, `editor: ${strParam('editor') || 'auto'}`);
+  if (strParam('workspaceId')) appendTermMetaPill(metaRow, `ws: ${strParam('workspaceId')}`);
+  box.appendChild(metaRow);
+  return box;
+};
+
+const buildTerminalApprovalPreview = (functionName: string, params: Record<string, any>): HTMLElement | null => {
+  if (functionName === 'editor_open_file') {
+    return buildEditorOpenPreview(params);
+  }
+
+  if (
+    functionName !== 'terminal_run' &&
+    functionName !== 'terminal_send_input' &&
+    functionName !== 'terminal_open' &&
+    functionName !== 'terminal_close'
+  ) {
+    return null;
+  }
+
+  const box = document.createElement('div');
+  box.className = 'mcp-exec-preview mcp-approval-term';
+
+  const cmdRow = document.createElement('div');
+  cmdRow.className = 'mcp-approval-term-cmd';
+
+  const metaRow = document.createElement('div');
+  metaRow.className = 'mcp-approval-term-meta-row';
+
+  const strParam = (key: string): string => (typeof params[key] === 'string' ? params[key].trim() : '');
+
+  if (functionName === 'terminal_run') {
+    const prompt = document.createElement('span');
+    prompt.className = 'mcp-approval-term-prompt';
+    prompt.textContent = '$';
+    cmdRow.appendChild(prompt);
+
+    const cmdText = document.createElement('span');
+    const rawCmd = strParam('command');
+    cmdText.textContent = rawCmd ? clipPreviewText(rawCmd, 400) : '(empty command)';
+    cmdRow.appendChild(cmdText);
+
+    appendTerminalIdPills(metaRow, strParam('terminalId'));
+    if (strParam('shell')) appendTermMetaPill(metaRow, `shell: ${strParam('shell')}`);
+    if (strParam('cwd')) appendTermMetaPill(metaRow, `cwd: ${strParam('cwd')}`);
+    if (params.waitMs !== undefined && params.waitMs !== null) appendTermMetaPill(metaRow, `waitMs: ${params.waitMs}`);
+    if (strParam('waitForPattern')) {
+      appendTermMetaPill(metaRow, `pattern: ${clipPreviewText(strParam('waitForPattern'), 80)}`);
+    }
+    if (params.idleMs !== undefined && params.idleMs !== null) appendTermMetaPill(metaRow, `idleMs: ${params.idleMs}`);
+  } else if (functionName === 'terminal_send_input') {
+    const sigRaw = strParam('signal');
+    if (sigRaw) {
+      const sigBadge = document.createElement('span');
+      sigBadge.className = 'mcp-approval-term-signal';
+      const sigLower = sigRaw.toLowerCase();
+      if (sigLower === 'ctrl+c' || sigLower === 'ctrl+d') {
+        sigBadge.setAttribute('data-tone', 'danger');
+      }
+      sigBadge.textContent = `SIGNAL: ${sigRaw.toUpperCase()}`;
+      cmdRow.appendChild(sigBadge);
+    }
+
+    const hasText = typeof params.text === 'string' && params.text.length > 0;
+    if (hasText || !sigRaw) {
+      const prompt = document.createElement('span');
+      prompt.className = 'mcp-approval-term-prompt';
+      prompt.textContent = 'STDIN →';
+      cmdRow.appendChild(prompt);
+
+      const inputText = document.createElement('span');
+      inputText.textContent = hasText ? clipPreviewText(params.text, 300) : '(empty input)';
+      cmdRow.appendChild(inputText);
+    }
+
+    appendTerminalIdPills(metaRow, strParam('terminalId'));
+    if (params.appendNewline === false) appendTermMetaPill(metaRow, 'appendNewline: false');
+    if (params.waitMs !== undefined && params.waitMs !== null) appendTermMetaPill(metaRow, `waitMs: ${params.waitMs}`);
+  } else if (functionName === 'terminal_open') {
+    const openBadge = document.createElement('span');
+    openBadge.className = 'mcp-approval-term-signal';
+    openBadge.setAttribute('data-tone', 'info');
+    openBadge.textContent = 'OPEN TERMINAL';
+    cmdRow.appendChild(openBadge);
+
+    if (strParam('name')) {
+      const nameSpan = document.createElement('span');
+      nameSpan.textContent = clipPreviewText(strParam('name'), 120);
+      cmdRow.appendChild(nameSpan);
+    }
+
+    appendTermMetaPill(metaRow, `shell: ${strParam('shell') || 'auto'}`);
+    if (strParam('cwd')) appendTermMetaPill(metaRow, `cwd: ${strParam('cwd')}`);
+    if (strParam('workspaceId')) appendTermMetaPill(metaRow, `ws: ${strParam('workspaceId')}`);
+  } else {
+    const destructiveBadge = document.createElement('span');
+    destructiveBadge.className = 'mcp-approval-term-signal';
+    destructiveBadge.setAttribute('data-tone', 'danger');
+    destructiveBadge.textContent = 'DESTRUCTIVE';
+    cmdRow.appendChild(destructiveBadge);
+
+    const targetSpan = document.createElement('span');
+    const termId = strParam('terminalId') || '(unknown)';
+    targetSpan.textContent = `CLOSE TERMINAL ${termId}`;
+    cmdRow.appendChild(targetSpan);
+
+    appendTmuxBadge(metaRow, termId);
+    if (strParam('workspaceId')) appendTermMetaPill(metaRow, `ws: ${strParam('workspaceId')}`);
+  }
+
+  box.appendChild(cmdRow);
+  if (metaRow.children.length > 0) {
+    box.appendChild(metaRow);
+  }
+  return box;
+};
+
+export const buildApprovalPreviewElement = (functionName: string, params: Record<string, any>): HTMLElement | null => {
   if (!params || typeof params !== 'object') return null;
+
+  const terminalPreview = buildTerminalApprovalPreview(functionName, params);
+  if (terminalPreview) return terminalPreview;
 
   if (functionName === 'repo_patch_file') {
     const box = document.createElement('div');

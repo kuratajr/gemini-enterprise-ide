@@ -7,6 +7,7 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import manifest, { buildBrowserSpecificSettings, buildHostPermissions, hasGaConfigured } from './manifest';
+import { ManifestParserImpl } from '../packages/dev-utils/lib/manifest-parser/impl';
 
 const publicDir = join(dirname(fileURLToPath(import.meta.url)), 'public');
 
@@ -40,10 +41,58 @@ test('Firefox builds keep a valid project-owned gecko id without the upstream ad
   const settings = buildBrowserSpecificSettings(true);
   const gecko = settings.browser_specific_settings?.gecko;
   assert.ok(gecko, 'gecko settings must be present for Firefox builds');
-  assert.equal(gecko.id, 'mcp-superassistant-g@andrewngcanton-gif.github.io');
+  assert.equal(gecko.id, 'supper-assistant-ge@kuratajr.github.io');
+  assert.equal(gecko.strict_min_version, '121.0');
   assert.match(gecko.id, /^[^@\s]+@[^@\s]+$/);
   assert.deepEqual(gecko.data_collection_permissions.required, ['none']);
   assert.ok(!JSON.stringify(settings).includes('mcpsuperassistant.ai'));
+});
+
+test('Firefox MV3 manifest conversion emits module background scripts, strict CSP, and strips Chrome-only fields', () => {
+  const firefoxInput = {
+    ...manifest,
+    ...buildBrowserSpecificSettings(true),
+    permissions: [...(manifest.permissions ?? []), 'sidePanel'],
+    side_panel: { default_path: 'side-panel/index.html' },
+  } as chrome.runtime.ManifestV3;
+
+  const converted = JSON.parse(ManifestParserImpl.convertManifestToString(firefoxInput, true)) as Record<
+    string,
+    unknown
+  >;
+  const background = converted.background as { scripts?: string[]; type?: string; service_worker?: string };
+  const optionsUi = converted.options_ui as { page?: string; browser_style?: boolean };
+  const csp = converted.content_security_policy as { extension_pages?: string };
+  const contentScripts = converted.content_scripts as Array<{ matches?: string[] }>;
+  const hostPermissions = converted.host_permissions as string[];
+  const permissions = converted.permissions as string[];
+  const gecko = (converted.browser_specific_settings as { gecko?: { id?: string; strict_min_version?: string } })
+    ?.gecko;
+
+  assert.deepEqual(background.scripts, ['background.js']);
+  assert.equal(background.type, 'module');
+  assert.equal(background.service_worker, undefined);
+  assert.equal(converted.version_name, undefined);
+  assert.equal(optionsUi.page, 'options/index.html');
+  assert.equal(converted.options_page, undefined);
+  assert.equal(converted.side_panel, undefined);
+  assert.ok(!permissions.includes('sidePanel'));
+  assert.equal(csp.extension_pages, "script-src 'self'; object-src 'self'");
+  assert.deepEqual(contentScripts[0].matches, ['*://business.gemini.google/*']);
+  assert.deepEqual(hostPermissions, manifest.host_permissions);
+  assert.ok(hostPermissions.includes('*://business.gemini.google/*'));
+  assert.ok(hostPermissions.includes('http://localhost/*'));
+  assert.ok(hostPermissions.includes('http://127.0.0.1/*'));
+  assert.ok(hostPermissions.includes('http://[::1]/*'));
+  assert.equal(gecko?.id, 'supper-assistant-ge@kuratajr.github.io');
+  assert.equal(gecko?.strict_min_version, '121.0');
+
+  const chromeOutput = JSON.parse(ManifestParserImpl.convertManifestToString(manifest, false)) as Record<
+    string,
+    unknown
+  >;
+  assert.equal((chromeOutput.background as { service_worker?: string }).service_worker, 'background.js');
+  assert.equal(chromeOutput.version_name, `v${manifest.version}`);
 });
 
 test('manifest is branded Supper Assistant GE and scoped strictly to business.gemini.google', () => {

@@ -1,0 +1,158 @@
+name: CI (Multi-OS Hub, Daemon & Browser Extensions)
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hub-and-daemon:
+    name: Hub & ge-hub Daemon (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+          - windows-latest
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: vscode-extension
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: vscode-extension/package-lock.json
+
+      - name: Install extension & hub dependencies
+        run: npm ci
+
+      - name: Type-check Hub & VS Code extension
+        run: npm run type-check
+
+      - name: Build standalone ge-hub daemon bundle
+        run: npm run build:daemon
+
+      - name: Run Hub, Security, Terminal, Editor Adapter & Daemon tests
+        run: >-
+          node --experimental-strip-types --test
+          src/hubSecurity.test.ts
+          src/hubTerminals.test.ts
+          src/editorAdapters.test.ts
+          src/geHubDaemon.test.ts
+          src/mcpHub.test.ts
+
+      - name: Verify standalone ge-hub.mjs CLI entrypoint
+        run: node out/ge-hub.mjs --version
+
+  browser-extension:
+    name: Browser Extension (Chromium + Firefox MV3) & Shell Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm 9.15.1
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.1
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: browser-extension-src/pnpm-lock.yaml
+
+      - name: Install browser extension dependencies
+        working-directory: browser-extension-src
+        run: pnpm install --frozen-lockfile
+
+      - name: Type-check browser extension packages
+        working-directory: browser-extension-src
+        run: pnpm run type-check
+
+      - name: Build Chromium MV3 extension (Chrome / Edge / Brave / Arc)
+        working-directory: browser-extension-src
+        run: pnpm run build
+
+      - name: Audit Chromium MV3 CSP & bundle syntax
+        working-directory: browser-extension-src
+        run: |
+          node --check dist/dashboard/dashboard.js
+          node --check dist/popup/popup.js
+          node -e '
+            const fs = require("node:fs");
+            const files = [
+              "dist/dashboard/index.html",
+              "dist/popup/index.html",
+              "dist/dashboard/dashboard.js",
+              "dist/popup/popup.js"
+            ];
+            for (const f of files) {
+              const s = fs.readFileSync(f, "utf8");
+              if (f.endsWith(".html")) {
+                if (/<script\b(?![^>]*\bsrc=)[^>]*>/i.test(s)) throw new Error("Inline script in " + f);
+                if (/\bon[a-z]+\s*=/i.test(s)) throw new Error("Inline event handler in " + f);
+                if (/\bstyle\s*=/i.test(s)) throw new Error("Inline style in " + f);
+              } else {
+                if (/\.innerHTML\s*=/.test(s)) throw new Error("innerHTML assignment in " + f);
+                if (/\beval\s*\(/.test(s)) throw new Error("eval() call in " + f);
+              }
+            }
+            console.log("MV3_CSP_CLEAN");
+          '
+
+      - name: Build Firefox MV3 extension
+        working-directory: browser-extension-src
+        env:
+          CLI_CEB_FIREFOX: "true"
+        run: |
+          pnpm run build:firefox
+          node -e '
+            const fs = require("node:fs");
+            const m = JSON.parse(fs.readFileSync("dist/manifest.json", "utf8"));
+            if (!m.browser_specific_settings?.gecko?.id) throw new Error("Missing gecko.id");
+            if (!Array.isArray(m.background?.scripts) || m.background.scripts.length === 0) throw new Error("Missing background.scripts");
+            if (m.background.service_worker) throw new Error("Unexpected background.service_worker in Firefox build");
+            if (m.version_name) throw new Error("Unexpected Chrome-only version_name in Firefox build");
+            console.log("FIREFOX_MV3_OK", m.browser_specific_settings.gecko.id);
+          '
+
+      - name: Run 12 browser extension unit test suites
+        working-directory: browser-extension-src
+        run: >-
+          pnpm dlx tsx --test
+          pages/content/src/components/sidebar/Instructions/instructionGeneratorCompact.test.ts
+          pages/content/src/core/metaTools.test.ts
+          pages/content/src/stores/toolEnablement.test.ts
+          pages/content/src/stores/customInstructionsStorage.test.ts
+          pages/content/src/stores/customInstructionsStorePersistence.test.ts
+          pages/content/src/stores/customInstructionsCrossContext.test.ts
+          chrome-extension/utils/telemetry-core.test.ts
+          chrome-extension/manifest.test.ts
+          pages/content/src/utils/shadowDomTraversal.test.ts
+          pages/content/src/render_prescript/src/parser/jsonFunctionParser.test.ts
+          pages/content/src/render_prescript/src/provenance/spaNavigation.test.ts
+          packages/shared/tests/i18n.test.ts
+
+      - name: Lint cross-platform installer shell script
+        run: |
+          bash -n install.sh
+          node -e '
+            const fs = require("node:fs");
+            const raw = fs.readFileSync("install.sh");
+            if (raw.includes(0x0d)) throw new Error("install.sh must use LF-only line endings");
+            console.log("INSTALL_SH_LINT_OK");
+          '

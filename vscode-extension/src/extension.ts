@@ -32,6 +32,9 @@ import {
 } from './helpers';
 import { McpHubLeader, type McpHubStatus } from './mcpHub';
 import type { ExternalMcpServersMap } from './mcpAggregator';
+import { redactSecrets } from './hubSecurity';
+import type { TerminalSignalKind } from './hubTerminals';
+import { VsCodeTerminalBridge, VsCodeTerminalError } from './vscodeTerminals';
 
 const CONTEXT_SNIPPET_PADDING_LINES = 40;
 const EDITOR_REGISTRY_DEBOUNCE_MS = 250;
@@ -62,6 +65,8 @@ interface ExtensionSettings {
   enableCliWorkers: boolean;
   allowSensitiveRead: boolean;
   requireHubAuth: boolean;
+  enableTerminalControl: boolean;
+  terminalReadOnly: boolean;
 }
 
 class BridgeController {
@@ -70,6 +75,7 @@ class BridgeController {
   private token: string = generateAuthToken();
   private server: http.Server | null = null;
   private port: number | null = null;
+  private vsTerminals: VsCodeTerminalBridge;
   private hub: McpHubLeader;
   private hubStatus: McpHubStatus;
   private bridgeError: string | null = null;
@@ -100,8 +106,15 @@ class BridgeController {
       lastError: null,
     };
 
+    this.vsTerminals = new VsCodeTerminalBridge({
+      redactFn: text => redactSecrets(text),
+      onChange: () => this.updateStatusBar(),
+      log: msg => this.log(`[VsTerminals] ${msg}`),
+    });
+
     this.hub = new McpHubLeader({
       port: initialSettings.ssePort,
+      hostMode: 'vscode',
       registryPath: this.registryPath,
       getAutoScanRoots: () => this.getSettings().autoScanRoots,
       getExtraMcpServers: () => this.getSettings().extraMcpServers,
@@ -109,6 +122,19 @@ class BridgeController {
       isShellToolEnabled: () => this.getSettings().enableShellTool,
       isCliWorkersEnabled: () => this.getSettings().enableCliWorkers,
       isSensitiveReadAllowed: () => this.getSettings().allowSensitiveRead,
+      isTerminalControlEnabled: () => this.getSettings().enableTerminalControl,
+      isTerminalReadOnly: () => this.getSettings().terminalReadOnly,
+      onManagedTerminalOpen: (info, writeToStdin, closeTerminal) => {
+        this.vsTerminals.attachManagedMirror(info, writeToStdin, closeTerminal);
+        this.updateStatusBar();
+      },
+      onManagedTerminalOutput: (terminalId, rawChunk) => {
+        this.vsTerminals.writeToMirror(terminalId, rawChunk);
+      },
+      onManagedTerminalExit: (terminalId, exitCode) => {
+        this.vsTerminals.markManagedMirrorExited(terminalId, exitCode);
+        this.updateStatusBar();
+      },
       requireBearerAuth: initialSettings.requireHubAuth,
       onStateChange: state => {
         this.hubStatus = state;
@@ -230,6 +256,13 @@ class BridgeController {
       this.log(`Failed to stop MCP Hub on deactivate: ${msg}`);
     }
 
+    try {
+      this.vsTerminals.dispose();
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.log(`Failed to dispose VS Code terminal bridge on deactivate: ${msg}`);
+    }
+
     // Remove own instance entry synchronously so VS Code shutdown does not leave stale state
     try {
       updateRegistryAtomicallySync(this.registryPath, registry => {
@@ -272,6 +305,8 @@ class BridgeController {
     const enableCliWorkers = cfg.get<boolean>('enableCliWorkers', false);
     const allowSensitiveRead = cfg.get<boolean>('allowSensitiveRead', false);
     const requireHubAuth = cfg.get<boolean>('requireHubAuth', true);
+    const enableTerminalControl = cfg.get<boolean>('enableTerminalControl', true);
+    const terminalReadOnly = cfg.get<boolean>('terminalReadOnly', false);
 
     return {
       enableEmbeddedMcpServer,
@@ -286,6 +321,8 @@ class BridgeController {
       enableCliWorkers,
       allowSensitiveRead,
       requireHubAuth,
+      enableTerminalControl,
+      terminalReadOnly,
     };
   }
 
@@ -352,7 +389,9 @@ class BridgeController {
       event.affectsConfiguration('geminiIde.chatSplitRatio') ||
       event.affectsConfiguration('geminiIde.enableShellTool') ||
       event.affectsConfiguration('geminiIde.enableCliWorkers') ||
-      event.affectsConfiguration('geminiIde.allowSensitiveRead')
+      event.affectsConfiguration('geminiIde.allowSensitiveRead') ||
+      event.affectsConfiguration('geminiIde.enableTerminalControl') ||
+      event.affectsConfiguration('geminiIde.terminalReadOnly')
     ) {
       this.updateStatusBar();
     }
@@ -533,6 +572,15 @@ class BridgeController {
       ? `${jobs.running} running, ${jobs.queued} queued (${jobs.total} tracked) | Undo snapshots: ${liveStatus.undoCount ?? 0}`
       : `Undo snapshots: ${liveStatus.undoCount ?? 0}`;
 
+    const termCounts = this.vsTerminals.getCounts();
+    const managedCount = liveStatus.terminals?.managed ?? termCounts.managedMirrors;
+    const terminalModeLabel = !settings.enableTerminalControl
+      ? 'Control: OFF'
+      : settings.terminalReadOnly
+        ? 'Control: ON (Read-Only)'
+        : 'Control: ON (Read/Write)';
+    const terminalsLine = `${managedCount} managed · ${termCounts.vscodeTerminals} VS Code | ${terminalModeLabel}`;
+
     const bridgeLine =
       this.port !== null
         ? `Listening on 127.0.0.1:${this.port} (PID ${process.pid})`
@@ -583,6 +631,9 @@ class BridgeController {
       },
       {
         label: `$(tasks-list-unordered) Jobs & Undo: ${jobsLine}`,
+      },
+      {
+        label: `$(terminal) Terminals: ${terminalsLine}`,
       },
       {
         label: `$(plug) Window Bridge: ${bridgeLine}`,
@@ -640,6 +691,13 @@ class BridgeController {
 
     const sec = this.hubStatus.security;
     const jobs = this.hubStatus.jobs;
+    const termCounts = this.vsTerminals.getCounts();
+    const managedCount = this.hubStatus.terminals?.managed ?? termCounts.managedMirrors;
+    const terminalMode = !settings.enableTerminalControl
+      ? 'Disabled'
+      : settings.terminalReadOnly
+        ? 'Read-Only'
+        : 'Enabled';
     const tooltipLines = [
       'Gemini Enterprise IDE Bridge',
       !settings.enableEmbeddedMcpServer
@@ -650,6 +708,7 @@ class BridgeController {
             ? `MCP Hub: Standby Worker (watching :${this.hubStatus.port})`
             : `MCP Hub: Stopped${this.hubStatus.lastError ? ` (${this.hubStatus.lastError})` : ''}`,
       `Active sessions: ${this.hubStatus.activeSessions} | Auth: ${this.hubStatus.authRequired ?? settings.requireHubAuth ? 'ON' : 'OFF'}`,
+      `Terminals: ${managedCount} managed · ${termCounts.vscodeTerminals} VS Code (${terminalMode})`,
       ...(sec
         ? [`Security: blocked origins=${sec.blockedOrigins}, auth=${sec.blockedAuth}, paths=${sec.blockedPaths}, redacted=${sec.redactedSecrets}`]
         : []),
@@ -799,9 +858,35 @@ class BridgeController {
         await this.handleApplyEdit(req, res);
         return;
       }
+      if (method === 'GET' && pathname === '/terminals') {
+        await this.handleListTerminals(res);
+        return;
+      }
+      if (method === 'POST' && pathname === '/terminals/run') {
+        await this.handleRunTerminal(req, res);
+        return;
+      }
+      if (method === 'POST' && pathname === '/terminals/send') {
+        await this.handleSendTerminal(req, res);
+        return;
+      }
+      if (method === 'POST' && pathname === '/terminals/read') {
+        await this.handleReadTerminal(req, res);
+        return;
+      }
+      if (method === 'POST' && pathname === '/terminals/close') {
+        await this.handleCloseTerminal(req, res);
+        return;
+      }
 
       this.sendJson(res, 404, { error: `Unknown endpoint: ${method} ${pathname}` });
     } catch (err: unknown) {
+      if (err instanceof VsCodeTerminalError) {
+        if (!res.headersSent) {
+          this.sendJson(res, err.statusCode, { ok: false, error: err.message });
+        }
+        return;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       this.log(`Unhandled HTTP error: ${msg}`);
       if (!res.headersSent) {
@@ -1126,6 +1211,118 @@ class BridgeController {
       },
       lineCount: doc.lineCount,
     });
+  }
+
+  private assertTerminalControlAllowed(requireWrite: boolean): void {
+    const settings = this.getSettings();
+    if (!settings.enableTerminalControl) {
+      throw new VsCodeTerminalError(
+        403,
+        'Terminal control is disabled (enable geminiIde.enableTerminalControl in VS Code Settings).',
+      );
+    }
+    if (requireWrite && settings.terminalReadOnly) {
+      throw new VsCodeTerminalError(
+        403,
+        'Terminal tools are in read-only mode (disable geminiIde.terminalReadOnly to run commands or send input).',
+      );
+    }
+  }
+
+  private async handleListTerminals(res: http.ServerResponse): Promise<void> {
+    this.assertTerminalControlAllowed(false);
+    const terminals = await this.vsTerminals.listUserTerminals();
+    this.sendJson(res, 200, { ok: true, terminals });
+  }
+
+  private async handleRunTerminal(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    this.assertTerminalControlAllowed(true);
+    const bodyResult = await readJsonBody(req, MAX_REQUEST_BODY_BYTES);
+    if (!bodyResult.ok) {
+      this.sendJson(res, bodyResult.statusCode, { ok: false, error: bodyResult.error });
+      return;
+    }
+
+    const { terminalId, command, waitMs, waitForPattern } = bodyResult.data;
+    if (typeof terminalId !== 'string' || terminalId.trim().length === 0) {
+      this.sendJson(res, 400, { ok: false, error: 'terminalId must be a non-empty string' });
+      return;
+    }
+    if (typeof command !== 'string' || command.trim().length === 0) {
+      this.sendJson(res, 400, { ok: false, error: 'command must be a non-empty string' });
+      return;
+    }
+
+    const result = await this.vsTerminals.runInUserTerminal(terminalId, command, {
+      waitMs: typeof waitMs === 'number' ? waitMs : undefined,
+      waitForPattern: typeof waitForPattern === 'string' ? waitForPattern : undefined,
+    });
+    this.sendJson(res, 200, result);
+  }
+
+  private async handleSendTerminal(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    this.assertTerminalControlAllowed(true);
+    const bodyResult = await readJsonBody(req, MAX_REQUEST_BODY_BYTES);
+    if (!bodyResult.ok) {
+      this.sendJson(res, bodyResult.statusCode, { ok: false, error: bodyResult.error });
+      return;
+    }
+
+    const { terminalId, text, appendNewline, signal, waitMs } = bodyResult.data;
+    if (typeof terminalId !== 'string' || terminalId.trim().length === 0) {
+      this.sendJson(res, 400, { ok: false, error: 'terminalId must be a non-empty string' });
+      return;
+    }
+
+    const result = await this.vsTerminals.sendToUserTerminal(terminalId, {
+      text: typeof text === 'string' ? text : undefined,
+      appendNewline: typeof appendNewline === 'boolean' ? appendNewline : undefined,
+      signal: typeof signal === 'string' ? (signal as TerminalSignalKind) : undefined,
+      waitMs: typeof waitMs === 'number' ? waitMs : undefined,
+    });
+    this.sendJson(res, 200, result);
+  }
+
+  private async handleReadTerminal(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    this.assertTerminalControlAllowed(false);
+    const bodyResult = await readJsonBody(req, MAX_REQUEST_BODY_BYTES);
+    if (!bodyResult.ok) {
+      this.sendJson(res, bodyResult.statusCode, { ok: false, error: bodyResult.error });
+      return;
+    }
+
+    const { terminalId, sinceOffset, lastLines, waitMs, waitForPattern, rawAnsi } = bodyResult.data;
+    if (typeof terminalId !== 'string' || terminalId.trim().length === 0) {
+      this.sendJson(res, 400, { ok: false, error: 'terminalId must be a non-empty string' });
+      return;
+    }
+
+    const result = await this.vsTerminals.readUserTerminalOutput(terminalId, {
+      sinceOffset: typeof sinceOffset === 'number' ? sinceOffset : undefined,
+      lastLines: typeof lastLines === 'number' ? lastLines : undefined,
+      waitMs: typeof waitMs === 'number' ? waitMs : undefined,
+      waitForPattern: typeof waitForPattern === 'string' ? waitForPattern : undefined,
+      rawAnsi: typeof rawAnsi === 'boolean' ? rawAnsi : undefined,
+    });
+    this.sendJson(res, 200, result);
+  }
+
+  private async handleCloseTerminal(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    this.assertTerminalControlAllowed(true);
+    const bodyResult = await readJsonBody(req, MAX_REQUEST_BODY_BYTES);
+    if (!bodyResult.ok) {
+      this.sendJson(res, bodyResult.statusCode, { ok: false, error: bodyResult.error });
+      return;
+    }
+
+    const { terminalId } = bodyResult.data;
+    if (typeof terminalId !== 'string' || terminalId.trim().length === 0) {
+      this.sendJson(res, 400, { ok: false, error: 'terminalId must be a non-empty string' });
+      return;
+    }
+
+    const result = await this.vsTerminals.closeUserTerminal(terminalId);
+    this.sendJson(res, 200, result);
   }
 
   private mapSeverity(severity: vscode.DiagnosticSeverity): DiagnosticSeverityName {

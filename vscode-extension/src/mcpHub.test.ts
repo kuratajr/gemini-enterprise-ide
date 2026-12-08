@@ -6,7 +6,9 @@ import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { McpHubLeader, validateGitIdentifier, type McpHubStatus } from './mcpHub.ts';
+import { addWorkspaceRoot, writeHubSharedConfig } from './hubConfigStore.ts';
 import { McpAggregator, loadMergedMcpServerConfigs, sanitizeServerName } from './mcpAggregator.ts';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
@@ -321,16 +323,21 @@ test('SSE MCP Hub serves /health, /sse -> /message, all 10 tools, Bearer bridge,
     assert.equal(healthRes.status, 200);
     const healthJson = (await healthRes.json()) as Record<string, unknown>;
     assert.equal(healthJson.ok, true);
-    assert.equal(healthJson.version, '0.4.0');
+    assert.equal(healthJson.version, '0.6.0');
     assert.equal(healthJson.role, 'leader');
-    assert.equal(healthJson.builtInTools, 25);
+    assert.equal(healthJson.builtInTools, 33);
     assert.equal(healthJson.aggregatedTools, 0);
-    assert.equal(healthJson.tools, 25);
+    assert.equal(healthJson.tools, 33);
+    assert.equal(healthJson.platform, process.platform);
+    assert.equal(healthJson.arch, process.arch);
+    assert.equal(healthJson.hostMode, 'vscode');
+    assert.equal(healthJson.activeEditor, 'vscode');
     assert.equal(healthJson.streamableHttp, true);
     assert.equal(healthJson.authRequired, false);
     assert.equal(healthJson.undoCount, 0);
     assert.ok(healthJson.security && typeof healthJson.security === 'object');
     assert.ok(healthJson.jobs && typeof healthJson.jobs === 'object');
+    assert.ok(healthJson.terminals && typeof healthJson.terminals === 'object');
     assert.deepEqual(healthJson.extraServers, []);
 
     // Unknown sessionId returns 404
@@ -358,7 +365,7 @@ test('SSE MCP Hub serves /health, /sse -> /message, all 10 tools, Bearer bridge,
     const resourcesRes = await client.request('resources/list');
     assert.deepEqual(resourcesRes.resources, []);
 
-    // 3. tools/list -> all 25 built-in tools with MCP annotations
+    // 3. tools/list -> all 33 built-in tools with MCP annotations
     const listRes = await client.request('tools/list');
     const listedTools = listRes.tools as Array<{
       name: string;
@@ -366,12 +373,14 @@ test('SSE MCP Hub serves /health, /sse -> /message, all 10 tools, Bearer bridge,
     }>;
     const toolNames = listedTools.map(t => t.name).sort();
     assert.deepEqual(toolNames, [
+      'editor_open_file',
       'exec_tool',
       'job_cancel',
       'job_list',
       'job_status',
       'job_submit',
       'job_wait',
+      'project_diagnostics',
       'repo_delete',
       'repo_list_files',
       'repo_move',
@@ -385,6 +394,12 @@ test('SSE MCP Hub serves /health, /sse -> /message, all 10 tools, Bearer bridge,
       'repo_worktree_manage',
       'repo_write_file',
       'swarm_dispatch_cli',
+      'terminal_close',
+      'terminal_list',
+      'terminal_open',
+      'terminal_read_output',
+      'terminal_run',
+      'terminal_send_input',
       'vscode_apply_edit',
       'vscode_get_active_selection',
       'vscode_get_diagnostics',
@@ -566,7 +581,7 @@ test('multi-window leader election: hub2 starts standby and promotes when hub1 s
     assert.equal(health.ok, true);
     assert.equal(health.role, 'leader');
     assert.equal(health.port, port);
-    assert.equal(health.tools, 25);
+    assert.equal(health.tools, 33);
 
     const localhostHealthRes = await fetch(`http://localhost:${port}/health`);
     assert.equal(localhostHealthRes.status, 200);
@@ -574,7 +589,7 @@ test('multi-window leader election: hub2 starts standby and promotes when hub1 s
     assert.equal(localhostHealth.ok, true);
     assert.equal(localhostHealth.role, 'leader');
     assert.equal(localhostHealth.port, port);
-    assert.equal(localhostHealth.tools, 25);
+    assert.equal(localhostHealth.tools, 33);
   } finally {
     await hub1.stop();
     if (hub2) await hub2.stop();
@@ -604,10 +619,10 @@ test('dual-stack loopback: /health and /sse work on 127.0.0.1, localhost, and [:
       assert.equal(res.status, 200, `GET ${url} should return 200`);
       const body = (await res.json()) as { ok: boolean; version: string; role: string; port: number; tools: number };
       assert.equal(body.ok, true);
-      assert.equal(body.version, '0.4.0');
+      assert.equal(body.version, '0.6.0');
       assert.equal(body.role, 'leader');
       assert.equal(body.port, port);
-      assert.equal(body.tools, 25);
+      assert.equal(body.tools, 33);
     };
 
     await checkHealth(`http://127.0.0.1:${port}/health`);
@@ -625,7 +640,7 @@ test('dual-stack loopback: /health and /sse work on 127.0.0.1, localhost, and [:
       clientInfo: { name: 'dual-stack-localhost-client', version: '1.0.0' },
     });
     assert.equal((localhostInit.serverInfo as { name: string; version: string }).name, 'gemini-enterprise-ide');
-    assert.equal((localhostInit.serverInfo as { name: string; version: string }).version, '0.4.0');
+    assert.equal((localhostInit.serverInfo as { name: string; version: string }).version, '0.6.0');
     localhostClient.close();
     localhostClient = null;
 
@@ -638,7 +653,7 @@ test('dual-stack loopback: /health and /sse work on 127.0.0.1, localhost, and [:
         clientInfo: { name: 'dual-stack-ipv6-client', version: '1.0.0' },
       });
       assert.equal((ipv6Init.serverInfo as { name: string; version: string }).name, 'gemini-enterprise-ide');
-      assert.equal((ipv6Init.serverInfo as { name: string; version: string }).version, '0.4.0');
+      assert.equal((ipv6Init.serverInfo as { name: string; version: string }).version, '0.6.0');
       ipv6Client.close();
       ipv6Client = null;
     }
@@ -828,10 +843,10 @@ test('McpAggregator connects local stdio mock server, namespaces mock.ping, isol
       extraServers: Array<{ name: string; transport: string; status: string; toolCount: number; lastError: string | null }>;
     };
     assert.equal(health.ok, true);
-    assert.equal(health.version, '0.4.0');
-    assert.equal(health.builtInTools, 25);
+    assert.equal(health.version, '0.6.0');
+    assert.equal(health.builtInTools, 33);
     assert.equal(health.aggregatedTools, 1);
-    assert.equal(health.tools, 26);
+    assert.equal(health.tools, 34);
 
     const mockStatus = health.extraServers.find(s => s.name === 'mock');
     assert.ok(mockStatus);
@@ -1253,7 +1268,7 @@ test('v0.4.0 Streamable HTTP POST /mcp & DELETE /mcp E2E (SDK Client + batch + S
 
     assert.ok(sdkTransport.sessionId, 'StreamableHTTPClientTransport should receive Mcp-Session-Id');
     const listed = await sdkClient.listTools();
-    assert.equal(listed.tools.length, 25);
+    assert.equal(listed.tools.length, 33);
     const statTool = listed.tools.find(t => t.name === 'repo_stat');
     assert.equal(statTool?.annotations?.readOnlyHint, true);
 
@@ -1422,23 +1437,35 @@ test('v0.4.0 5-Layer HTTP Security: Host guard, Origin CSRF 403, /v1/pair, Beare
     };
     assert.equal(pairJson.ok, true);
     assert.match(pairJson.token, /^[0-9a-f]{64}$/);
-    assert.equal(pairJson.version, '0.4.0');
+    assert.equal(pairJson.version, '0.6.0');
     assert.equal(pairJson.port, st.port);
     assert.equal(pairJson.authRequired, true);
 
-    // 5. Authenticated GET /v1/bridge/info returns 25 tools with readOnly/destructive/annotations + security counters
+    // 5. Authenticated GET /v1/bridge/info returns 33 tools with readOnly/destructive/annotations + security counters
     const infoRes = await fetch(`${base}/v1/bridge/info`, {
       headers: { Origin: extOrigin, Authorization: `Bearer ${pairJson.token}` },
     });
     assert.equal(infoRes.status, 200);
     const infoJson = (await infoRes.json()) as {
       ok: boolean;
+      version?: string;
+      platform?: string;
+      arch?: string;
+      hostMode?: string;
+      activeEditor?: string;
+      builtInTools?: number;
       toolCount: number;
       tools: Array<{ name: string; readOnly?: boolean; destructive?: boolean }>;
       security: { blockedOrigins: number; blockedAuth: number };
     };
     assert.equal(infoJson.ok, true);
-    assert.equal(infoJson.toolCount, 25);
+    assert.equal(infoJson.version, '0.6.0');
+    assert.equal(infoJson.platform, process.platform);
+    assert.equal(infoJson.arch, process.arch);
+    assert.equal(infoJson.hostMode, 'vscode');
+    assert.equal(infoJson.activeEditor, 'vscode');
+    assert.equal(infoJson.builtInTools, 33);
+    assert.equal(infoJson.toolCount, 33);
     const readTool = infoJson.tools.find(t => t.name === 'repo_read_file');
     const delTool = infoJson.tools.find(t => t.name === 'repo_delete');
     assert.equal(readTool?.readOnly, true);
@@ -1860,6 +1887,761 @@ test('v0.4.0 updatePort restart lifecycle preserves HubJobQueue and live setRequ
       result?: { isError?: boolean; content: Array<{ text: string }> };
     };
     assert.ok(!body.result?.isError, `Expected job_submit to succeed after updatePort: ${JSON.stringify(body)}`);
+  } finally {
+    await hub.stop();
+    fs.rmSync(baseDir, { recursive: true, force: true });
+  }
+});
+
+
+test('v0.5.0 Interactive Terminals lifecycle over POST /mcp: open -> persistent run -> read_output sinceOffset -> send_input -> list -> close', async () => {
+  const baseDir = makeTempDir('mcp-term-v050-');
+  const wsDir = path.join(baseDir, 'ws');
+  const subDir = path.join(wsDir, 'sub');
+  fs.mkdirSync(subDir, { recursive: true });
+  const realWsDir = fs.realpathSync(wsDir);
+  const realSubDir = fs.realpathSync(subDir);
+
+  const openedEvents: string[] = [];
+  const outputChunks: string[] = [];
+  const exitedEvents: Array<{ id: string; code: number | null }> = [];
+
+  const hub = new McpHubLeader({
+    port: 0,
+    registryPath: path.join(baseDir, 'empty-registry.json'),
+    getAutoScanRoots: () => [realWsDir],
+    persistSecurityState: false,
+    retryIntervalMs: 100,
+    onManagedTerminalOpen: info => openedEvents.push(info.id),
+    onManagedTerminalOutput: (_id, chunk) => outputChunks.push(chunk),
+    onManagedTerminalExit: (id, code) => exitedEvents.push({ id, code }),
+  });
+
+  let client: Client | null = null;
+  try {
+    const st = await hub.start();
+    const transport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${st.port}/mcp`));
+    client = new Client({ name: 'v050-term-lifecycle', version: '0.5.0' }, { capabilities: {} });
+    await client.connect(transport);
+
+    // 1. terminal_open inside allowed workspace
+    const openRes = await client.callTool({
+      name: 'terminal_open',
+      arguments: { name: 'Worker Shell', cwd: realWsDir, shell: 'auto' },
+    });
+    assert.ok(!openRes.isError, `terminal_open failed: ${JSON.stringify(openRes)}`);
+    const openData = JSON.parse((openRes.content as Array<{ text: string }>)[0].text) as {
+      ok: boolean;
+      terminal: { id: string; kind: string; status: string; name: string };
+    };
+    assert.equal(openData.ok, true);
+    assert.equal(openData.terminal.kind, 'managed');
+    assert.equal(openData.terminal.status, 'running');
+    assert.equal(openData.terminal.name, 'Worker Shell');
+    const termId = openData.terminal.id;
+    assert.ok(openedEvents.includes(termId));
+
+    // 2. terminal_run persists cd & env var across subsequent calls + returns exact exitCode
+    const nodeCmdPrefix =
+      process.platform === 'win32' ? `& "${process.execPath}"` : `"${process.execPath}"`;
+    const cmd1 =
+      process.platform === 'win32'
+        ? `$env:GE_V050_TOKEN='alive_99'; Set-Location '${realSubDir}'; ${nodeCmdPrefix} -e "console.log('step1:'+process.cwd())"`
+        : `export GE_V050_TOKEN='alive_99'; cd '${realSubDir}'; ${nodeCmdPrefix} -e "console.log('step1:'+process.cwd())"`;
+    const run1 = await client.callTool({
+      name: 'terminal_run',
+      arguments: { terminalId: termId, command: cmd1, waitMs: 10_000 },
+    });
+    assert.ok(!run1.isError, `run1 error: ${JSON.stringify(run1)}`);
+    const run1Data = JSON.parse((run1.content as Array<{ text: string }>)[0].text) as {
+      ok: boolean;
+      completed: boolean;
+      exitCode: number | null;
+      output: string;
+      nextOffset: number;
+    };
+    assert.equal(run1Data.completed, true);
+    assert.equal(run1Data.exitCode, 0);
+    assert.match(run1Data.output, /step1:/);
+    assert.ok(run1Data.output.toLowerCase().includes(path.basename(realSubDir).toLowerCase()));
+    const offsetAfterRun1 = run1Data.nextOffset;
+
+    const cmd2 = `${nodeCmdPrefix} -e "console.log('env='+process.env.GE_V050_TOKEN); process.exit(7)"`;
+    const run2 = await client.callTool({
+      name: 'terminal_run',
+      arguments: { terminalId: termId, command: cmd2, waitMs: 10_000 },
+    });
+    assert.ok(!run2.isError);
+    const run2Data = JSON.parse((run2.content as Array<{ text: string }>)[0].text) as {
+      completed: boolean;
+      exitCode: number | null;
+      output: string;
+    };
+    assert.equal(run2Data.completed, true);
+    assert.equal(run2Data.exitCode, 7);
+    assert.match(run2Data.output, /env=alive_99/);
+
+    // 3. terminal_read_output with sinceOffset returns incremental output slice
+    const readRes = await client.callTool({
+      name: 'terminal_read_output',
+      arguments: { terminalId: termId, sinceOffset: offsetAfterRun1 },
+    });
+    assert.ok(!readRes.isError);
+    const readData = JSON.parse((readRes.content as Array<{ text: string }>)[0].text) as {
+      ok: boolean;
+      output: string;
+      nextOffset: number;
+    };
+    assert.equal(readData.ok, true);
+    assert.match(readData.output, /env=alive_99/);
+    assert.ok(readData.nextOffset >= offsetAfterRun1);
+
+    // 4. terminal_run without terminalId reuses existing terminal for realWsDir and supports interactive sendInput
+    const interactiveScript = path.join(realWsDir, 'prompt-reader.js');
+    fs.writeFileSync(
+      interactiveScript,
+      [
+        "const rl = require('node:readline').createInterface({ input: process.stdin });",
+        "console.log('PROMPT_READY');",
+        "rl.once('line', line => { console.log('GOT_REPLY:' + line.trim()); rl.close(); process.exit(0); });",
+      ].join('\n'),
+      'utf8',
+    );
+    const runPrompt = await client.callTool({
+      name: 'terminal_run',
+      arguments: {
+        command: `${nodeCmdPrefix} "${interactiveScript}"`,
+        waitMs: 10_000,
+        waitForPattern: 'PROMPT_READY',
+      },
+    });
+    assert.ok(!runPrompt.isError);
+    const runPromptData = JSON.parse((runPrompt.content as Array<{ text: string }>)[0].text) as {
+      terminalId: string;
+      matchedPattern?: boolean;
+      output: string;
+    };
+    assert.equal(runPromptData.terminalId, termId);
+    assert.match(runPromptData.output, /PROMPT_READY/);
+
+    const sendRes = await client.callTool({
+      name: 'terminal_send_input',
+      arguments: { terminalId: termId, text: 'hello-interactive', appendNewline: true, waitMs: 2500 },
+    });
+    assert.ok(!sendRes.isError, `sendInput failed: ${JSON.stringify(sendRes)}`);
+    const readAfterSend = await client.callTool({
+      name: 'terminal_read_output',
+      arguments: { terminalId: termId, waitMs: 3000, waitForPattern: 'GOT_REPLY:hello-interactive' },
+    });
+    assert.ok(!readAfterSend.isError);
+    const afterSendData = JSON.parse((readAfterSend.content as Array<{ text: string }>)[0].text) as {
+      output: string;
+    };
+    assert.match(afterSendData.output, /GOT_REPLY:hello-interactive/);
+
+    // 5. terminal_list + GET /health summary expose live managed terminal
+    const listRes = await client.callTool({ name: 'terminal_list', arguments: {} });
+    assert.ok(!listRes.isError);
+    const listData = JSON.parse((listRes.content as Array<{ text: string }>)[0].text) as {
+      managedCount: number;
+      terminals: Array<{ id: string; kind: string; status: string }>;
+    };
+    assert.equal(listData.managedCount, 1);
+    assert.ok(listData.terminals.some(t => t.id === termId && t.kind === 'managed' && t.status === 'running'));
+
+    const healthJson = (await (await fetch(`http://127.0.0.1:${st.port}/health`)).json()) as {
+      terminals: { managed: number; running: number; total: number; items: Array<{ id: string }> };
+    };
+    assert.equal(healthJson.terminals.managed, 1);
+    assert.equal(healthJson.terminals.running, 1);
+    assert.ok(healthJson.terminals.items.some(i => i.id === termId));
+
+    // 6. terminal_close terminates session cleanly
+    const closeRes = await client.callTool({
+      name: 'terminal_close',
+      arguments: { terminalId: termId },
+    });
+    assert.ok(!closeRes.isError);
+    const closeData = JSON.parse((closeRes.content as Array<{ text: string }>)[0].text) as {
+      ok: boolean;
+      closed: boolean;
+    };
+    assert.equal(closeData.ok, true);
+    assert.equal(closeData.closed, true);
+    assert.ok(outputChunks.length > 0);
+    assert.ok(exitedEvents.some(e => e.id === termId));
+  } finally {
+    if (client) await client.close().catch(() => undefined);
+    await hub.stop();
+    fs.rmSync(baseDir, { recursive: true, force: true });
+  }
+});
+
+test('v0.5.0 Terminal policies: terminalReadOnly allows list/read & blocks writes, enableTerminalControl=false blocks all, cwd jailed, secrets redacted', async () => {
+  const baseDir = makeTempDir('mcp-term-sec-v050-');
+  const wsDir = path.join(baseDir, 'ws');
+  const outsideDir = path.join(baseDir, 'outside');
+  fs.mkdirSync(wsDir, { recursive: true });
+  fs.mkdirSync(outsideDir, { recursive: true });
+  const realWsDir = fs.realpathSync(wsDir);
+  const realOutsideDir = fs.realpathSync(outsideDir);
+
+  let controlEnabled = true;
+  let readOnly = false;
+
+  const hub = new McpHubLeader({
+    port: 0,
+    registryPath: path.join(baseDir, 'empty-registry.json'),
+    getAutoScanRoots: () => [realWsDir],
+    isTerminalControlEnabled: () => controlEnabled,
+    isTerminalReadOnly: () => readOnly,
+    persistSecurityState: false,
+    retryIntervalMs: 100,
+  });
+
+  let client: Client | null = null;
+  try {
+    const st = await hub.start();
+    const transport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${st.port}/mcp`));
+    client = new Client({ name: 'v050-term-policy', version: '0.5.0' }, { capabilities: {} });
+    await client.connect(transport);
+
+    // 1. Path jail blocks cwd outside workspace on terminal_open and terminal_run
+    const outsideOpen = await client.callTool({
+      name: 'terminal_open',
+      arguments: { cwd: realOutsideDir },
+    });
+    assert.equal(outsideOpen.isError, true);
+    assert.match((outsideOpen.content as Array<{ text: string }>)[0].text, /Access denied/i);
+
+    const outsideRun = await client.callTool({
+      name: 'terminal_run',
+      arguments: { command: 'echo hi', cwd: realOutsideDir },
+    });
+    assert.equal(outsideRun.isError, true);
+    assert.match((outsideRun.content as Array<{ text: string }>)[0].text, /Access denied/i);
+
+    // 2. Open valid terminal & verify Layer 4 secret redaction on stdout
+    const openOk = await client.callTool({
+      name: 'terminal_open',
+      arguments: { cwd: realWsDir },
+    });
+    assert.ok(!openOk.isError);
+    const termId = (
+      JSON.parse((openOk.content as Array<{ text: string }>)[0].text) as {
+        terminal: { id: string };
+      }
+    ).terminal.id;
+
+    const nodeCmdPrefix =
+      process.platform === 'win32' ? `& "${process.execPath}"` : `"${process.execPath}"`;
+    const secretCmd = `${nodeCmdPrefix} -e "console.log('LEAK=' + 'ghp_' + '1234567890abcdefghij123456')"`;
+    const runSecret = await client.callTool({
+      name: 'terminal_run',
+      arguments: { terminalId: termId, command: secretCmd, waitMs: 8_000 },
+    });
+    assert.ok(!runSecret.isError);
+    const secretText = (runSecret.content as Array<{ text: string }>)[0].text;
+    assert.equal(secretText.includes('ghp_1234567890abcdefghij123456'), false);
+    assert.match(secretText, /\[REDACTED_SECRET\]/);
+
+    // 3. terminalReadOnly = true permits terminal_list & terminal_read_output, rejects open/run/send_input/close
+    readOnly = true;
+    const roList = await client.callTool({ name: 'terminal_list', arguments: {} });
+    assert.ok(!roList.isError);
+
+    const roRead = await client.callTool({
+      name: 'terminal_read_output',
+      arguments: { terminalId: termId },
+    });
+    assert.ok(!roRead.isError);
+    assert.equal((roRead.content as Array<{ text: string }>)[0].text.includes('ghp_1234567890abcdefghij123456'), false);
+
+    for (const [toolName, args] of [
+      ['terminal_open', { cwd: realWsDir }],
+      ['terminal_run', { terminalId: termId, command: 'echo blocked' }],
+      ['terminal_send_input', { terminalId: termId, text: 'hi' }],
+      ['terminal_close', { terminalId: termId }],
+    ] as const) {
+      const blockedRes = await client.callTool({
+        name: toolName,
+        arguments: args as Record<string, unknown>,
+      });
+      assert.equal(blockedRes.isError, true, `${toolName} should fail when terminalReadOnly=true`);
+      assert.match((blockedRes.content as Array<{ text: string }>)[0].text, /terminalReadOnly/i);
+    }
+
+    // 4. controlEnabled = false blocks all 6 terminal tools including read operations
+    readOnly = false;
+    controlEnabled = false;
+    const disabledList = await client.callTool({ name: 'terminal_list', arguments: {} });
+    assert.equal(disabledList.isError, true);
+    assert.match((disabledList.content as Array<{ text: string }>)[0].text, /enableTerminalControl/i);
+
+    const disabledRead = await client.callTool({
+      name: 'terminal_read_output',
+      arguments: { terminalId: termId },
+    });
+    assert.equal(disabledRead.isError, true);
+
+    controlEnabled = true;
+    await client.callTool({ name: 'terminal_close', arguments: { terminalId: termId } });
+  } finally {
+    if (client) await client.close().catch(() => undefined);
+    await hub.stop();
+    fs.rmSync(baseDir, { recursive: true, force: true });
+  }
+});
+
+test('v0.5.0 VS Code User Terminal Bridge integration (vsc-term-1 routing over /terminals*)', async () => {
+  const baseDir = makeTempDir('mcp-vsc-term-v050-');
+  const wsDir = path.join(baseDir, 'ws');
+  const regDir = path.join(baseDir, 'reg');
+  fs.mkdirSync(wsDir, { recursive: true });
+  fs.mkdirSync(regDir, { recursive: true });
+  const realWsDir = fs.realpathSync(wsDir);
+
+  const token = 'bridge-vsc-term-secret-token-123456';
+  const instanceId = 'vscode-term-win-1';
+  const calls: Array<{ method: string; url: string; body: Record<string, unknown> | null }> = [];
+
+  const mockBridge = http.createServer((req, res) => {
+    if (req.headers.authorization !== `Bearer ${token}`) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Unauthorized' }));
+      return;
+    }
+    const url = new URL(req.url || '/', 'http://127.0.0.1');
+    const chunks: Buffer[] = [];
+    req.on('data', c => chunks.push(c as Buffer));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : null;
+      calls.push({ method: req.method || 'GET', url: url.pathname, body });
+
+      if (req.method === 'GET' && url.pathname === '/health') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, folders: [{ name: 'ws', path: realWsDir }] }));
+        return;
+      }
+      if (req.method === 'GET' && url.pathname === '/terminals') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            terminals: [
+              {
+                id: 'vsc-term-1',
+                kind: 'vscode',
+                name: 'pwsh',
+                shell: 'powershell',
+                cwd: realWsDir,
+                pid: 4242,
+                status: 'running',
+                exitCode: null,
+                active: true,
+                hasShellIntegration: true,
+                lastCommand: 'npm run dev',
+                bufferedBytes: 128,
+                nextOffset: 128,
+                createdAt: Date.now() - 1000,
+                lastActivityAt: Date.now(),
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/terminals/run') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            terminalId: body?.terminalId,
+            kind: 'vscode',
+            command: body?.command,
+            completed: true,
+            exitCode: 0,
+            output: 'All tests passed via shell integration\n',
+            nextOffset: 170,
+            truncated: false,
+            durationMs: 42,
+          }),
+        );
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/terminals/send') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, terminalId: body?.terminalId, sent: body?.signal ?? body?.text }));
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/terminals/read') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            terminalId: body?.terminalId,
+            kind: 'vscode',
+            status: 'running',
+            exitCode: null,
+            output: 'buffered vsc output\n',
+            startOffset: Number(body?.sinceOffset ?? 0),
+            nextOffset: 190,
+            truncated: false,
+          }),
+        );
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/terminals/close') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, terminalId: body?.terminalId, closed: true }));
+        return;
+      }
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Not found' }));
+    });
+  });
+
+  await new Promise<void>(resolve => mockBridge.listen(0, '127.0.0.1', resolve));
+  const bridgeAddr = mockBridge.address() as { port: number };
+  const registryPath = path.join(regDir, 'registry.json');
+  fs.writeFileSync(
+    registryPath,
+    JSON.stringify({
+      version: 1,
+      instances: {
+        [instanceId]: {
+          id: instanceId,
+          pid: process.pid,
+          port: bridgeAddr.port,
+          token,
+          folders: [{ name: 'ws', path: realWsDir }],
+          activeFile: null,
+          focused: true,
+          updatedAt: Date.now(),
+        },
+      },
+    }),
+    'utf8',
+  );
+
+  const hub = new McpHubLeader({
+    port: 0,
+    registryPath,
+    getAutoScanRoots: () => [realWsDir],
+    persistSecurityState: false,
+    retryIntervalMs: 100,
+  });
+
+  let client: Client | null = null;
+  try {
+    const st = await hub.start();
+    const transport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${st.port}/mcp`));
+    client = new Client({ name: 'vsc-term-test', version: '0.5.0' }, { capabilities: {} });
+    await client.connect(transport);
+
+    const listRes = await client.callTool({ name: 'terminal_list', arguments: {} });
+    assert.ok(!listRes.isError);
+    const listData = JSON.parse((listRes.content as Array<{ text: string }>)[0].text) as {
+      vscodeCount: number;
+      terminals: Array<{ id: string; workspaceId?: string; hasShellIntegration?: boolean }>;
+    };
+    assert.equal(listData.vscodeCount, 1);
+    const vscTerm = listData.terminals.find(t => t.id === 'vsc-term-1');
+    assert.ok(vscTerm);
+    assert.equal(vscTerm.workspaceId, instanceId);
+    assert.equal(vscTerm.hasShellIntegration, true);
+
+    const runRes = await client.callTool({
+      name: 'terminal_run',
+      arguments: { terminalId: 'vsc-term-1', command: 'npm test' },
+    });
+    assert.ok(!runRes.isError);
+    const runData = JSON.parse((runRes.content as Array<{ text: string }>)[0].text) as {
+      ok: boolean;
+      output: string;
+      workspaceId: string;
+    };
+    assert.equal(runData.ok, true);
+    assert.equal(runData.workspaceId, instanceId);
+    assert.match(runData.output, /All tests passed/);
+
+    const sendRes = await client.callTool({
+      name: 'terminal_send_input',
+      arguments: { terminalId: 'vsc-term-1', signal: 'ctrl+c' },
+    });
+    assert.ok(!sendRes.isError);
+
+    const readRes = await client.callTool({
+      name: 'terminal_read_output',
+      arguments: { terminalId: 'vsc-term-1', sinceOffset: 0 },
+    });
+    assert.ok(!readRes.isError);
+    assert.match((readRes.content as Array<{ text: string }>)[0].text, /buffered vsc output/);
+
+    const closeRes = await client.callTool({
+      name: 'terminal_close',
+      arguments: { terminalId: 'vsc-term-1' },
+    });
+    assert.ok(!closeRes.isError);
+
+    assert.ok(calls.some(c => c.url === '/terminals/run' && c.body?.command === 'npm test'));
+    assert.ok(calls.some(c => c.url === '/terminals/send' && c.body?.signal === 'ctrl+c'));
+    assert.ok(calls.some(c => c.url === '/terminals/read' && c.body?.sinceOffset === 0));
+    assert.ok(calls.some(c => c.url === '/terminals/close' && c.body?.terminalId === 'vsc-term-1'));
+  } finally {
+    if (client) await client.close().catch(() => undefined);
+    await hub.stop();
+    await new Promise<void>(resolve => mockBridge.close(() => resolve()));
+    fs.rmSync(baseDir, { recursive: true, force: true });
+  }
+});
+
+test('v0.5.0 updatePort restart lifecycle recreates TerminalSessionManager cleanly', async () => {
+  const baseDir = makeTempDir('mcp-term-restart-v050-');
+  const wsDir = path.join(baseDir, 'ws');
+  fs.mkdirSync(wsDir, { recursive: true });
+  const realWsDir = fs.realpathSync(wsDir);
+
+  const hub = new McpHubLeader({
+    port: 0,
+    registryPath: path.join(baseDir, 'empty-registry.json'),
+    getAutoScanRoots: () => [realWsDir],
+    persistSecurityState: false,
+    retryIntervalMs: 100,
+  });
+
+  try {
+    await hub.start();
+    const s2 = await hub.updatePort(0);
+    assert.equal(s2.role, 'leader');
+
+    const runRes = await fetch(`http://127.0.0.1:${s2.port}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: {
+          name: 'terminal_run',
+          arguments: { command: 'echo v050-restarted', cwd: realWsDir, waitMs: 8_000 },
+        },
+      }),
+    });
+    assert.equal(runRes.status, 200);
+    const body = (await runRes.json()) as {
+      result?: { isError?: boolean; content: Array<{ text: string }> };
+    };
+    assert.ok(!body.result?.isError, `Expected terminal_run after updatePort to succeed: ${JSON.stringify(body)}`);
+    assert.match(body.result!.content[0].text, /v050-restarted/);
+  } finally {
+    await hub.stop();
+    fs.rmSync(baseDir, { recursive: true, force: true });
+  }
+});
+
+test('v0.6.0 daemon hostMode, shared config.json hot-reload, project_diagnostics & vscode_get_diagnostics CLI fallback, and editor_open_file over POST /mcp', async () => {
+  const extRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const realTscJs = path.join(extRoot, 'node_modules', 'typescript', 'bin', 'tsc');
+  assert.ok(fs.existsSync(realTscJs), 'extension node_modules/typescript/bin/tsc must exist');
+
+  const baseDir = makeTempDir('mcp-v060-e2e-');
+  const wsDir = path.join(baseDir, 'ts-project');
+  const outsideFile = path.join(baseDir, 'secret-outside.txt');
+  const configPath = path.join(baseDir, 'config.json');
+  fs.mkdirSync(wsDir, { recursive: true });
+  fs.writeFileSync(outsideFile, 'do-not-read', 'utf8');
+  const realWsDir = fs.realpathSync(wsDir);
+
+  fs.mkdirSync(path.join(realWsDir, 'node_modules', 'typescript', 'bin'), { recursive: true });
+  fs.writeFileSync(
+    path.join(realWsDir, 'node_modules', 'typescript', 'bin', 'tsc'),
+    `require(${JSON.stringify(realTscJs)});\n`,
+    'utf8',
+  );
+  fs.writeFileSync(
+    path.join(realWsDir, 'tsconfig.json'),
+    JSON.stringify({
+      compilerOptions: { strict: true, noEmit: true, target: 'ES2022', module: 'NodeNext', moduleResolution: 'NodeNext' },
+      include: ['*.ts'],
+      exclude: ['node_modules'],
+    }),
+    'utf8',
+  );
+  fs.writeFileSync(path.join(realWsDir, 'broken.ts'), 'export const badCount: number = "wrong";\n', 'utf8');
+  fs.writeFileSync(path.join(realWsDir, 'note.txt'), 'v0.6.0 hot-reloaded workspace\n', 'utf8');
+
+  // Start config.json with zero workspaces and explicit editor='none'
+  await writeHubSharedConfig(
+    {
+      workspaces: [],
+      autoScanRoots: [],
+      editor: 'nvim',
+      nvimSocket: path.join(baseDir, 'missing-nvim.sock'),
+      enableTmuxObserver: false,
+    },
+    configPath,
+  );
+
+  const hub = new McpHubLeader({
+    port: 0,
+    registryPath: path.join(baseDir, 'empty-registry.json'),
+    getAutoScanRoots: () => [],
+    hostMode: 'daemon',
+    getSharedConfigPath: () => configPath,
+    persistSecurityState: false,
+    retryIntervalMs: 100,
+  });
+
+  const callMcpTool = async (port: number, name: string, args: Record<string, unknown>) => {
+    const res = await fetch(`http://127.0.0.1:${port}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: Math.floor(Math.random() * 10000),
+        method: 'tools/call',
+        params: { name, arguments: args },
+      }),
+    });
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as {
+      result?: { isError?: boolean; content: Array<{ text: string }> };
+    };
+    assert.ok(body.result, `Expected JSON-RPC result for ${name}: ${JSON.stringify(body)}`);
+    return body.result!;
+  };
+
+  try {
+    const status = await hub.start();
+    assert.equal(status.role, 'leader');
+    assert.equal(status.version, '0.6.0');
+    assert.equal(status.hostMode, 'daemon');
+    assert.equal(status.platform, process.platform);
+    assert.equal(status.arch, process.arch);
+
+    // 1. GET /health & GET /v1/bridge/info expose v0.6.0 daemon metadata
+    const health = (await (await fetch(`http://127.0.0.1:${status.port}/health`)).json()) as Record<string, unknown>;
+    assert.equal(health.version, '0.6.0');
+    assert.equal(health.builtInTools, 33);
+    assert.equal(health.platform, process.platform);
+    assert.equal(health.arch, process.arch);
+    assert.equal(health.hostMode, 'daemon');
+    assert.equal(health.activeEditor, 'nvim');
+
+    const info = (await (await fetch(`http://127.0.0.1:${status.port}/v1/bridge/info`)).json()) as Record<string, unknown>;
+    assert.equal(info.version, '0.6.0');
+    assert.equal(info.builtInTools, 33);
+    assert.equal(info.toolCount, 33);
+    assert.equal(info.platform, process.platform);
+    assert.equal(info.arch, process.arch);
+    assert.equal(info.hostMode, 'daemon');
+    assert.equal(info.activeEditor, 'nvim');
+
+    // 2. Before config.json workspace add, repo_read_file is denied (empty roots)
+    const beforeAdd = await callMcpTool(status.port, 'repo_read_file', { path: 'note.txt' });
+    assert.equal(beforeAdd.isError, true);
+
+    // 3. Hot-reload workspace via addWorkspaceRoot (mtimeMs check, zero Hub restart!)
+    await addWorkspaceRoot(realWsDir, configPath);
+    const readAfter = await callMcpTool(status.port, 'repo_read_file', { path: 'note.txt' });
+    assert.ok(!readAfter.isError, `Expected hot-reloaded workspace read to work: ${readAfter.content[0].text}`);
+    assert.match(readAfter.content[0].text, /v0\.6\.0 hot-reloaded workspace/);
+
+    // 4. project_diagnostics falls through dead nvimSocket to live tsc CLI diagnostics without VS Code!
+    const diagRes = await callMcpTool(status.port, 'project_diagnostics', { path: 'broken.ts', tool: 'auto' });
+    assert.ok(!diagRes.isError, `Expected project_diagnostics CLI fallback to succeed: ${diagRes.content[0].text}`);
+    const diagJson = JSON.parse(diagRes.content[0].text) as {
+      ok: boolean;
+      source: string;
+      runner: string;
+      totalCount: number;
+      diagnostics: Array<{ file: string; code?: string; severity: string }>;
+    };
+    assert.equal(diagJson.ok, true);
+    assert.equal(diagJson.source, 'cli');
+    assert.equal(diagJson.runner, 'tsc');
+    assert.ok(diagJson.totalCount >= 1);
+    assert.ok(diagJson.diagnostics.some(d => d.code === 'TS2322'), `Expected TS2322 in ${diagRes.content[0].text}`);
+
+    // 5. vscode_get_diagnostics also falls back gracefully to CLI diagnostics when VS Code is absent
+    const vscDiagRes = await callMcpTool(status.port, 'vscode_get_diagnostics', {
+      path: 'broken.ts',
+      severity: 'error',
+    });
+    assert.ok(!vscDiagRes.isError, `Expected vscode_get_diagnostics fallback: ${vscDiagRes.content[0].text}`);
+    const vscDiagJson = JSON.parse(vscDiagRes.content[0].text) as {
+      fallback: boolean;
+      source: string;
+      runner: string;
+      total: number;
+      items: Array<{ code?: string }>;
+    };
+    assert.equal(vscDiagJson.fallback, true);
+    assert.equal(vscDiagJson.source, 'cli');
+    assert.equal(vscDiagJson.runner, 'tsc');
+    assert.ok(vscDiagJson.total >= 1);
+    assert.ok(vscDiagJson.items.some(d => d.code === 'TS2322'));
+
+    // 6. project_diagnostics & editor_open_file reject path traversal
+    const diagEscape = await callMcpTool(status.port, 'project_diagnostics', { path: '../secret-outside.txt' });
+    assert.equal(diagEscape.isError, true);
+
+    const openEscape = await callMcpTool(status.port, 'editor_open_file', {
+      path: '../secret-outside.txt',
+      editor: 'none',
+    });
+    assert.equal(openEscape.isError, true);
+
+    // 7. editor_open_file with editor='none' + vscode_open_file fallback when shared config sets editor='none'
+    const openNone = await callMcpTool(status.port, 'editor_open_file', {
+      path: 'broken.ts',
+      line: 1,
+      editor: 'none',
+    });
+    assert.ok(!openNone.isError, openNone.content[0].text);
+    const openNoneJson = JSON.parse(openNone.content[0].text) as {
+      ok: boolean;
+      editor: string;
+      opened: boolean;
+      path: string;
+      line?: number;
+    };
+    assert.equal(openNoneJson.ok, true);
+    assert.equal(openNoneJson.editor, 'none');
+    assert.equal(openNoneJson.opened, false);
+    assert.equal(openNoneJson.line, 1);
+
+    await writeHubSharedConfig({ editor: 'none' }, configPath);
+    // Sync config into workspace/health cache and verify vscode_open_file uses editor='none' fallback cleanly
+    const vscOpenFallback = await callMcpTool(status.port, 'vscode_open_file', { path: 'broken.ts', line: 1 });
+    assert.ok(!vscOpenFallback.isError, vscOpenFallback.content[0].text);
+    const vscOpenJson = JSON.parse(vscOpenFallback.content[0].text) as {
+      fallback: boolean;
+      ok: boolean;
+      editor: string;
+      opened: boolean;
+    };
+    assert.equal(vscOpenJson.fallback, true);
+    assert.equal(vscOpenJson.ok, true);
+    assert.equal(vscOpenJson.editor, 'none');
+    assert.equal(vscOpenJson.opened, false);
+
+    // 8. terminal_list & tmux-%0 ID validation checks
+    const termList = await callMcpTool(status.port, 'terminal_list', {});
+    assert.ok(!termList.isError);
+    const termListJson = JSON.parse(termList.content[0].text) as {
+      ok: boolean;
+      tmuxCount: number;
+      terminals: unknown[];
+    };
+    assert.equal(termListJson.ok, true);
+    assert.equal(termListJson.tmuxCount, 0);
+
+    const tmuxCloseRes = await callMcpTool(status.port, 'terminal_close', { terminalId: 'tmux-%0' });
+    assert.equal(tmuxCloseRes.isError, true);
+    assert.match(tmuxCloseRes.content[0].text, /Cannot close external tmux pane/);
   } finally {
     await hub.stop();
     fs.rmSync(baseDir, { recursive: true, force: true });

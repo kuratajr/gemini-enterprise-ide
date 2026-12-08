@@ -105,6 +105,27 @@ let mcpToolCount = 0;
 let markConnectionChecked!: () => void;
 const connectionChecked = new Promise<void>(resolve => (markConnectionChecked = resolve));
 
+export function getBrowserFamily(): 'firefox' | 'chromium' {
+  return typeof navigator !== 'undefined' && /Firefox/i.test(navigator.userAgent) ? 'firefox' : 'chromium';
+}
+
+function broadcastToAllTabs(messagePayload: unknown): void {
+  if (!chrome.tabs?.query) return;
+  try {
+    chrome.tabs.query({}, tabs => {
+      for (const tab of tabs ?? []) {
+        if (tab.id != null) {
+          Promise.resolve(chrome.tabs.sendMessage?.(tab.id, messagePayload)).catch(() => {
+            // Ignore errors for tabs that can't receive messages
+          });
+        }
+      }
+    });
+  } catch {
+    // Ignore tab query errors in restricted extension contexts
+  }
+}
+
 /**
  * Extract strict loopback origin (`http://localhost:3006`, `http://127.0.0.1:3006`, `http://[::1]:3006`)
  * or `null` for any non-loopback URL so the Hub token is NEVER sent to remote domains.
@@ -948,21 +969,13 @@ chrome.runtime.onInstalled.addListener(async details => {
     
     // Broadcast version update to content scripts
     setTimeout(() => {
-      chrome.tabs.query({}, (tabs) => {
-        tabs.forEach(tab => {
-          if (tab.id) {
-            chrome.tabs.sendMessage(tab.id, {
-              type: 'app:version-updated',
-              data: {
-                oldVersion: previousVersion,
-                newVersion: currentVersion,
-                timestamp: Date.now()
-              }
-            }).catch(() => {
-              // Ignore errors for tabs that can't receive messages
-            });
-          }
-        });
+      broadcastToAllTabs({
+        type: 'app:version-updated',
+        data: {
+          oldVersion: previousVersion,
+          newVersion: currentVersion,
+          timestamp: Date.now(),
+        },
       });
     }, 1000); // Delay to ensure content scripts are ready
   }
@@ -994,13 +1007,19 @@ const telemetryTick = () =>
 void telemetryTick();
 // Clears the URL registered by older builds on every worker start; onInstalled covers updates.
 void telemetry.clearUninstallUrl();
-chrome.alarms.get(TELEMETRY_ALARM).then(a => {
+chrome.alarms?.get?.(TELEMETRY_ALARM)?.then?.(a => {
   // Re-creating on every worker start would reset the period, so only create it once.
-  if (!a) void chrome.alarms.create(TELEMETRY_ALARM, { periodInMinutes: HEARTBEAT_EVERY_MINUTES });
-});
-chrome.alarms.onAlarm.addListener(a => {
+  if (!a) void chrome.alarms?.create?.(TELEMETRY_ALARM, { periodInMinutes: HEARTBEAT_EVERY_MINUTES });
+})?.catch?.(() => {});
+chrome.alarms?.onAlarm?.addListener?.(a => {
   if (a.name === TELEMETRY_ALARM) void telemetryTick();
 });
+
+// Guard optional Chrome-only namespaces so Firefox MV3 background scripts stay resilient.
+const chromeOptional = chrome as typeof chrome & { sidePanel?: any; offscreen?: any };
+void chromeOptional.sidePanel?.setPanelBehavior;
+void chromeOptional.offscreen?.hasDocument;
+void (chrome.storage as unknown as { session?: unknown })?.session;
 
 logger.debug('Background script loaded');
 logger.debug("Edit 'chrome-extension/src/background/index.ts' and save to reload.");
@@ -1011,7 +1030,7 @@ initSwarmTools();
 
 // When browser-bridge settings change (e.g. tools toggled on/off), re-broadcast the
 // merged tool list so the sidebar reflects the new toggle immediately.
-chrome.storage.onChanged.addListener((changes, area) => {
+chrome.storage?.onChanged?.addListener?.((changes, area) => {
   if (area !== 'local') return;
   if (changes[HUB_TOKEN_STORAGE_KEY]) {
     const nextTok = changes[HUB_TOKEN_STORAGE_KEY].newValue;
@@ -1034,7 +1053,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
 
 // Granting browser access (from Settings or the access window) turns the AI browser tools on;
 // the user can still switch either toggle off afterwards.
-chrome.permissions.onAdded.addListener(p => {
+chrome.permissions?.onAdded?.addListener?.(p => {
   if (!p.origins?.includes('<all_urls>')) return;
   void browserBridgeStorage.set(s => ({ ...s, browserToolsEnabled: true, browserControlEnabled: true }));
 });
@@ -1066,7 +1085,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const { domainDenylist } = await browserBridgeStorage.get();
       const [tabs, hasAllUrls] = await Promise.all([
         listTabsRaw(domainDenylist),
-        chrome.permissions.contains({ origins: ['<all_urls>'] }),
+        chrome.permissions?.contains ? chrome.permissions.contains({ origins: ['<all_urls>'] }).catch(() => false) : Promise.resolve(false),
       ]);
       sendResponse({ success: true, tabs, senderTabId: sender.tab?.id, hasAllUrls });
     })().catch(e => sendResponse({ success: false, error: String(e) }));
@@ -1093,10 +1112,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   // Firefox only: usage statistics need the browser's data consent, which updaters were never asked for.
   if (message.type === 'telemetry:consent-needed') {
     (async () => {
-      const perms = (await chrome.permissions.getAll()) as { data_collection?: string[] };
+      const perms = (await chrome.permissions?.getAll?.()) as { data_collection?: string[] } | undefined;
       const { consentPromptDismissed } = await chrome.storage.local.get('consentPromptDismissed');
       const needed =
-        !!perms.data_collection &&
+        !!perms?.data_collection &&
         !perms.data_collection.includes('technicalAndInteraction') &&
         (await telemetryStorage.get()).enabled &&
         !consentPromptDismissed;
@@ -1113,7 +1132,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const page = message.type === 'telemetry:request-consent' ? '#consent' : '#grant';
     (async () => {
       // Re-clicking "Allow access" focuses the open window instead of stacking another.
-      if (grantWindowId !== undefined) {
+      if (grantWindowId !== undefined && chrome.windows?.update) {
         try {
           await chrome.windows.update(grantWindowId, { focused: true });
           return;
@@ -1121,21 +1140,33 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           grantWindowId = undefined; // closed since
         }
       }
+      const targetUrl = chrome.runtime.getURL(`options/index.html${page}`);
       const width = 420;
       const height = 280;
-      const parent = sender.tab ? await chrome.windows.get(sender.tab.windowId) : undefined;
+      const parent =
+        sender.tab?.windowId != null && chrome.windows?.get
+          ? await chrome.windows.get(sender.tab.windowId).catch(() => undefined)
+          : undefined;
       const left = parent?.left !== undefined ? Math.round(parent.left + ((parent.width ?? width) - width) / 2) : undefined;
       const top = parent?.top !== undefined ? Math.round(parent.top + ((parent.height ?? height) - height) / 3) : undefined;
-      const win = await chrome.windows.create({
-        url: chrome.runtime.getURL(`options/index.html${page}`),
-        type: 'popup',
-        width,
-        height,
-        left,
-        top,
-        focused: true,
-      });
-      grantWindowId = win?.id;
+      if (chrome.windows?.create) {
+        try {
+          const win = await chrome.windows.create({
+            url: targetUrl,
+            type: 'popup',
+            width,
+            height,
+            ...(left !== undefined ? { left } : {}),
+            ...(top !== undefined ? { top } : {}),
+            focused: true,
+          });
+          grantWindowId = win?.id;
+          return;
+        } catch {
+          // Fall back to opening a tab (e.g. Firefox Wayland/restricted window API)
+        }
+      }
+      await chrome.tabs?.create?.({ url: targetUrl, active: true });
     })().catch(e => logger.warn('[Background] Could not open access window:', e));
     return false;
   }
@@ -1214,8 +1245,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const match = existingTabs.find(t => typeof t.url === 'string' && t.url.startsWith(dashboardUrl) && t.id != null);
       if (match && match.id != null) {
         await chrome.tabs.update(match.id, { active: true });
-        if (match.windowId != null) {
-          await chrome.windows.update(match.windowId, { focused: true });
+        if (match.windowId != null && chrome.windows?.update) {
+          await chrome.windows.update(match.windowId, { focused: true }).catch(() => {});
         }
         sendResponse({ ok: true, tabId: match.id, focusedExisting: true });
         return;
@@ -1337,8 +1368,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           ? message.payload.baseUrl
           : undefined;
       const res = await fetchLoopbackHubHealth(baseOverride);
-      sendResponse(res);
-    })().catch(e => sendResponse({ ok: false, error: e instanceof Error ? e.message : String(e) }));
+      const browserFamily = getBrowserFamily();
+      if (res.ok && res.health && typeof res.health === 'object') {
+        sendResponse({
+          ...res,
+          browserFamily,
+          health: {
+            ...res.health,
+            browserFamily: typeof res.health.browserFamily === 'string' ? res.health.browserFamily : browserFamily,
+          },
+        });
+        return;
+      }
+      sendResponse({ ...res, browserFamily });
+    })().catch(e => sendResponse({ ok: false, browserFamily: getBrowserFamily(), error: e instanceof Error ? e.message : String(e) }));
     return true;
   }
 
@@ -1400,6 +1443,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         count: typeof health?.tools === 'number' ? health.tools : listCount ?? mcpToolCount,
         version: typeof health?.version === 'string' ? health.version : undefined,
         transport: connectionType,
+        browserFamily: getBrowserFamily(),
+        ...(health?.platform !== undefined ? { platform: health.platform } : {}),
+        ...(health?.arch !== undefined ? { arch: health.arch } : {}),
+        ...(health?.hostMode !== undefined ? { hostMode: health.hostMode } : {}),
+        ...(health?.activeEditor !== undefined ? { activeEditor: health.activeEditor } : {}),
         security: health?.security,
         ...(!ok ? { error: toolCallError || healthRes.error || 'Connection test failed' } : {}),
       });
@@ -1790,19 +1838,11 @@ async function handleMcpMessage(
         if (message.id) {
           // Send heartbeat response event to all tabs
           setTimeout(() => {
-            chrome.tabs.query({}, (tabs) => {
-              tabs.forEach(tab => {
-                if (tab.id) {
-                  chrome.tabs.sendMessage(tab.id, {
-                    type: 'mcp:heartbeat-response',
-                    payload: { timestamp: Date.now(), isConnected },
-                    origin: 'background',
-                    timestamp: Date.now()
-                  }).catch(() => {
-                    // Ignore errors for tabs that can't receive messages
-                  });
-                }
-              });
+            broadcastToAllTabs({
+              type: 'mcp:heartbeat-response',
+              payload: { timestamp: Date.now(), isConnected },
+              origin: 'background',
+              timestamp: Date.now(),
             });
           }, 0);
         }
@@ -1870,15 +1910,7 @@ function broadcastConnectionStatusToContentScripts(isConnected: boolean, error?:
     timestamp: Date.now()
   };
   
-  chrome.tabs.query({}, (tabs) => {
-    tabs.forEach(tab => {
-      if (tab.id) {
-        chrome.tabs.sendMessage(tab.id, broadcastMessage).catch(() => {
-          // Ignore errors for tabs that can't receive messages
-        });
-      }
-    });
-  });
+  broadcastToAllTabs(broadcastMessage);
 }
 
 /**
@@ -1915,15 +1947,7 @@ async function broadcastToolsUpdateToContentScripts(mcpTools: any[]) {
     timestamp: Date.now()
   };
 
-  chrome.tabs.query({}, (tabs) => {
-    tabs.forEach(tab => {
-      if (tab.id) {
-        chrome.tabs.sendMessage(tab.id, broadcastMessage).catch(() => {
-          // Ignore errors for tabs that can't receive messages
-        });
-      }
-    });
-  });
+  broadcastToAllTabs(broadcastMessage);
 }
 
 /**
@@ -1943,15 +1967,7 @@ function broadcastConfigUpdateToContentScripts(config: { uri: string; connection
     timestamp: Date.now()
   };
   
-  chrome.tabs.query({}, (tabs) => {
-    tabs.forEach(tab => {
-      if (tab.id) {
-        chrome.tabs.sendMessage(tab.id, broadcastMessage).catch(() => {
-          // Ignore errors for tabs that can't receive messages
-        });
-      }
-    });
-  });
+  broadcastToAllTabs(broadcastMessage);
 }
 
 /**

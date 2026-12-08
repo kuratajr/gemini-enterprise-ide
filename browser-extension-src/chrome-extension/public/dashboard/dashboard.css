@@ -1170,6 +1170,97 @@ body {
   margin: 0;
 }
 
+/* v0.6.0 Runtime Host / OS / Editor / Browser Pills */
+.hub-env-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.hub-env-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--bg-well);
+  border: 1px solid var(--border-hairline);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.hub-env-key {
+  color: var(--text-muted);
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.hub-env-val {
+  color: var(--text-primary);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+/* v0.5.0 Live Terminals Card */
+.terminals-kpi-grid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.term-kind-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  border: 1px solid var(--border-hairline);
+}
+
+.term-kind-vscode {
+  color: #bae6fd;
+  background: var(--accent-sky-soft);
+  border-color: var(--accent-sky-border);
+}
+
+.term-kind-managed {
+  color: #f3deb8;
+  background: var(--accent-gold-soft);
+  border-color: var(--accent-gold-border);
+}
+
+.term-kind-tmux {
+  color: #ddd6fe;
+  background: rgba(167, 139, 250, 0.14);
+  border-color: rgba(167, 139, 250, 0.36);
+}
+
+.term-name-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 140px;
+}
+
+.term-name-main {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.term-shell-sub {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.term-cmd-cell {
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .server-card {
   padding: 14px 16px;
   border-radius: 12px;

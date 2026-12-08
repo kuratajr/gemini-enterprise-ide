@@ -35,7 +35,7 @@
             <div class="brand-row">
               <h1 class="brand-title">Supper Assistant GE</h1>
               <span class="brand-tag">Powertools Dashboard</span>
-              <span id="ext-version-badge" class="version-pill">v0.4.0</span>
+              <span id="ext-version-badge" class="version-pill">v0.6.0</span>
             </div>
             <p class="brand-subtitle">Giám sát hiệu năng tách riêng theo tài khoản, nhật ký Tool, VS Code MCP Hub &amp; Multi-Tab Swarm</p>
           </div>
@@ -299,6 +299,24 @@
                   <strong id="hub-security-auth" class="hub-stat-value">--</strong>
                 </div>
               </div>
+              <div class="hub-env-pills" aria-label="Thông tin môi trường Hub">
+                <span class="hub-env-pill">
+                  <span class="hub-env-key">Host Mode</span>
+                  <strong id="hub-env-host" class="hub-env-val">--</strong>
+                </span>
+                <span class="hub-env-pill">
+                  <span class="hub-env-key">OS / Arch</span>
+                  <strong id="hub-env-os" class="hub-env-val">--</strong>
+                </span>
+                <span class="hub-env-pill">
+                  <span class="hub-env-key">Active Editor</span>
+                  <strong id="hub-env-editor" class="hub-env-val">--</strong>
+                </span>
+                <span class="hub-env-pill">
+                  <span class="hub-env-key">Browser</span>
+                  <strong id="hub-env-browser" class="hub-env-val">--</strong>
+                </span>
+              </div>
               <div class="security-counter-grid">
                 <div class="counter-tile counter-rose">
                   <span class="counter-label">CSRF chặn</span>
@@ -356,6 +374,50 @@
               </div>
             </article>
           </div>
+
+          <article class="glass-panel section-card" aria-labelledby="terminals-heading">
+            <div class="section-header">
+              <div>
+                <h2 id="terminals-heading" class="section-title">Live Terminals (VS Code, Managed &amp; tmux)</h2>
+                <p class="section-subtitle">Theo dõi phiên terminal tương tác từ VS Code Shell Integration, Hub Managed Terminals &amp; tmux</p>
+              </div>
+              <span id="terminals-status-pill" class="status-pill status-neutral">
+                <span class="status-dot" aria-hidden="true"></span>
+                <span id="terminals-status-text">Đang kiểm tra…</span>
+              </span>
+            </div>
+
+            <div class="security-meta-grid terminals-kpi-grid">
+              <div class="hub-stat-tile">
+                <span class="hub-stat-label">Đang mở</span>
+                <strong id="terminals-total" class="hub-stat-value">--</strong>
+              </div>
+              <div class="hub-stat-tile">
+                <span class="hub-stat-label">Đang chạy</span>
+                <strong id="terminals-running" class="hub-stat-value">--</strong>
+              </div>
+              <div class="hub-stat-tile">
+                <span class="hub-stat-label">Managed</span>
+                <strong id="terminals-managed" class="hub-stat-value">--</strong>
+              </div>
+            </div>
+
+            <div class="table-scroll">
+              <table class="data-table terminals-table">
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>Loại</th>
+                    <th>Tên / Shell</th>
+                    <th>Trạng thái</th>
+                    <th>Lệnh gần nhất</th>
+                    <th>Buffer KB</th>
+                  </tr>
+                </thead>
+                <tbody id="terminals-tbody"></tbody>
+              </table>
+            </div>
+          </article>
 
           <article class="glass-panel section-card">
             <div class="section-header">

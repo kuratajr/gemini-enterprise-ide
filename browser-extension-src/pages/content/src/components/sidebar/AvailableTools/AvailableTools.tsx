@@ -29,6 +29,9 @@ export const READ_ONLY_TOOL_FALLBACK: ReadonlySet<string> = new Set([
   'job_wait',
   'job_status',
   'job_list',
+  'terminal_list',
+  'terminal_read_output',
+  'project_diagnostics',
   'swarm_status',
   'swarm_read_board',
   'browser_list_tabs',
@@ -38,7 +41,11 @@ export const READ_ONLY_TOOL_FALLBACK: ReadonlySet<string> = new Set([
   'list_tools',
   'search_tools',
   'get_tool_details',
+  'tool_lookup',
+  'get_tool_schema',
 ]);
+
+export const STATIC_READ_ONLY_TOOLS = READ_ONLY_TOOL_FALLBACK;
 
 interface ToolSafetyHints {
   name: string;
@@ -48,13 +55,13 @@ interface ToolSafetyHints {
 
 /** True when the tool is declared (or known) to be read-only; everything else counts as WRITE. */
 export function isToolReadOnly(tool: ToolSafetyHints): boolean {
+  const cleanName = typeof tool.name === 'string' ? tool.name.trim() : '';
+  if (!cleanName) return false;
   const hint = tool.annotations?.readOnlyHint;
   if (typeof hint === 'boolean') return hint;
   if (typeof tool.readOnly === 'boolean') return tool.readOnly;
-  if (META_TOOLS.has(tool.name)) return true;
-  if (READ_ONLY_TOOL_FALLBACK.has(tool.name)) return true;
-  const dotIdx = tool.name.lastIndexOf('.');
-  return dotIdx > 0 && READ_ONLY_TOOL_FALLBACK.has(tool.name.slice(dotIdx + 1));
+  if (META_TOOLS.has(cleanName)) return true;
+  return READ_ONLY_TOOL_FALLBACK.has(cleanName);
 }
 
 interface ExtendedTool extends Tool {

@@ -30,9 +30,15 @@ const convertToFirefoxCompatibleManifest = (manifest: Manifest) => {
   manifestCopy.content_security_policy = {
     extension_pages: "script-src 'self'; object-src 'self'",
   };
-  manifestCopy.permissions = (manifestCopy.permissions as string[]).filter(value => value !== 'sidePanel');
+  if (Array.isArray(manifestCopy.permissions)) {
+    manifestCopy.permissions = (manifestCopy.permissions as string[]).filter(value => value !== 'sidePanel');
+  }
+  if (Array.isArray(manifest.host_permissions)) {
+    manifestCopy.host_permissions = [...manifest.host_permissions];
+  }
 
   delete manifestCopy.options_page;
   delete manifestCopy.side_panel;
+  delete manifestCopy.version_name;
   return manifestCopy as Manifest;
 };

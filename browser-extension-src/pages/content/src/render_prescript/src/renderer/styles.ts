@@ -2056,6 +2056,111 @@ const baseStyles = `
     opacity: 0.68;
     word-break: break-all;
   }
+  /* v0.5.0 Obsidian Glass Interactive Terminal Approval Preview */
+  .function-block .mcp-approval-term {
+    padding: 7px 9px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    background: linear-gradient(135deg, rgba(248, 250, 252, 0.92), rgba(241, 245, 249, 0.96));
+    border-color: rgba(148, 163, 184, 0.34);
+  }
+  .function-block.theme-dark .mcp-approval-term {
+    background: linear-gradient(135deg, rgba(11, 15, 25, 0.90), rgba(17, 24, 39, 0.94));
+    border-color: rgba(148, 163, 184, 0.24);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+  }
+  .function-block .mcp-approval-term-cmd {
+    display: flex;
+    align-items: baseline;
+    gap: 7px;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    font-weight: 600;
+    line-height: 1.45;
+    white-space: pre-wrap;
+    word-break: break-word;
+    color: #0f172a;
+  }
+  .function-block.theme-dark .mcp-approval-term-cmd {
+    color: #f1f5f9;
+  }
+  .function-block .mcp-approval-term-prompt {
+    color: #0284c7;
+    font-weight: 700;
+    user-select: none;
+    flex-shrink: 0;
+  }
+  .function-block.theme-dark .mcp-approval-term-prompt {
+    color: #38bdf8;
+  }
+  .function-block .mcp-approval-term-signal {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 7px;
+    border-radius: 6px;
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    flex-shrink: 0;
+    background: rgba(217, 119, 6, 0.14);
+    border: 1px solid rgba(217, 119, 6, 0.36);
+    color: #b45309;
+  }
+  .function-block.theme-dark .mcp-approval-term-signal {
+    background: rgba(245, 158, 11, 0.18);
+    border-color: rgba(245, 158, 11, 0.44);
+    color: #fbbf24;
+  }
+  .function-block .mcp-approval-term-signal[data-tone="danger"] {
+    background: rgba(225, 29, 72, 0.12);
+    border-color: rgba(225, 29, 72, 0.36);
+    color: #be123c;
+  }
+  .function-block.theme-dark .mcp-approval-term-signal[data-tone="danger"] {
+    background: rgba(244, 63, 94, 0.20);
+    border-color: rgba(251, 113, 133, 0.46);
+    color: #fda4af;
+  }
+  .function-block .mcp-approval-term-signal[data-tone="info"] {
+    background: rgba(2, 132, 199, 0.12);
+    border-color: rgba(2, 132, 199, 0.34);
+    color: #0369a1;
+  }
+  .function-block.theme-dark .mcp-approval-term-signal[data-tone="info"] {
+    background: rgba(56, 189, 248, 0.18);
+    border-color: rgba(56, 189, 248, 0.42);
+    color: #7dd3fc;
+  }
+  .function-block .mcp-approval-term-meta-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px;
+  }
+  .function-block .mcp-approval-term-meta {
+    display: inline-flex;
+    align-items: center;
+    max-width: 100%;
+    padding: 1px 6px;
+    border-radius: 5px;
+    font-family: var(--font-mono);
+    font-size: 10px;
+    line-height: 1.4;
+    background: rgba(15, 23, 42, 0.06);
+    border: 1px solid rgba(15, 23, 42, 0.12);
+    color: #334155;
+    word-break: break-all;
+  }
+  .function-block.theme-dark .mcp-approval-term-meta {
+    background: rgba(148, 163, 184, 0.12);
+    border-color: rgba(148, 163, 184, 0.24);
+    color: #cbd5e1;
+  }
   .function-block .mcp-approval-actions {
     display: flex;
     align-items: center;

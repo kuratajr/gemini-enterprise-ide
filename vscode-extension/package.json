@@ -1,8 +1,8 @@
 {
   "name": "gemini-enterprise-ide",
   "displayName": "Gemini Enterprise IDE Bridge",
-  "description": "All-in-one MCP Hub (Streamable HTTP + SSE) and multi-repo bridge for Gemini Enterprise (business.gemini.google)",
-  "version": "0.4.0",
+  "description": "All-in-one cross-platform MCP Hub (VS Code + standalone ge-hub Daemon, Streamable HTTP + SSE) and multi-repo bridge for Gemini Enterprise (business.gemini.google)",
+  "version": "0.6.0",
   "publisher": "local",
   "license": "MIT",
   "repository": "https://github.com/kuratajr/gemini-enterprise-ide",
@@ -86,6 +86,16 @@
           "type": "boolean",
           "default": true,
           "description": "Require Bearer token authentication (auto-paired via chrome-extension:// /v1/pair) on MCP Hub endpoints (/mcp, /sse, /message, /v1/bridge/info)."
+        },
+        "geminiIde.enableTerminalControl": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable interactive terminal tools (terminal_list, terminal_open, terminal_run, terminal_send_input, terminal_read_output, terminal_close) in the embedded MCP Hub."
+        },
+        "geminiIde.terminalReadOnly": {
+          "type": "boolean",
+          "default": false,
+          "description": "Restrict MCP terminal tools to read-only inspection (terminal_list and terminal_read_output only; blocks opening, running commands, sending input, or closing terminals)."
         }
       }
     },
@@ -111,7 +121,8 @@
   "scripts": {
     "type-check": "tsc --noEmit -p .",
     "build": "node scripts/build.mjs",
-    "package:vsix": "npm run build && npx vsce package --no-dependencies --allow-missing-repository -o ../release/gemini-enterprise-ide-0.4.0.vsix"
+    "build:daemon": "node scripts/build-daemon.mjs",
+    "package:vsix": "npm run build && npx vsce package --no-dependencies --allow-missing-repository -o ../release/gemini-enterprise-ide-0.6.0.vsix && npm run build:daemon"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.1"

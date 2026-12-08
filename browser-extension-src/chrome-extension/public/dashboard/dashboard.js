@@ -1,9 +1,56 @@
 'use strict';
 
 (function initPowertoolsDashboard() {
+  const extApi =
+    typeof globalThis.browser !== 'undefined' && globalThis.browser?.runtime
+      ? globalThis.browser
+      : globalThis.chrome;
+  const usesPromiseApi =
+    typeof globalThis.browser !== 'undefined' && globalThis.browser?.runtime === extApi?.runtime;
+
+  function callExtApi(fn, ...args) {
+    return new Promise((resolve, reject) => {
+      if (typeof fn !== 'function') {
+        resolve(undefined);
+        return;
+      }
+      let settled = false;
+      const done = (val, err) => {
+        if (settled) return;
+        settled = true;
+        if (err) reject(err);
+        else resolve(val);
+      };
+      try {
+        if (usesPromiseApi) {
+          Promise.resolve(fn(...args)).then(
+            val => done(val, null),
+            err => done(null, err),
+          );
+          return;
+        }
+        const maybePromise = fn(...args, result => {
+          const lastErr = extApi?.runtime?.lastError;
+          if (lastErr) done(null, new Error(lastErr.message || String(lastErr)));
+          else done(result, null);
+        });
+        if (maybePromise && typeof maybePromise.then === 'function') {
+          maybePromise.then(
+            val => done(val, null),
+            err => done(null, err),
+          );
+        }
+      } catch (err) {
+        done(null, err);
+      }
+    });
+  }
+
   const DEFAULT_HEALTH_URL = 'http://localhost:3006/health';
   const USAGE_STORAGE_KEY = 'mcp_ge_usage_v1';
   const SWARM_STORAGE_KEY = 'mcp_ge_swarm_v1';
+  const DASHBOARD_INITIAL_TAB_KEY = 'mcp_dashboard_initial_tab';
+  const VALID_TABS = new Set(['overview', 'logs', 'servers', 'swarm']);
   const LEGACY_ACCOUNT_ID = 'legacy';
   const LEGACY_ACCOUNT_LABEL = 'Lịch sử trước v0.3.1';
   const FIVE_HOURS_MS = 5 * 60 * 60 * 1000;
@@ -115,6 +162,10 @@
     hubSecurityPillText: document.getElementById('hub-security-pill-text'),
     hubSecurityTransport: document.getElementById('hub-security-transport'),
     hubSecurityAuth: document.getElementById('hub-security-auth'),
+    hubEnvHost: document.getElementById('hub-env-host'),
+    hubEnvOs: document.getElementById('hub-env-os'),
+    hubEnvEditor: document.getElementById('hub-env-editor'),
+    hubEnvBrowser: document.getElementById('hub-env-browser'),
     hubCounterOrigins: document.getElementById('hub-counter-origins'),
     hubCounterPaths: document.getElementById('hub-counter-paths'),
     hubCounterSecrets: document.getElementById('hub-counter-secrets'),
@@ -125,6 +176,12 @@
     jobsQueued: document.getElementById('jobs-queued'),
     jobsTotal: document.getElementById('jobs-total'),
     jobsTbody: document.getElementById('jobs-tbody'),
+    terminalsStatusPill: document.getElementById('terminals-status-pill'),
+    terminalsStatusText: document.getElementById('terminals-status-text'),
+    terminalsTotal: document.getElementById('terminals-total'),
+    terminalsRunning: document.getElementById('terminals-running'),
+    terminalsManaged: document.getElementById('terminals-managed'),
+    terminalsTbody: document.getElementById('terminals-tbody'),
     refreshScreenshotBtn: document.getElementById('refresh-screenshot-btn'),
     screenshotPreviewBox: document.getElementById('screenshot-preview-box'),
 
@@ -232,12 +289,51 @@
       .slice(0, 48) || 'account';
   }
 
+  function detectClientBrowserFamily() {
+    if (typeof globalThis.browser !== 'undefined' && typeof globalThis.browser?.runtime?.getBrowserInfo === 'function') {
+      return 'Firefox';
+    }
+    const ua = typeof navigator !== 'undefined' ? String(navigator.userAgent || '') : '';
+    return /firefox/i.test(ua) ? 'Firefox' : 'Chromium';
+  }
+
+  function formatPlatformLong(platform, arch) {
+    let name = '--';
+    switch (String(platform || '').toLowerCase()) {
+      case 'win32':
+        name = 'Windows';
+        break;
+      case 'darwin':
+        name = 'macOS';
+        break;
+      case 'linux':
+        name = 'Linux';
+        break;
+      default:
+        if (platform) name = String(platform);
+    }
+    return name !== '--' && arch ? `${name} · ${arch}` : name;
+  }
+
+  function formatEditorLabel(activeEditor, hostMode) {
+    const raw = String(activeEditor || '').trim();
+    const low = raw.toLowerCase();
+    if (low === 'vscode') return 'VS Code';
+    if (low === 'neovim' || low === 'nvim') return 'Neovim';
+    if (low === 'jetbrains') return 'JetBrains';
+    if (low === 'cli') return 'CLI';
+    if (raw) return raw;
+    if (hostMode === 'vscode') return 'VS Code';
+    if (hostMode === 'daemon') return 'CLI';
+    return '--';
+  }
+
   async function sendRuntimeMessage(payload) {
     try {
-      if (!chrome?.runtime?.sendMessage) {
-        return { ok: false, error: 'Chrome runtime API unavailable' };
+      if (!extApi?.runtime?.sendMessage) {
+        return { ok: false, error: 'Extension runtime API unavailable' };
       }
-      const res = await chrome.runtime.sendMessage(payload);
+      const res = await callExtApi(extApi.runtime.sendMessage.bind(extApi.runtime), payload);
       return res || { ok: false, error: 'Empty response from background' };
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
@@ -255,8 +351,8 @@
 
   async function resolveHealthEndpoint() {
     try {
-      if (!chrome?.storage?.local) return DEFAULT_HEALTH_URL;
-      const stored = await chrome.storage.local.get(['mcpServerUrl']);
+      if (!extApi?.storage?.local?.get) return DEFAULT_HEALTH_URL;
+      const stored = await callExtApi(extApi.storage.local.get.bind(extApi.storage.local), ['mcpServerUrl']);
       const rawUrl = typeof stored?.mcpServerUrl === 'string' ? stored.mcpServerUrl.trim() : '';
       if (!rawUrl) return DEFAULT_HEALTH_URL;
       const parsed = new URL(rawUrl);
@@ -1273,6 +1369,26 @@
           ? 'Auto-Paired Bearer'
           : 'Bearer tắt (chỉ Origin Guard)';
     }
+    if (els.hubEnvHost) {
+      els.hubEnvHost.textContent = !health
+        ? '--'
+        : health.hostMode === 'daemon'
+          ? 'Daemon'
+          : health.hostMode === 'vscode'
+            ? 'VS Code'
+            : '--';
+    }
+    if (els.hubEnvOs) {
+      els.hubEnvOs.textContent = health ? formatPlatformLong(health.platform, health.arch) : '--';
+    }
+    if (els.hubEnvEditor) {
+      els.hubEnvEditor.textContent = health ? formatEditorLabel(health.activeEditor, health.hostMode) : '--';
+    }
+    if (els.hubEnvBrowser) {
+      const bf = health && typeof health.browserFamily === 'string' ? health.browserFamily.toLowerCase() : '';
+      els.hubEnvBrowser.textContent =
+        bf === 'firefox' ? 'Firefox' : bf === 'chromium' ? 'Chromium' : detectClientBrowserFamily();
+    }
     if (els.hubCounterOrigins) els.hubCounterOrigins.textContent = sec ? String(Number(sec.blockedOrigins) || 0) : '--';
     if (els.hubCounterPaths) els.hubCounterPaths.textContent = sec ? String(Number(sec.blockedPaths) || 0) : '--';
     if (els.hubCounterSecrets) els.hubCounterSecrets.textContent = sec ? String(Number(sec.redactedSecrets) || 0) : '--';
@@ -1348,6 +1464,128 @@
     }
   }
 
+  function statusMetaForTerminal(status) {
+    switch (String(status || '').toLowerCase()) {
+      case 'running':
+        return { cls: 'status-ok', label: 'running' };
+      case 'exited':
+        return { cls: 'status-neutral', label: 'exited' };
+      default:
+        return { cls: 'status-warn', label: String(status || 'unknown') };
+    }
+  }
+
+  function formatBufferKb(bytes) {
+    const n = Number(bytes);
+    if (!Number.isFinite(n) || n < 0) return '0.0 KB';
+    return `${(n / 1024).toFixed(1)} KB`;
+  }
+
+  function renderTerminalsCard(health) {
+    const terms = health && health.terminals && typeof health.terminals === 'object' ? health.terminals : null;
+    const total = terms ? Number(terms.total) || 0 : 0;
+    const running = terms ? Number(terms.running) || 0 : 0;
+    const managed = terms ? Number(terms.managed) || 0 : 0;
+
+    if (els.terminalsStatusPill && els.terminalsStatusText) {
+      els.terminalsStatusPill.classList.remove('status-ok', 'status-warn', 'status-danger', 'status-neutral');
+      if (!health) {
+        els.terminalsStatusPill.classList.add('status-danger');
+        els.terminalsStatusText.textContent = 'Offline';
+      } else if (!terms) {
+        els.terminalsStatusPill.classList.add('status-neutral');
+        els.terminalsStatusText.textContent = 'Hub < v0.5.0';
+      } else if (running > 0) {
+        els.terminalsStatusPill.classList.add('status-ok');
+        els.terminalsStatusText.textContent = `${running} đang chạy`;
+      } else if (total > 0) {
+        els.terminalsStatusPill.classList.add('status-neutral');
+        els.terminalsStatusText.textContent = `${total} đã dừng`;
+      } else {
+        els.terminalsStatusPill.classList.add('status-neutral');
+        els.terminalsStatusText.textContent = '0 phiên';
+      }
+    }
+
+    if (els.terminalsTotal) els.terminalsTotal.textContent = terms ? String(total) : '--';
+    if (els.terminalsRunning) els.terminalsRunning.textContent = terms ? String(running) : '--';
+    if (els.terminalsManaged) els.terminalsManaged.textContent = terms ? String(managed) : '--';
+
+    if (!els.terminalsTbody) return;
+    clearNode(els.terminalsTbody);
+
+    if (!health) {
+      const tr = el('tr');
+      const td = el('td', 'muted-meta', 'Hub đang ngoại tuyến — không thể tải danh sách terminal.');
+      td.colSpan = 6;
+      tr.appendChild(td);
+      els.terminalsTbody.appendChild(tr);
+      return;
+    }
+
+    const items = terms && Array.isArray(terms.items) ? terms.items : [];
+    if (items.length === 0) {
+      const tr = el('tr');
+      const td = el(
+        'td',
+        'muted-meta',
+        'Chưa có phiên terminal nào đang mở (dùng tool terminal_open / terminal_run hoặc mở terminal trong VS Code).',
+      );
+      td.colSpan = 6;
+      tr.appendChild(td);
+      els.terminalsTbody.appendChild(tr);
+      return;
+    }
+
+    for (const item of items) {
+      const tr = el('tr');
+      const rawId = typeof item.id === 'string' ? item.id : '--';
+      const tdId = el('td', 'mono-cell', rawId.length > 16 ? `${rawId.slice(0, 16)}…` : rawId);
+      tdId.title = rawId;
+      tr.appendChild(tdId);
+
+      const tdKind = el('td');
+      const kindLow = String(item.kind || '').toLowerCase();
+      const kindClass =
+        kindLow === 'vscode'
+          ? 'term-kind-badge term-kind-vscode'
+          : kindLow === 'tmux'
+            ? 'term-kind-badge term-kind-tmux'
+            : 'term-kind-badge term-kind-managed';
+      const kindLabel = kindLow === 'vscode' ? 'VS Code' : kindLow === 'tmux' ? 'tmux' : 'Managed';
+      tdKind.appendChild(el('span', kindClass, kindLabel));
+      tr.appendChild(tdKind);
+
+      const tdName = el('td');
+      const nameBox = el('div', 'term-name-cell');
+      nameBox.appendChild(el('span', 'term-name-main', item.name || '(Unnamed)'));
+      nameBox.appendChild(el('span', 'term-shell-sub', item.shell || 'auto'));
+      if (item.cwd) nameBox.title = `cwd: ${item.cwd}`;
+      tdName.appendChild(nameBox);
+      tr.appendChild(tdName);
+
+      const tdStatus = el('td');
+      const st = statusMetaForTerminal(item.status);
+      const pill = el('span', `status-pill ${st.cls}`);
+      pill.appendChild(el('span', 'status-dot'));
+      pill.appendChild(el('span', '', st.label));
+      tdStatus.appendChild(pill);
+      tr.appendChild(tdStatus);
+
+      const cmdText = typeof item.lastCommand === 'string' && item.lastCommand.trim() ? item.lastCommand.trim() : '—';
+      const tdCmd = el('td', 'mono-cell term-cmd-cell', cmdText);
+      if (cmdText !== '—') tdCmd.title = cmdText;
+      tr.appendChild(tdCmd);
+
+      const bytes = Number(item.bufferedBytes) || 0;
+      const tdBuf = el('td', 'mono-cell', formatBufferKb(bytes));
+      tdBuf.title = `${bytes} bytes`;
+      tr.appendChild(tdBuf);
+
+      els.terminalsTbody.appendChild(tr);
+    }
+  }
+
   function renderServersTab() {
     if (!els.hubStatusGrid || !els.extraServersContainer || !els.hubOfflineBanner) return;
     clearNode(els.hubStatusGrid);
@@ -1355,9 +1593,10 @@
 
     if (!state.hub.online || !state.hub.data) {
       els.hubOfflineBanner.classList.remove('is-hidden');
-      els.hubOfflineBanner.textContent = `Không thể kết nối tới VS Code MCP Hub (${state.hub.endpoint}). ${state.hub.error ? `Chi tiết: ${state.hub.error}. ` : ''}Hãy mở VS Code đã cài extension Gemini Enterprise IDE Bridge v0.4.0 để kích hoạt Hub.`;
+      els.hubOfflineBanner.textContent = `Không thể kết nối tới MCP Hub (${state.hub.endpoint}). ${state.hub.error ? `Chi tiết: ${state.hub.error}. ` : ''}Hãy mở VS Code (Gemini Enterprise IDE Bridge v0.6.0) hoặc khởi chạy ge-hub Daemon để kích hoạt Hub.`;
       if (els.extraServersCount) els.extraServersCount.textContent = 'Hub offline';
       renderHubSecurityAndJobs(null);
+      renderTerminalsCard(null);
       return;
     }
 
@@ -1370,7 +1609,7 @@
 
     const tiles = [
       { label: 'Trạng thái Hub', value: 'Connected' },
-      { label: 'Phiên bản', value: h.version ? `v${h.version}` : 'v0.4.0' },
+      { label: 'Phiên bản', value: h.version ? `v${h.version}` : 'v0.6.0' },
       { label: 'Vai trò (Leader)', value: String(roleLabel) },
       { label: 'Cổng (Port)', value: String(h.port ?? 3006) },
       { label: 'Tổng Tools', value: `${totalTools} (${builtInTools} core + ${aggregatedTools} extra)` },
@@ -1384,6 +1623,7 @@
     }
 
     renderHubSecurityAndJobs(h);
+    renderTerminalsCard(h);
 
     const extraServers = Array.isArray(h.extraServers) ? h.extraServers : [];
     if (els.extraServersCount) {
@@ -1841,8 +2081,8 @@
       });
     }
 
-    if (chrome?.storage?.onChanged) {
-      chrome.storage.onChanged.addListener((changes, area) => {
+    if (extApi?.storage?.onChanged) {
+      extApi.storage.onChanged.addListener((changes, area) => {
         if (area !== 'local') return;
         if (changes[USAGE_STORAGE_KEY]) {
           void loadUsageData();
@@ -1850,8 +2090,26 @@
         if (changes[SWARM_STORAGE_KEY]) {
           void loadSwarmState();
         }
+        if (changes[DASHBOARD_INITIAL_TAB_KEY]) {
+          const nextTab = changes[DASHBOARD_INITIAL_TAB_KEY].newValue;
+          if (typeof nextTab === 'string' && VALID_TABS.has(nextTab)) {
+            setActiveTab(nextTab);
+            if (extApi?.storage?.local?.remove) {
+              void callExtApi(extApi.storage.local.remove.bind(extApi.storage.local), DASHBOARD_INITIAL_TAB_KEY).catch(
+                () => undefined,
+              );
+            }
+          }
+        }
       });
     }
+
+    window.addEventListener('hashchange', () => {
+      const hashTab = String(window.location.hash || '').replace(/^#/, '');
+      if (VALID_TABS.has(hashTab)) {
+        setActiveTab(hashTab);
+      }
+    });
   }
 
   function startPolling() {
@@ -1866,9 +2124,29 @@
     }, 5000);
   }
 
+  async function applyRequestedInitialTab() {
+    const hashTab = String(window.location.hash || '').replace(/^#/, '');
+    if (VALID_TABS.has(hashTab)) {
+      setActiveTab(hashTab);
+    }
+    try {
+      if (!extApi?.storage?.local?.get) return;
+      const stored = await callExtApi(extApi.storage.local.get.bind(extApi.storage.local), [DASHBOARD_INITIAL_TAB_KEY]);
+      const requested = stored?.[DASHBOARD_INITIAL_TAB_KEY];
+      if (typeof requested === 'string' && VALID_TABS.has(requested)) {
+        setActiveTab(requested);
+        if (extApi.storage.local.remove) {
+          await callExtApi(extApi.storage.local.remove.bind(extApi.storage.local), DASHBOARD_INITIAL_TAB_KEY);
+        }
+      }
+    } catch {
+      // Ignore storage lookup errors.
+    }
+  }
+
   function initVersion() {
     try {
-      const manifest = chrome?.runtime?.getManifest?.();
+      const manifest = extApi?.runtime?.getManifest?.();
       if (manifest?.version && els.extVersionBadge) {
         els.extVersionBadge.textContent = `v${manifest.version}`;
       }
@@ -1880,5 +2158,6 @@
   initVersion();
   bindEvents();
   startPolling();
+  void applyRequestedInitialTab();
   void Promise.all([loadUsageData(), loadHubHealth(), loadSwarmState(), loadLastScreenshot()]);
 })();

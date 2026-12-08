@@ -83,13 +83,22 @@ interface SwarmStatePayload {
   workers?: Record<string, SwarmWorkerSummary>;
 }
 
-interface HubSecuritySnapshot {
+const DASHBOARD_INITIAL_TAB_KEY = 'mcp_dashboard_initial_tab';
+
+interface HubHealthSnapshot {
+  hasSecurity: boolean;
   authRequired: boolean;
   streamableHttp: boolean;
   blockedOrigins: number;
   blockedAuth: number;
   blockedPaths: number;
   redactedSecrets: number;
+  hostMode: 'vscode' | 'daemon' | null;
+  platform: string | null;
+  arch: string | null;
+  activeEditor: string | null;
+  browserFamily: string | null;
+  version: string | null;
 }
 
 const HUB_HEALTH_POLL_MS = 30_000;
@@ -99,21 +108,52 @@ function toCount(value: unknown): number {
   return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
 }
 
-/** Reduces a `mcp:get-hub-health` reply to the shield fields, or null when no v0.4 security block is present. */
-function parseHubSecurity(res: unknown): HubSecuritySnapshot | null {
+function formatPlatformShort(platform: string | null): string {
+  switch (String(platform || '').toLowerCase()) {
+    case 'win32':
+      return 'Win';
+    case 'darwin':
+      return 'macOS';
+    case 'linux':
+      return 'Linux';
+    default:
+      return platform ? platform : '';
+  }
+}
+
+function formatHostOsPill(health: HubHealthSnapshot | null): string | null {
+  if (!health) return null;
+  const modeLabel = health.hostMode === 'daemon' ? 'Daemon' : health.hostMode === 'vscode' ? 'VS Code' : '';
+  const osLabel = formatPlatformShort(health.platform);
+  const parts = [modeLabel, osLabel].filter(Boolean);
+  return parts.length > 0 ? parts.join(' · ') : null;
+}
+
+/** Extracts security + host/OS/editor/browser metadata from a `mcp:get-hub-health` reply. */
+function parseHubHealth(res: unknown): HubHealthSnapshot | null {
   if (!res || typeof res !== 'object') return null;
   const reply = res as { ok?: unknown; health?: unknown };
   if (reply.ok !== true || !reply.health || typeof reply.health !== 'object') return null;
   const health = reply.health as Record<string, unknown>;
   const security = health.security && typeof health.security === 'object' ? (health.security as Record<string, unknown>) : null;
-  if (!security && health.authRequired === undefined) return null;
+  const hostMode = health.hostMode === 'daemon' || health.hostMode === 'vscode' ? health.hostMode : null;
+  const platform = typeof health.platform === 'string' && health.platform ? health.platform : null;
+  const hasSecurity = Boolean(security || health.authRequired !== undefined);
+  if (!hasSecurity && !hostMode && !platform) return null;
   return {
+    hasSecurity,
     authRequired: health.authRequired === true,
     streamableHttp: health.streamableHttp === true,
     blockedOrigins: toCount(security?.blockedOrigins),
     blockedAuth: toCount(security?.blockedAuth),
     blockedPaths: toCount(security?.blockedPaths),
     redactedSecrets: toCount(security?.redactedSecrets),
+    hostMode,
+    platform,
+    arch: typeof health.arch === 'string' && health.arch ? health.arch : null,
+    activeEditor: typeof health.activeEditor === 'string' && health.activeEditor ? health.activeEditor : null,
+    browserFamily: typeof health.browserFamily === 'string' && health.browserFamily ? health.browserFamily : null,
+    version: typeof health.version === 'string' && health.version ? health.version : null,
   };
 }
 
@@ -332,7 +372,7 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
   const [activeSwarmWorkers, setActiveSwarmWorkers] = useState<number>(0);
   const [totalSwarmWorkers, setTotalSwarmWorkers] = useState<number>(0);
   const [executionMode, setExecutionMode] = useState<ExecutionMode>(DEFAULT_EXECUTION_MODE);
-  const [hubSecurity, setHubSecurity] = useState<HubSecuritySnapshot | null>(null);
+  const [hubHealth, setHubHealth] = useState<HubHealthSnapshot | null>(null);
 
   // Viewport & Draggable Floating Orb position state
   const [viewport, setViewport] = useState(() => ({
@@ -665,10 +705,13 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
     };
   }, [sidebarVisible, activeTab]);
 
-  const handleOpenDashboard = useCallback(() => {
+  const handleOpenDashboard = useCallback((initialTab?: 'overview' | 'logs' | 'servers' | 'swarm') => {
     try {
+      if (initialTab && typeof chrome !== 'undefined' && chrome.storage?.local) {
+        void chrome.storage.local.set({ [DASHBOARD_INITIAL_TAB_KEY]: initialTab });
+      }
       if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
-        void chrome.runtime.sendMessage({ type: 'mcp:open-dashboard' });
+        void chrome.runtime.sendMessage(initialTab ? { type: 'mcp:open-dashboard', tab: initialTab } : { type: 'mcp:open-dashboard' });
       }
     } catch {
       // ignore invalidated context
@@ -712,24 +755,24 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
     };
   }, []);
 
-  // Hub security shield: poll only while the panel is open and the Hub is connected.
+  // Hub health + hostMode/OS/security shield: poll only while the panel is open and the Hub is connected.
   useEffect(() => {
     if (!sidebarVisible || serverStatus !== 'connected') {
-      if (serverStatus !== 'connected') setHubSecurity(null);
+      if (serverStatus !== 'connected') setHubHealth(null);
       return;
     }
     let mounted = true;
-    const loadHubSecurity = async () => {
+    const loadHubHealth = async () => {
       if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) return;
       try {
         const res = await chrome.runtime.sendMessage({ type: 'mcp:get-hub-health' });
-        if (mounted) setHubSecurity(parseHubSecurity(res));
+        if (mounted) setHubHealth(parseHubHealth(res));
       } catch {
-        if (mounted) setHubSecurity(null);
+        if (mounted) setHubHealth(null);
       }
     };
-    void loadHubSecurity();
-    const intervalId = setInterval(() => void loadHubSecurity(), HUB_HEALTH_POLL_MS);
+    void loadHubHealth();
+    const intervalId = setInterval(() => void loadHubHealth(), HUB_HEALTH_POLL_MS);
     return () => {
       mounted = false;
       clearInterval(intervalId);
@@ -1128,7 +1171,7 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
               {/* 1-Click Open Powertools Dashboard */}
               <button
                 type="button"
-                onClick={handleOpenDashboard}
+                onClick={() => handleOpenDashboard()}
                 className="sidebar-icon-btn dashboard-btn"
                 title="Mở Powertools Dashboard"
                 aria-label="Open Powertools Dashboard">
@@ -1149,28 +1192,39 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
                 </svg>
               </button>
 
-              {/* 1-Click Launch VS Code & Auto-Reconnect */}
-              <button
-                type="button"
-                onClick={handleLaunchVsCode}
-                className="sidebar-icon-btn vscode-btn"
-                title="Mở VS Code"
-                aria-label="Open VS Code">
-                <svg
-                  width="13"
-                  height="13"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="1.9"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  aria-hidden="true">
-                  <path d="M16 3v18l4 -2.5v-13z" />
-                  <path d="M9.165 13.903l-4.165 3.597l-2 -1l4.333 -4.5m1.735 -1.802l6.932 -7.198v5l-4.795 4.141" />
-                  <path d="M16 16.5l-11 -10l-2 1l13 13.5" />
-                </svg>
-              </button>
+              {/* Mode-Aware Quick Action: Hub Daemon (opens Dashboard Servers tab) vs Mở VS Code */}
+              {hubHealth?.hostMode === 'daemon' ? (
+                <button
+                  type="button"
+                  onClick={() => handleOpenDashboard('servers')}
+                  className="sidebar-setup-chip"
+                  title="Hub Daemon — Mở Powertools Dashboard (tab Servers & Terminals)"
+                  aria-label="Hub Daemon">
+                  <span>Hub Daemon</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleLaunchVsCode}
+                  className="sidebar-icon-btn vscode-btn"
+                  title="Mở VS Code"
+                  aria-label="Open VS Code">
+                  <svg
+                    width="13"
+                    height="13"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.9"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true">
+                    <path d="M16 3v18l4 -2.5v-13z" />
+                    <path d="M9.165 13.903l-4.165 3.597l-2 -1l4.333 -4.5m1.735 -1.802l6.932 -7.198v5l-4.795 4.141" />
+                    <path d="M16 16.5l-11 -10l-2 1l13 13.5" />
+                  </svg>
+                </button>
+              )}
 
               {/* Inline Reconnect */}
               <button
@@ -1280,7 +1334,7 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
 
             {/* Inline Server Drawer / Disconnected Prompt + 3-Tab Pill Switcher */}
             <div className="px-2.5 pt-2.5 pb-2 space-y-2 flex-shrink-0">
-              {/* Execution mode + Hub security status strip */}
+              {/* Execution mode + Host/OS + Hub security status strip */}
               <div className="panel-mode-strip">
                 <button
                   type="button"
@@ -1289,30 +1343,55 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
                   onClick={() => setActiveTab('settings')}>
                   {EXECUTION_MODE_CHIP[executionMode].label}
                 </button>
-                {hubSecurity && (
-                  <span
-                    className={cn('hub-shield-badge', hubSecurity.authRequired ? 'secured' : 'guard-only')}
-                    title={[
-                      hubSecurity.authRequired ? 'Hub: Bearer token bật' : 'Hub: Bearer token tắt (chỉ Origin guard)',
-                      hubSecurity.streamableHttp ? 'Transport: Streamable HTTP /mcp + /sse' : 'Transport: SSE /sse',
-                      `CSRF chặn: ${hubSecurity.blockedOrigins} · Auth chặn: ${hubSecurity.blockedAuth}`,
-                      `Đường dẫn mật chặn: ${hubSecurity.blockedPaths} · Secret đã che: ${hubSecurity.redactedSecrets}`,
-                    ].join('\n')}>
-                    <svg
-                      width="11"
-                      height="11"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2.2"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      aria-hidden="true">
-                      <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
-                    </svg>
-                    <span>{hubSecurity.authRequired ? 'Shield' : 'Guard'}</span>
-                  </span>
-                )}
+                <div className="flex items-center gap-1 min-w-0">
+                  {(() => {
+                    const hostOsLabel = formatHostOsPill(hubHealth);
+                    if (!hostOsLabel) return null;
+                    const envTitle = [
+                      hubHealth?.hostMode ? `Host: ${hubHealth.hostMode === 'daemon' ? 'Daemon' : 'VS Code'}` : null,
+                      hubHealth?.platform
+                        ? `OS: ${formatPlatformShort(hubHealth.platform)}${hubHealth.arch ? ` (${hubHealth.arch})` : ''}`
+                        : null,
+                      hubHealth?.activeEditor ? `Editor: ${hubHealth.activeEditor}` : null,
+                      hubHealth?.browserFamily ? `Browser: ${hubHealth.browserFamily}` : null,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ');
+                    return (
+                      <button
+                        type="button"
+                        onClick={() => handleOpenDashboard('servers')}
+                        className="stats-chip muted"
+                        title={envTitle || hostOsLabel}>
+                        <span>{hostOsLabel}</span>
+                      </button>
+                    );
+                  })()}
+                  {hubHealth?.hasSecurity && (
+                    <span
+                      className={cn('hub-shield-badge', hubHealth.authRequired ? 'secured' : 'guard-only')}
+                      title={[
+                        hubHealth.authRequired ? 'Hub: Bearer token bật' : 'Hub: Bearer token tắt (chỉ Origin guard)',
+                        hubHealth.streamableHttp ? 'Transport: Streamable HTTP /mcp + /sse' : 'Transport: SSE /sse',
+                        `CSRF chặn: ${hubHealth.blockedOrigins} · Auth chặn: ${hubHealth.blockedAuth}`,
+                        `Đường dẫn mật chặn: ${hubHealth.blockedPaths} · Secret đã che: ${hubHealth.redactedSecrets}`,
+                      ].join('\n')}>
+                      <svg
+                        width="11"
+                        height="11"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2.2"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        aria-hidden="true">
+                        <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                      </svg>
+                      <span>{hubHealth.authRequired ? 'Shield' : 'Guard'}</span>
+                    </span>
+                  )}
+                </div>
               </div>
               <ServerStatus
                 status={serverStatus}
@@ -1541,7 +1620,7 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
                   </div>
 
                   {/* Primary Powertools Dashboard CTA */}
-                  <button type="button" onClick={handleOpenDashboard} className="sidebar-dashboard-cta">
+                  <button type="button" onClick={() => handleOpenDashboard()} className="sidebar-dashboard-cta">
                     <span>Mở Powertools Dashboard</span>
                     <span aria-hidden="true">↗</span>
                   </button>

@@ -79,6 +79,67 @@ function describeTransport(transport: unknown): string {
   }
 }
 
+interface HubEnvSnapshot {
+  hostMode: string | null;
+  platform: string | null;
+  arch: string | null;
+  activeEditor: string | null;
+  browserFamily: string | null;
+}
+
+function detectBrowserFamily(): 'Firefox' | 'Chromium' {
+  const g = globalThis as { browser?: { runtime?: { getBrowserInfo?: unknown } } };
+  if (typeof g.browser !== 'undefined' && typeof g.browser?.runtime?.getBrowserInfo === 'function') {
+    return 'Firefox';
+  }
+  const ua = typeof navigator !== 'undefined' ? String(navigator.userAgent || '') : '';
+  return /firefox/i.test(ua) ? 'Firefox' : 'Chromium';
+}
+
+function formatOsLabel(platform: string | null, arch: string | null): string {
+  let name = '--';
+  switch (String(platform || '').toLowerCase()) {
+    case 'win32':
+      name = 'Windows';
+      break;
+    case 'darwin':
+      name = 'macOS';
+      break;
+    case 'linux':
+      name = 'Linux';
+      break;
+    default:
+      if (platform) name = platform;
+  }
+  return name !== '--' && arch ? `${name} (${arch})` : name;
+}
+
+function formatEditorLabel(activeEditor: string | null, hostMode: string | null): string {
+  const raw = String(activeEditor || '').trim();
+  const low = raw.toLowerCase();
+  if (low === 'vscode') return 'VS Code';
+  if (low === 'neovim' || low === 'nvim') return 'Neovim';
+  if (low === 'jetbrains') return 'JetBrains';
+  if (low === 'cli') return 'CLI';
+  if (raw) return raw;
+  if (hostMode === 'vscode') return 'VS Code';
+  if (hostMode === 'daemon') return 'CLI';
+  return '--';
+}
+
+function formatHostModeText(hostMode: string | null): string {
+  if (hostMode === 'daemon') return 'Daemon';
+  if (hostMode === 'vscode') return 'VS Code';
+  return '--';
+}
+
+function formatBrowserLabel(browserFamily: string | null): string {
+  const low = String(browserFamily || '').toLowerCase();
+  if (low === 'firefox') return 'Firefox';
+  if (low === 'chromium') return 'Chromium';
+  return detectBrowserFamily();
+}
+
 const DEFAULT_DELAYS = {
   autoInsertDelay: 2,
   autoSubmitDelay: 2,
@@ -107,6 +168,13 @@ const Settings: React.FC = () => {
   const [executionMode, setExecutionMode] = React.useState<ExecutionMode>(DEFAULT_EXECUTION_MODE);
   const [diagFeedback, setDiagFeedback] = React.useState<DiagnosticFeedback | null>(null);
   const [diagBusy, setDiagBusy] = React.useState<DiagnosticAction | null>(null);
+  const [hubEnv, setHubEnv] = React.useState<HubEnvSnapshot>({
+    hostMode: null,
+    platform: null,
+    arch: null,
+    activeEditor: null,
+    browserFamily: null,
+  });
   const pendingEventActionRef = React.useRef<DiagnosticAction | null>(null);
 
   const [serverUri, setServerUri] = React.useState<string>(serverConfig.uri || 'http://localhost:3006/sse');
@@ -271,6 +339,37 @@ const Settings: React.FC = () => {
     return ((await chrome.runtime.sendMessage(message)) ?? null) as T | null;
   };
 
+  const applyHubEnvFromHealth = React.useCallback((health: Record<string, unknown> | null | undefined) => {
+    if (!health || typeof health !== 'object') return;
+    setHubEnv({
+      hostMode: typeof health.hostMode === 'string' ? health.hostMode : null,
+      platform: typeof health.platform === 'string' ? health.platform : null,
+      arch: typeof health.arch === 'string' ? health.arch : null,
+      activeEditor: typeof health.activeEditor === 'string' ? health.activeEditor : null,
+      browserFamily: typeof health.browserFamily === 'string' ? health.browserFamily : null,
+    });
+  }, []);
+
+  React.useEffect(() => {
+    let mounted = true;
+    const loadEnv = async () => {
+      try {
+        const res = await sendRuntime<{ ok?: boolean; health?: Record<string, unknown> }>({
+          type: 'mcp:get-hub-health',
+        });
+        if (mounted && res?.ok && res.health) {
+          applyHubEnvFromHealth(res.health);
+        }
+      } catch {
+        // Hub may be offline; browser fallback still displays cleanly.
+      }
+    };
+    void loadEnv();
+    return () => {
+      mounted = false;
+    };
+  }, [applyHubEnvFromHealth]);
+
   const handleTestHub = async () => {
     setDiagBusy('test');
     setDiagFeedback({ action: 'test', tone: 'pending', message: 'Đang kiểm tra Hub…' });
@@ -284,10 +383,13 @@ const Settings: React.FC = () => {
           transport?: string;
           error?: string;
         }>({ type: 'mcp:test-connection' }),
-        sendRuntime<{ ok?: boolean; health?: { authRequired?: boolean; version?: string } }>({
+        sendRuntime<{ ok?: boolean; health?: Record<string, unknown> & { authRequired?: boolean; version?: string } }>({
           type: 'mcp:get-hub-health',
         }).catch(() => null),
       ]);
+      if (healthRes?.ok && healthRes.health) {
+        applyHubEnvFromHealth(healthRes.health);
+      }
       if (!res) {
         setDiagFeedback({ action: 'test', tone: 'error', message: 'Background không phản hồi (thử tải lại trang)' });
         return;
@@ -334,7 +436,7 @@ const Settings: React.FC = () => {
         setDiagFeedback({
           action: 'pair',
           tone: 'error',
-          message: `Ghép nối thất bại: ${res?.error || 'Hub không trả token (mở VS Code / kiểm tra Hub v0.4.0)'}`,
+          message: `Ghép nối thất bại: ${res?.error || 'Hub không trả token (kiểm tra VS Code hoặc ge-hub Daemon v0.6.0)'}`,
         });
       }
     } catch (error) {
@@ -608,6 +710,24 @@ const Settings: React.FC = () => {
       {/* 1-Click Hub Diagnostics */}
       <div className="sidebar-glass-card space-y-2">
         <div className={sectionLabelClass}>Chẩn đoán &amp; Kết nối Hub 1 chạm</div>
+        <div className="stats-metrics-grid">
+          <div className="stats-metric-box">
+            <span className="stats-metric-label">Host Mode</span>
+            <span className="stats-metric-value">{formatHostModeText(hubEnv.hostMode)}</span>
+          </div>
+          <div className="stats-metric-box">
+            <span className="stats-metric-label">OS</span>
+            <span className="stats-metric-value">{formatOsLabel(hubEnv.platform, hubEnv.arch)}</span>
+          </div>
+          <div className="stats-metric-box">
+            <span className="stats-metric-label">Editor</span>
+            <span className="stats-metric-value">{formatEditorLabel(hubEnv.activeEditor, hubEnv.hostMode)}</span>
+          </div>
+          <div className="stats-metric-box">
+            <span className="stats-metric-label">Browser</span>
+            <span className="stats-metric-value">{formatBrowserLabel(hubEnv.browserFamily)}</span>
+          </div>
+        </div>
         <div className="diag-btn-grid">
           <button
             type="button"
