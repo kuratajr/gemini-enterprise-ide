@@ -697,7 +697,7 @@ test('collectShadowRoots caches the default document walk, honours bypassCache a
   assert.ok(querySelectorDeep('#late-pre'));
 });
 
-test('collectShadowRoots cache expires after the 120 ms TTL', async () => {
+test('collectShadowRoots cache expires after the 250 ms TTL', async () => {
   const { doc, s1, s1n, s2, s3 } = buildRootOrderTree();
   setDocument(doc);
   assert.deepEqual(collectShadowRoots(), [doc, s1, s1n, s2, s3]);
@@ -706,6 +706,11 @@ test('collectShadowRoots cache expires after the 120 ms TTL', async () => {
   const lateShadow = lateHost.attachShadow();
   assert.ok(!collectShadowRoots().includes(lateShadow as unknown as ParentNode));
 
+  // Still warm under the 250 ms TTL.
+  await new Promise(resolve => setTimeout(resolve, 140));
+  assert.ok(!collectShadowRoots().includes(lateShadow as unknown as ParentNode));
+
+  // Expired past 250 ms TTL.
   await new Promise(resolve => setTimeout(resolve, 160));
   assert.ok(collectShadowRoots().includes(lateShadow as unknown as ParentNode));
 });

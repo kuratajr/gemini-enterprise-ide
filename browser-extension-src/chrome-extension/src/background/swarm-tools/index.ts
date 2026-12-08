@@ -18,11 +18,20 @@ export type SwarmWindowMode = 'background-pool' | 'collapsed-group';
 export const SWARM_STORAGE_KEY = 'mcp_ge_swarm_v1';
 export const SWARM_MAX_WORKERS_STORAGE_KEY = 'mcp_swarm_max_workers';
 export const SWARM_WINDOW_MODE_STORAGE_KEY = 'mcp_swarm_window_mode';
+export const ACTIVE_ACCOUNT_EMAIL_STORAGE_KEY = 'mcp_ge_active_account_email';
+const USAGE_STORE_STORAGE_KEY = 'mcp_ge_usage_v1';
 export const DEFAULT_SWARM_WINDOW_MODE: SwarmWindowMode = 'background-pool';
 export const MAX_CONCURRENT_SWARM_WORKERS = 12;
 export const DEFAULT_SWARM_MAX_WORKERS = 8;
 const MAX_BOARD_MESSAGES = 250;
+const MAX_LIVE_PREVIEW_CHARS = 8000;
+const MAX_CURRENT_ACTIVITY_CHARS = 180;
 const AUTO_CLOSE_ON_DONE_DELAY_MS = 400;
+const SESSION_IDENTITY_QUERY_PARAMS = ['csesidx', 'authuser', 'login_hint', 'pli'] as const;
+const VALID_EMAIL_HINT_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const AUTH_REQUIRED_ACTIVITY = 'Waiting for Google account selection';
+const AUTH_REQUIRED_ERROR =
+  'Account sign-in / chooser required on auth.business.gemini.google. Click Focus to select your account.';
 const SWARM_WORKER_URLS: Record<SwarmWorkerSite, string> = {
   business: 'https://business.gemini.google',
   gemini: 'https://gemini.google.com/app',
@@ -64,6 +73,32 @@ function isGeminiSwarmUrl(url: string): boolean {
   }
 }
 
+export function isAuthRedirectUrl(url?: string): boolean {
+  if (typeof url !== 'string' || !url.trim()) return false;
+  try {
+    const parsed = new URL(url.trim());
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    const hostname = parsed.hostname.toLowerCase();
+    return hostname === 'auth.business.gemini.google' || hostname === 'accounts.google.com';
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeAccountEmailHint(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 254) return undefined;
+  return VALID_EMAIL_HINT_RE.test(trimmed) ? trimmed : undefined;
+}
+
+function sanitizeCurrentActivity(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const collapsed = raw.replace(/\s+/g, ' ').trim();
+  if (!collapsed) return undefined;
+  return collapsed.slice(0, MAX_CURRENT_ACTIVITY_CHARS);
+}
+
 export function detectSwarmSiteFromUrl(url?: string): SwarmWorkerSite {
   if (typeof url === 'string' && url.trim()) {
     try {
@@ -78,46 +113,130 @@ export function detectSwarmSiteFromUrl(url?: string): SwarmWorkerSite {
   return 'business';
 }
 
-function isGenericNewChatUrl(url?: string): boolean {
-  if (!url) return true;
-  const trimmed = url.trim().replace(/\/+$/, '');
-  return (
-    /^https:\/\/business\.gemini\.google(?:\/u\/\d+)?(?:\/home(?:\/cid\/[^/?#]+)?)?$/i.test(trimmed) ||
-    /^https:\/\/gemini\.google\.com(?:\/u\/\d+)?(?:\/app)?$/i.test(trimmed)
-  );
+export function isGenericNewChatUrl(url?: string): boolean {
+  if (!url || !url.trim()) return true;
+  try {
+    const parsed = new URL(url.trim());
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return true;
+    const hostname = parsed.hostname.toLowerCase();
+    const normalizedPath = parsed.pathname.replace(/\/+$/, '');
+    if (hostname === 'business.gemini.google') {
+      return /^(?:\/u\/\d+)?(?:\/(?:home\/)?cid\/[^/]+|\/home)?$/i.test(normalizedPath);
+    }
+    if (hostname === 'gemini.google.com') {
+      return /^(?:\/u\/\d+)?(?:\/app)?$/i.test(normalizedPath);
+    }
+    return false;
+  } catch {
+    return true;
+  }
 }
 
 /**
  * Resolve the direct New-Chat URL for a target site while preserving the user's exact
- * Gemini Enterprise tenant (`/home/cid/<cid>`) or consumer Google account slot (`/u/<n>/app`)
- * from `callerTabUrl` so newly spawned tabs avoid multi-hop redirects and land inside the
- * active workspace's Recent list immediately.
+ * Gemini Enterprise tenant (`/home/cid/<cid>` or `/cid/<cid>`), Google account slot (`/u/<n>`),
+ * and multi-account session identity query params (`csesidx`, `authuser`, `login_hint`, `pli`)
+ * from `callerTabUrl`, falling back to `authuser=<accountHint>` when no session identity param
+ * is present so Google selects the signed-in account directly instead of redirecting to
+ * `auth.business.gemini.google` ("Choose an account").
  */
-export function resolveNewChatUrl(site: SwarmWorkerSite, callerTabUrl?: string): string {
+export function resolveNewChatUrl(
+  site: SwarmWorkerSite,
+  callerTabUrl?: string,
+  accountHint?: string,
+): string {
   const raw = typeof callerTabUrl === 'string' ? callerTabUrl.trim() : '';
+  let parsedCaller: URL | null = null;
+  if (raw) {
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol === 'https:') {
+        parsedCaller = parsed;
+      }
+    } catch {
+      parsedCaller = null;
+    }
+  }
+
+  const validEmailHint = sanitizeAccountEmailHint(accountHint);
+  const callerHost = parsedCaller?.hostname.toLowerCase() ?? '';
+
   if (site === 'business') {
-    if (raw) {
-      const match = raw.match(/^https:\/\/business\.gemini\.google(\/u\/\d+)?\/home\/cid\/([^/?#]+)/i);
-      if (match) {
-        const uPrefix = (match[1] ?? '').toLowerCase();
-        const cid = match[2];
-        return `https://business.gemini.google${uPrefix}/home/cid/${cid}`;
+    let baseUrl = SWARM_WORKER_URLS.business;
+    const preserved = new Map<string, string>();
+
+    if (parsedCaller && callerHost === 'business.gemini.google') {
+      const cidMatch = parsedCaller.pathname.match(/^(\/u\/\d+)?\/(home\/)?cid\/([^/?#]+)/i);
+      if (cidMatch) {
+        const uPrefix = (cidMatch[1] ?? '').toLowerCase();
+        const homePrefix = cidMatch[2] ? '/home' : '';
+        const cid = cidMatch[3];
+        baseUrl = `https://business.gemini.google${uPrefix}${homePrefix}/cid/${cid}`;
+      } else {
+        const uMatch = parsedCaller.pathname.match(/^(\/u\/\d+)(?:\/|$)/i);
+        const uPrefix = uMatch ? uMatch[1].toLowerCase() : '';
+        baseUrl = `https://business.gemini.google${uPrefix}`;
+      }
+
+      for (const key of SESSION_IDENTITY_QUERY_PARAMS) {
+        const value = parsedCaller.searchParams.get(key);
+        if (typeof value === 'string' && value.trim()) {
+          preserved.set(key, value.trim());
+        }
       }
     }
-    return SWARM_WORKER_URLS.business;
+
+    const hasSessionIdentity = preserved.has('csesidx') || preserved.has('authuser');
+    const query = new URLSearchParams();
+    for (const key of SESSION_IDENTITY_QUERY_PARAMS) {
+      const existing = preserved.get(key);
+      if (existing) {
+        query.set(key, existing);
+      } else if (key === 'authuser' && !hasSessionIdentity && validEmailHint) {
+        query.set('authuser', validEmailHint);
+      }
+    }
+
+    const qs = query.toString();
+    if (!qs) return baseUrl;
+    const out = new URL(baseUrl);
+    out.search = qs;
+    return out.toString();
   }
-  if (raw) {
-    const match = raw.match(/^https:\/\/gemini\.google\.com(\/u\/\d+)?(?:\/|[?#]|$)/i);
-    if (match) {
-      const uPrefix = (match[1] ?? '').toLowerCase();
-      return `https://gemini.google.com${uPrefix}/app`;
+
+  let uPrefix = '';
+  let callerAuthUser: string | undefined;
+  if (parsedCaller && callerHost === 'gemini.google.com') {
+    const uMatch = parsedCaller.pathname.match(/^(\/u\/\d+)(?:\/|$)/i);
+    if (uMatch) {
+      uPrefix = uMatch[1].toLowerCase();
+    }
+    const rawAuthUser = parsedCaller.searchParams.get('authuser');
+    if (typeof rawAuthUser === 'string' && rawAuthUser.trim()) {
+      callerAuthUser = rawAuthUser.trim();
     }
   }
-  return SWARM_WORKER_URLS.gemini;
+
+  const baseUrl = `https://gemini.google.com${uPrefix}/app`;
+  const query = new URLSearchParams();
+  if (callerAuthUser) {
+    query.set('authuser', callerAuthUser);
+  } else if (!uPrefix && validEmailHint) {
+    query.set('authuser', validEmailHint);
+  }
+  const qs = query.toString();
+  if (!qs) return baseUrl;
+  const out = new URL(baseUrl);
+  out.search = qs;
+  return out.toString();
 }
 
-export function resolveSwarmWorkerUrl(site: SwarmWorkerSite, callerTabUrl?: string): string {
-  return resolveNewChatUrl(site, callerTabUrl);
+export function resolveSwarmWorkerUrl(
+  site: SwarmWorkerSite,
+  callerTabUrl?: string,
+  accountHint?: string,
+): string {
+  return resolveNewChatUrl(site, callerTabUrl, accountHint);
 }
 
 function isMatchingGeminiTabUrl(url: unknown, preferredSite?: SwarmWorkerSite): boolean {
@@ -133,10 +252,28 @@ function isMatchingGeminiTabUrl(url: unknown, preferredSite?: SwarmWorkerSite): 
 }
 
 function hasBusinessTenantCid(url: unknown): boolean {
-  return (
-    typeof url === 'string' &&
-    /^https:\/\/business\.gemini\.google(?:\/u\/\d+)?\/home\/cid\/[^/?#]+/i.test(url.trim())
-  );
+  if (typeof url !== 'string' || !url.trim()) return false;
+  try {
+    const parsed = new URL(url.trim());
+    if (parsed.protocol !== 'https:' || parsed.hostname.toLowerCase() !== 'business.gemini.google') {
+      return false;
+    }
+    return /^(\/u\/\d+)?\/(?:home\/)?cid\/[^/?#]+/i.test(parsed.pathname);
+  } catch {
+    return false;
+  }
+}
+
+function hasSessionIdentityParam(url: unknown): boolean {
+  if (typeof url !== 'string' || !url.trim()) return false;
+  try {
+    const parsed = new URL(url.trim());
+    return Boolean(
+      parsed.searchParams.get('csesidx')?.trim() || parsed.searchParams.get('authuser')?.trim(),
+    );
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -208,6 +345,9 @@ export async function resolveSwarmSenderFallback(
       const bCid = hasBusinessTenantCid(b.url) ? 1 : 0;
       if (aCid !== bCid) return bCid - aCid;
     }
+    const aSession = hasSessionIdentityParam(a.url) ? 1 : 0;
+    const bSession = hasSessionIdentityParam(b.url) ? 1 : 0;
+    if (aSession !== bSession) return bSession - aSession;
     return (b.id ?? 0) - (a.id ?? 0);
   });
 
@@ -265,7 +405,14 @@ export interface SwarmToolsInitOptions {
   createWorktree?: AutoWorktreeCreator;
 }
 
-export type SwarmWorkerStatus = 'spawning' | 'working' | 'waiting' | 'done' | 'error' | 'closed';
+export type SwarmWorkerStatus =
+  | 'spawning'
+  | 'working'
+  | 'waiting'
+  | 'auth_required'
+  | 'done'
+  | 'error'
+  | 'closed';
 
 export interface SwarmWorker {
   name: string;
@@ -279,6 +426,8 @@ export interface SwarmWorker {
   windowMode?: SwarmWindowMode;
   worktreePath?: string;
   autoCloseOnDone?: boolean;
+  livePreview?: string;
+  currentActivity?: string;
   tabId: number | null;
   status: SwarmWorkerStatus;
   createdAt: number;
@@ -473,6 +622,15 @@ const SWARM_TOOLS: SwarmTool[] = [
           type: 'string',
           description: 'Optional repository directory path forwarded to the Hub when autoWorktree is true.',
         },
+        accountHint: {
+          type: 'string',
+          description:
+            'Optional signed-in Google account email fallback attached as authuser=<email> when caller URL lacks csesidx/authuser.',
+        },
+        accountEmail: {
+          type: 'string',
+          description: 'Alias for accountHint.',
+        },
       },
       required: ['workers'],
       additionalProperties: false,
@@ -599,7 +757,15 @@ function normalizeStore(raw: unknown): SwarmStoreData {
       const w = val as Record<string, unknown>;
       const name = sanitizeWorkerName(w.name ?? key);
       if (!name) continue;
-      const validStatuses: SwarmWorkerStatus[] = ['spawning', 'working', 'waiting', 'done', 'error', 'closed'];
+      const validStatuses: SwarmWorkerStatus[] = [
+        'spawning',
+        'working',
+        'waiting',
+        'auth_required',
+        'done',
+        'error',
+        'closed',
+      ];
       const status = validStatuses.includes(w.status as SwarmWorkerStatus) ? (w.status as SwarmWorkerStatus) : 'closed';
       const site = parseSwarmWorkerSite(w.site);
       const windowMode = parseSwarmWindowMode(w.windowMode);
@@ -611,6 +777,11 @@ function normalizeStore(raw: unknown): SwarmStoreData {
       const selectedModel =
         typeof w.selectedModel === 'string' && w.selectedModel.trim() ? w.selectedModel.trim() : undefined;
       const chatUrl = sanitizeChatUrl(w.chatUrl);
+      const livePreview =
+        typeof w.livePreview === 'string' && w.livePreview.length > 0
+          ? w.livePreview.slice(0, MAX_LIVE_PREVIEW_CHARS)
+          : undefined;
+      const currentActivity = sanitizeCurrentActivity(w.currentActivity);
       workers[name] = {
         name,
         role: typeof w.role === 'string' ? w.role : 'worker',
@@ -623,6 +794,8 @@ function normalizeStore(raw: unknown): SwarmStoreData {
         ...(windowMode ? { windowMode } : {}),
         ...(typeof w.worktreePath === 'string' && w.worktreePath.trim() ? { worktreePath: w.worktreePath.trim() } : {}),
         ...(typeof w.autoCloseOnDone === 'boolean' ? { autoCloseOnDone: w.autoCloseOnDone } : {}),
+        ...(livePreview ? { livePreview } : {}),
+        ...(currentActivity ? { currentActivity } : {}),
         tabId: typeof w.tabId === 'number' && Number.isFinite(w.tabId) ? w.tabId : null,
         status,
         createdAt: Number.isFinite(Number(w.createdAt)) ? Number(w.createdAt) : Date.now(),
@@ -737,7 +910,20 @@ async function pruneClosedTabsInPlace(data: SwarmStoreData): Promise<boolean> {
         return;
       }
       const liveUrl = sanitizeChatUrl(tab.url);
-      if (liveUrl && liveUrl !== worker.chatUrl) {
+      if (liveUrl && isAuthRedirectUrl(liveUrl)) {
+        if (
+          worker.status !== 'auth_required' ||
+          worker.currentActivity !== AUTH_REQUIRED_ACTIVITY ||
+          worker.lastError !== AUTH_REQUIRED_ERROR
+        ) {
+          cancelPendingAutoClose(worker.name);
+          worker.status = 'auth_required';
+          worker.currentActivity = AUTH_REQUIRED_ACTIVITY;
+          worker.lastError = AUTH_REQUIRED_ERROR;
+          worker.updatedAt = Date.now();
+          changed = true;
+        }
+      } else if (liveUrl && isGeminiSwarmUrl(liveUrl) && liveUrl !== worker.chatUrl) {
         worker.chatUrl = liveUrl;
         changed = true;
       }
@@ -774,7 +960,7 @@ function evaluateWaitCondition(
   }
 
   // waitFor === 'any'
-  if (eventKind === 'worker_report' || eventKind === 'worker_closed') {
+  if (eventKind === 'worker_report' || eventKind === 'worker_closed' || eventKind === 'worker_auth_required') {
     return eventKind;
   }
   if (data.seq > since) {
@@ -829,7 +1015,11 @@ function scheduleAutoCloseWorkerTab(workerName: string, expectedTabId: number): 
 
       const liveTab = await getTabSafe(expectedTabId);
       const liveUrl = sanitizeChatUrl(liveTab?.url);
-      if (liveUrl && (!worker.chatUrl || !isGenericNewChatUrl(liveUrl) || isGenericNewChatUrl(worker.chatUrl))) {
+      if (
+        liveUrl &&
+        isGeminiSwarmUrl(liveUrl) &&
+        (!worker.chatUrl || !isGenericNewChatUrl(liveUrl) || isGenericNewChatUrl(worker.chatUrl))
+      ) {
         worker.chatUrl = liveUrl;
       }
 
@@ -907,6 +1097,94 @@ async function updateWorkerChatUrlByTabId(tabId: number, nextUrl: string): Promi
   });
 }
 
+async function markWorkerAuthRequiredByTabId(tabId: number): Promise<void> {
+  await enqueueSwarm(async () => {
+    const data = await readSwarmRaw();
+    let changed = false;
+    const newlyAuthRequired: string[] = [];
+    for (const worker of Object.values(data.workers)) {
+      if (worker.tabId === tabId && worker.status !== 'closed') {
+        cancelPendingAutoClose(worker.name);
+        const wasAuthRequired = worker.status === 'auth_required';
+        if (
+          !wasAuthRequired ||
+          worker.currentActivity !== AUTH_REQUIRED_ACTIVITY ||
+          worker.lastError !== AUTH_REQUIRED_ERROR
+        ) {
+          worker.status = 'auth_required';
+          worker.currentActivity = AUTH_REQUIRED_ACTIVITY;
+          worker.lastError = AUTH_REQUIRED_ERROR;
+          worker.updatedAt = Date.now();
+          changed = true;
+          if (!wasAuthRequired) {
+            newlyAuthRequired.push(worker.name);
+          }
+        }
+      }
+    }
+    if (changed) {
+      if (newlyAuthRequired.length > 0) {
+        appendMessage(
+          data,
+          'system',
+          newlyAuthRequired.join(', '),
+          `[auth_required] ${AUTH_REQUIRED_ERROR} (${newlyAuthRequired.join(', ')})`,
+        );
+      }
+      await writeSwarmRaw(data);
+      notifySwarmWaiters(data, 'worker_auth_required');
+    }
+  });
+}
+
+async function resolveStoredAccountEmailHint(): Promise<string | undefined> {
+  try {
+    const api = getApi();
+    const getStorage = api?.storage?.local?.get;
+    if (typeof getStorage !== 'function') return undefined;
+    const [directStored, usageStored] = (await Promise.all([
+      Promise.resolve(getStorage.call(api.storage.local, ACTIVE_ACCOUNT_EMAIL_STORAGE_KEY)),
+      Promise.resolve(getStorage.call(api.storage.local, USAGE_STORE_STORAGE_KEY)),
+    ])) as [Record<string, unknown> | undefined, Record<string, unknown> | undefined];
+
+    const directEmail = sanitizeAccountEmailHint(directStored?.[ACTIVE_ACCOUNT_EMAIL_STORAGE_KEY]);
+    if (directEmail) return directEmail;
+
+    const usage = usageStored?.[USAGE_STORE_STORAGE_KEY];
+    if (usage && typeof usage === 'object') {
+      const usageObj = usage as {
+        activeAccountId?: unknown;
+        accounts?: Record<string, { id?: unknown; label?: unknown; lastSeenAt?: unknown }>;
+      };
+      const activeId =
+        typeof usageObj.activeAccountId === 'string' && usageObj.activeAccountId.trim()
+          ? usageObj.activeAccountId.trim()
+          : undefined;
+      const accounts = usageObj.accounts && typeof usageObj.accounts === 'object' ? usageObj.accounts : undefined;
+      if (activeId) {
+        const activeAcc = accounts?.[activeId];
+        return (
+          sanitizeAccountEmailHint(activeAcc?.label) ??
+          sanitizeAccountEmailHint(activeAcc?.id) ??
+          sanitizeAccountEmailHint(activeId)
+        );
+      }
+      if (accounts) {
+        const emailAccounts = Object.values(accounts)
+          .map(acc => sanitizeAccountEmailHint(acc?.label) ?? sanitizeAccountEmailHint(acc?.id))
+          .filter((email): email is string => Boolean(email));
+        const uniqueEmails = [...new Set(emailAccounts)];
+        if (uniqueEmails.length === 1) {
+          return uniqueEmails[0];
+        }
+      }
+    }
+  } catch (error) {
+    logger.warn('[SwarmTools] Failed to read active account email hint:', error);
+  }
+  return undefined;
+}
+
 let tabRemovedListenerRegistered = false;
 
 /** Register lifecycle cleanup listeners once at background startup. */
@@ -922,13 +1200,22 @@ export function initSwarmTools(options?: SwarmToolsInitOptions): void {
       logger.warn('[SwarmTools] Error handling tab removal cleanup:', err),
     );
   });
-  api?.tabs?.onUpdated?.addListener?.((tabId: number, changeInfo: { url?: string } | undefined) => {
-    const nextUrl = sanitizeChatUrl(changeInfo?.url);
-    if (!nextUrl || !isGeminiSwarmUrl(nextUrl)) return;
-    void updateWorkerChatUrlByTabId(tabId, nextUrl).catch(err =>
-      logger.warn('[SwarmTools] Error updating worker chatUrl:', err),
-    );
-  });
+  api?.tabs?.onUpdated?.addListener?.(
+    (tabId: number, changeInfo: { url?: string; status?: string } | undefined, tab?: { url?: string }) => {
+      const candidateUrl = sanitizeChatUrl(changeInfo?.url) ?? sanitizeChatUrl(tab?.url);
+      if (!candidateUrl) return;
+      if (isAuthRedirectUrl(candidateUrl)) {
+        void markWorkerAuthRequiredByTabId(tabId).catch(err =>
+          logger.warn('[SwarmTools] Error marking worker auth_required:', err),
+        );
+        return;
+      }
+      if (!isGeminiSwarmUrl(candidateUrl)) return;
+      void updateWorkerChatUrlByTabId(tabId, candidateUrl).catch(err =>
+        logger.warn('[SwarmTools] Error updating worker chatUrl:', err),
+      );
+    },
+  );
   api?.windows?.onRemoved?.addListener?.((windowId: number) => {
     if (dedicatedSwarmWindowId === windowId) {
       dedicatedSwarmWindowId = null;
@@ -1070,6 +1357,10 @@ async function spawnWorkers(args: Record<string, unknown>, callerTabUrl?: string
     );
   }
 
+  const explicitAccountHint =
+    sanitizeAccountEmailHint(args.accountHint) ?? sanitizeAccountEmailHint(args.accountEmail);
+  const effectiveAccountHint = explicitAccountHint ?? (await resolveStoredAccountEmailHint());
+
   return enqueueSwarm(async () => {
     const data = await readSwarmRaw();
     await pruneClosedTabsInPlace(data);
@@ -1139,7 +1430,7 @@ async function spawnWorkers(args: Record<string, unknown>, callerTabUrl?: string
       );
     }
 
-    const resolvedUrls = parsed.map(req => resolveNewChatUrl(req.site, callerTabUrl));
+    const resolvedUrls = parsed.map(req => resolveNewChatUrl(req.site, callerTabUrl, effectiveAccountHint));
     const spawned: Array<{
       name: string;
       tabId: number;
@@ -1258,7 +1549,9 @@ async function spawnWorkers(args: Record<string, unknown>, callerTabUrl?: string
         cancelPendingAutoClose(req.name);
 
         const now = Date.now();
-        const initialChatUrl = sanitizeChatUrl(tab.url) ?? resolvedUrls[i];
+        const createdTabUrl = sanitizeChatUrl(tab.url);
+        const initialChatUrl =
+          createdTabUrl && isGeminiSwarmUrl(createdTabUrl) ? createdTabUrl : resolvedUrls[i];
         const worker: SwarmWorker = {
           name: req.name,
           role: req.role,
@@ -1539,6 +1832,8 @@ async function postToBoard(args: Record<string, unknown>) {
         });
         cancelPendingAutoClose(worker.name);
         worker.status = 'working';
+        worker.currentActivity = 'Processing follow-up';
+        delete worker.lastError;
         worker.updatedAt = Date.now();
         deliveries.push({ workerName: worker.name, tabId, delivered: true });
       } catch (err) {
@@ -1608,7 +1903,7 @@ export async function focusSwarmWorkerByName(rawName: string): Promise<{ ok: boo
     try {
       const tab = await api.tabs.get(worker.tabId);
       const liveUrl = sanitizeChatUrl(tab?.url);
-      if (liveUrl && liveUrl !== worker.chatUrl) {
+      if (liveUrl && isGeminiSwarmUrl(liveUrl) && liveUrl !== worker.chatUrl) {
         worker.chatUrl = liveUrl;
         await writeSwarmRaw(data);
       } else if (changed) {
@@ -1659,7 +1954,7 @@ export async function openSwarmWorkerChatByName(rawName: string): Promise<{
       try {
         const tab = await api.tabs.get(worker.tabId);
         const liveUrl = sanitizeChatUrl(tab?.url);
-        if (liveUrl && liveUrl !== worker.chatUrl) {
+        if (liveUrl && isGeminiSwarmUrl(liveUrl) && liveUrl !== worker.chatUrl) {
           worker.chatUrl = liveUrl;
           changed = true;
         }
@@ -1741,7 +2036,7 @@ export async function closeSwarmWorkerByName(
       if (worker.tabId !== null) {
         const liveTab = await getTabSafe(worker.tabId);
         const liveUrl = sanitizeChatUrl(liveTab?.url);
-        if (liveUrl) {
+        if (liveUrl && isGeminiSwarmUrl(liveUrl)) {
           worker.chatUrl = liveUrl;
         }
         pendingAssignmentsByTab.delete(worker.tabId);
@@ -1834,6 +2129,11 @@ export async function handleSwarmWorkerReady(sender: SwarmMessageSender): Promis
   const tabId = sender?.tab?.id;
   if (typeof tabId !== 'number') return { assigned: false };
 
+  const readyUrl = sanitizeChatUrl(sender?.tab?.url) ?? sanitizeChatUrl(sender?.url);
+  if (readyUrl && isAuthRedirectUrl(readyUrl)) {
+    return { assigned: false };
+  }
+
   return enqueueSwarm(async () => {
     const data = await readSwarmRaw();
     const pending = pendingAssignmentsByTab.get(tabId);
@@ -1843,19 +2143,24 @@ export async function handleSwarmWorkerReady(sender: SwarmMessageSender): Promis
       pendingAssignmentsByTab.delete(tabId);
       worker = data.workers[pending.workerName];
     } else {
-      // Recover after MV3 service worker suspension using persisted spawning state.
-      worker = Object.values(data.workers).find(w => w.tabId === tabId && w.status === 'spawning');
+      // Recover after MV3 service worker suspension or auth_required sign-in redirect
+      // using persisted spawning/auth_required state.
+      worker = Object.values(data.workers).find(
+        w => w.tabId === tabId && (w.status === 'spawning' || w.status === 'auth_required'),
+      );
     }
 
     if (!worker || worker.status === 'closed') {
       return { assigned: false };
     }
 
-    const readyUrl = sanitizeChatUrl(sender?.tab?.url) ?? sanitizeChatUrl(sender?.url);
-    if (readyUrl) {
+    if (readyUrl && isGeminiSwarmUrl(readyUrl)) {
       worker.chatUrl = readyUrl;
     }
+    const recoveredFromAuth = worker.status === 'auth_required';
     worker.status = 'working';
+    worker.currentActivity = recoveredFromAuth ? 'Signed in — starting task' : 'Starting task';
+    delete worker.lastError;
     worker.updatedAt = Date.now();
     await writeSwarmRaw(data);
 
@@ -1868,6 +2173,97 @@ export async function handleSwarmWorkerReady(sender: SwarmMessageSender): Promis
       ...(worker.site ? { site: worker.site } : {}),
       ...(requestedModel ? { model: requestedModel, requestedModel } : {}),
       ...(worker.worktreePath ? { worktreePath: worker.worktreePath } : {}),
+    };
+  });
+}
+
+/**
+ * Called by a worker tab content script to stream live response progress without spamming
+ * shared message-board entries.
+ */
+export async function handleSwarmWorkerProgress(
+  payload: {
+    workerName?: string;
+    text?: string;
+    currentActivity?: string;
+    selectedModel?: string;
+    chatUrl?: string;
+  },
+  sender: SwarmMessageSender,
+): Promise<{
+  ok: boolean;
+  workerName?: string;
+  status?: SwarmWorkerStatus;
+  updatedAt?: number;
+  error?: string;
+}> {
+  return enqueueSwarm(async () => {
+    const data = await readSwarmRaw();
+    let workerName = sanitizeWorkerName(payload?.workerName);
+    if (!workerName && typeof sender?.tab?.id === 'number') {
+      const byTab = Object.values(data.workers).find(w => w.tabId === sender.tab?.id && w.status !== 'closed');
+      if (byTab) workerName = byTab.name;
+    }
+    if (!workerName) {
+      return { ok: false, error: 'workerName is required for swarm progress.' };
+    }
+
+    const worker = data.workers[workerName];
+    if (!worker || worker.status === 'closed') {
+      return { ok: false, error: `Active worker "${workerName}" not found.` };
+    }
+
+    // Do not let a late in-flight progress tick overwrite a finalized done/error report.
+    if (worker.status === 'done' || worker.status === 'error') {
+      return {
+        ok: true,
+        workerName: worker.name,
+        status: worker.status,
+        updatedAt: worker.updatedAt,
+      };
+    }
+
+    const rawText = typeof payload?.text === 'string' ? payload.text : undefined;
+    if (rawText !== undefined && rawText.trim().length > 0) {
+      worker.livePreview = rawText.slice(0, MAX_LIVE_PREVIEW_CHARS);
+    }
+
+    const currentActivity = sanitizeCurrentActivity(payload?.currentActivity);
+    if (currentActivity) {
+      worker.currentActivity = currentActivity;
+    }
+
+    const selectedModel =
+      typeof payload?.selectedModel === 'string' && payload.selectedModel.trim()
+        ? payload.selectedModel.trim().slice(0, 120)
+        : undefined;
+    if (selectedModel) {
+      worker.selectedModel = selectedModel;
+    }
+
+    const chatUrl =
+      sanitizeChatUrl(payload?.chatUrl) ?? sanitizeChatUrl(sender?.tab?.url) ?? sanitizeChatUrl(sender?.url);
+    if (
+      chatUrl &&
+      isGeminiSwarmUrl(chatUrl) &&
+      (!worker.chatUrl || !isGenericNewChatUrl(chatUrl) || isGenericNewChatUrl(worker.chatUrl))
+    ) {
+      worker.chatUrl = chatUrl;
+    }
+
+    if (worker.status === 'spawning' || worker.status === 'waiting' || worker.status === 'auth_required') {
+      worker.status = 'working';
+      delete worker.lastError;
+    }
+
+    worker.updatedAt = Date.now();
+    await writeSwarmRaw(data);
+
+    return {
+      ok: true,
+      workerName: worker.name,
+      status: worker.status,
+      updatedAt: worker.updatedAt,
     };
   });
 }
@@ -1931,10 +2327,24 @@ export async function handleSwarmWorkerReport(
       worker.updatedAt = entry.ts;
       worker.lastReportAt = entry.ts;
       worker.lastReportSnippet = (text || errText || '').slice(0, 240);
+      if (text) {
+        worker.livePreview = text.slice(0, MAX_LIVE_PREVIEW_CHARS);
+      } else if (errText && !worker.livePreview) {
+        worker.livePreview = errText.slice(0, MAX_LIVE_PREVIEW_CHARS);
+      }
+      worker.currentActivity = errText
+        ? sanitizeCurrentActivity(`Error: ${errText}`) ?? 'Error'
+        : isDone
+          ? 'Completed'
+          : 'Waiting for follow-up';
       if (selectedModel) {
         worker.selectedModel = selectedModel;
       }
-      if (chatUrl) {
+      if (
+        chatUrl &&
+        isGeminiSwarmUrl(chatUrl) &&
+        (!worker.chatUrl || !isGenericNewChatUrl(chatUrl) || isGenericNewChatUrl(worker.chatUrl))
+      ) {
         worker.chatUrl = chatUrl;
       }
       if (errText) {

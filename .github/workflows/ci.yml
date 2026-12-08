@@ -134,7 +134,7 @@ jobs:
             console.log("FIREFOX_MV3_OK", m.browser_specific_settings.gecko.id);
           '
 
-      - name: Run 16 browser extension unit test suites
+      - name: Run 17 browser extension unit test suites
         working-directory: browser-extension-src
         run: >-
           pnpm dlx tsx --test
@@ -150,6 +150,7 @@ jobs:
           pages/content/src/utils/bgTimer.test.ts
           pages/content/src/utils/shadowDomTraversal.test.ts
           pages/content/src/services/chatLayoutOptimizer.test.ts
+          pages/content/src/services/nativeAgentsRail.test.ts
           pages/content/src/render_prescript/src/parser/jsonFunctionParser.test.ts
           pages/content/src/render_prescript/src/provenance/spaNavigation.test.ts
           pages/content/src/render_prescript/src/renderer/execScheduler.test.ts

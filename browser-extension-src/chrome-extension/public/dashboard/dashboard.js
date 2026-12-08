@@ -82,7 +82,7 @@
   const LOG_PAGE_SIZE = 100;
 
   const state = {
-    extVersion: '0.10.0',
+    extVersion: '0.11.0',
     activeTab: 'overview',
     usage: {
       version: 1,
@@ -140,6 +140,7 @@
       open: false,
       mode: 'logs',
       runId: null,
+      workerName: null,
       name: '',
       engine: '',
       branch: '',
@@ -162,6 +163,7 @@
 
   let clearArmTimer = null;
   let pollTimer = null;
+  let liveDrawerTimer = null;
 
   const els = {
     extVersionBadge: document.getElementById('ext-version-badge'),
@@ -1361,18 +1363,28 @@
       }
     }
 
+    const browserWorkers = Array.isArray(state.swarm.workers) ? state.swarm.workers : [];
+    const authRequiredCount = browserWorkers.filter(
+      w => w && String(w.status || '').toLowerCase() === 'auth_required',
+    ).length;
     const browserActive = Number(state.swarm.activeCount) || 0;
     const browserMax = Number(state.swarm.maxWorkers) || state.controls.swarmMaxWorkers || 8;
     const cliActive = getActiveCliSwarmCount();
     const totalActive = browserActive + cliActive;
 
     if (els.globalSwarmPill && els.globalSwarmText) {
-      els.globalSwarmPill.classList.remove('status-ok', 'status-warn', 'status-neutral');
-      els.globalSwarmPill.classList.add(totalActive > 0 ? 'status-ok' : 'status-neutral');
-      els.globalSwarmText.textContent =
+      els.globalSwarmPill.classList.remove('status-ok', 'status-warn', 'status-auth-required', 'status-neutral');
+      els.globalSwarmPill.classList.add(
+        authRequiredCount > 0 ? 'status-auth-required' : totalActive > 0 ? 'status-ok' : 'status-neutral',
+      );
+      const baseSwarmLabel =
         cliActive > 0
           ? t('topbar.swarmBadgeHybrid', { browser: browserActive, max: browserMax, cli: cliActive })
           : t('topbar.swarmBadge', { browser: browserActive, max: browserMax });
+      els.globalSwarmText.textContent =
+        authRequiredCount > 0
+          ? `${baseSwarmLabel}${t('swarm.authCountPart', { auth: authRequiredCount })}`
+          : baseSwarmLabel;
     }
 
     if (els.tabBadgeSwarm) {
@@ -2445,6 +2457,8 @@
         return { cls: 'status-warn', label: 'Queued', active: true };
       case 'waiting':
         return { cls: 'status-info', label: 'Waiting', active: true };
+      case 'auth_required':
+        return { cls: 'status-auth-required', label: t('swarm.statusAuthRequired'), active: true };
       case 'done':
         return { cls: 'status-gold', label: 'Done', active: false };
       case 'succeeded':
@@ -2652,9 +2666,156 @@
     }
   }
 
+  function stopLiveDrawerTimer() {
+    if (liveDrawerTimer) {
+      window.clearInterval(liveDrawerTimer);
+      liveDrawerTimer = null;
+    }
+  }
+
+  function ensureLiveDrawerTimer() {
+    stopLiveDrawerTimer();
+    liveDrawerTimer = window.setInterval(() => {
+      if (!state.drawer.open || state.drawer.mode !== 'live' || !state.drawer.workerName) {
+        stopLiveDrawerTimer();
+        return;
+      }
+      if (document.hidden || state.activeTab !== 'swarm') return;
+      void fetchBrowserSwarmState().then(() => {
+        renderGlobalBadges();
+        renderSwarmTab();
+      });
+    }, 1500);
+  }
+
+  function extractBrowserPreviewLine(text, maxLen) {
+    const cap = typeof maxLen === 'number' && maxLen > 0 ? maxLen : 140;
+    const raw = typeof text === 'string' ? text.trim() : '';
+    if (!raw) return '';
+    const lines = raw
+      .split(/\r?\n/)
+      .map(line => line.trim())
+      .filter(Boolean);
+    const picked = lines.length > 0 ? lines[lines.length - 1] : raw;
+    const compact = picked.replace(/\s+/g, ' ');
+    return compact.length > cap ? `${compact.slice(0, cap - 1)}\u2026` : compact;
+  }
+
+  function getBrowserWorkerSummaryText(worker) {
+    if (!worker || typeof worker !== 'object') return '';
+    const status = String(worker.status || '').toLowerCase();
+    const activity = typeof worker.currentActivity === 'string' ? worker.currentActivity.trim() : '';
+    const lastError = typeof worker.lastError === 'string' ? worker.lastError.trim() : '';
+    const previewLine = extractBrowserPreviewLine(worker.livePreview, 140);
+    const snippetLine = extractBrowserPreviewLine(worker.lastReportSnippet, 140);
+    const briefLine = extractBrowserPreviewLine(worker.brief, 140);
+    if (status === 'auth_required') {
+      return lastError || activity || t('swarm.statusAuthRequired');
+    }
+    if (status === 'error') {
+      return lastError || activity || previewLine || snippetLine || briefLine;
+    }
+    return activity || previewLine || snippetLine || lastError || briefLine;
+  }
+
+  function resolveBrowserWorkerModel(worker) {
+    if (!worker || typeof worker !== 'object') return 'Auto';
+    const selectedModel = typeof worker.selectedModel === 'string' ? worker.selectedModel.trim() : '';
+    const requestedModel = typeof worker.requestedModel === 'string' ? worker.requestedModel.trim() : '';
+    const fallbackModel = typeof worker.model === 'string' ? worker.model.trim() : '';
+    return selectedModel || requestedModel || fallbackModel || 'Auto';
+  }
+
+  function syncLivePreviewDrawerFromState() {
+    if (!state.drawer.open || state.drawer.mode !== 'live' || !state.drawer.workerName) return;
+    const workers = Array.isArray(state.swarm.workers) ? state.swarm.workers : [];
+    const worker = workers.find(w => w && w.name === state.drawer.workerName);
+    if (!worker) {
+      state.drawer.loading = false;
+      state.drawer.meta = `${state.drawer.workerName} \u00b7 ${t('swarm.livePreviewTitle')}`;
+      state.drawer.content = t('swarm.drawerLiveNotFound', { name: state.drawer.workerName });
+      return;
+    }
+    const status = String(worker.status || 'closed').toLowerCase();
+    const st = statusMetaForWorker(status);
+    const model = resolveBrowserWorkerModel(worker);
+    const activity = typeof worker.currentActivity === 'string' ? worker.currentActivity.trim() : '';
+    const preview =
+      (typeof worker.livePreview === 'string' && worker.livePreview.trim()) ||
+      (typeof worker.lastReportSnippet === 'string' && worker.lastReportSnippet.trim()) ||
+      '';
+    const lastError = typeof worker.lastError === 'string' ? worker.lastError.trim() : '';
+    const brief = typeof worker.brief === 'string' ? worker.brief.trim() : '';
+
+    state.drawer.name = worker.name || state.drawer.workerName;
+    state.drawer.engine = model;
+    state.drawer.branch = worker.worktreeBranch || worker.worktreePath || (worker.site ? String(worker.site) : '');
+    state.drawer.loading = false;
+    state.drawer.canMerge = false;
+    state.drawer.merging = false;
+
+    const metaParts = [
+      `status: ${st.label}`,
+      activity ? t('swarm.drawerLiveActivity', { activity }) : null,
+      model ? `model: ${model}` : null,
+      worker.site ? `site: ${worker.site}` : null,
+      worker.updatedAt ? `updated: ${formatRelativeTime(worker.updatedAt)}` : null,
+    ].filter(Boolean);
+    state.drawer.meta = metaParts.join(' \u00b7 ');
+
+    const bodyParts = [];
+    if (status === 'auth_required') {
+      bodyParts.push(`[${t('swarm.statusAuthRequired')}] ${lastError || t('swarm.drawerLiveAuthNotice')}`);
+    }
+    if (activity) {
+      bodyParts.push(`\u25b8 ${activity}`);
+    }
+    if (preview) {
+      bodyParts.push(preview);
+    } else {
+      if (lastError && status !== 'auth_required') {
+        bodyParts.push(lastError);
+      }
+      if (brief) {
+        bodyParts.push(`Task: ${brief}`);
+      }
+      bodyParts.push(t('swarm.drawerLiveWaiting'));
+    }
+    state.drawer.content = bodyParts.join('\n\n');
+  }
+
+  function openBrowserLiveDrawer(worker, silent) {
+    if (!worker || !worker.name) return;
+    state.drawer = {
+      ...state.drawer,
+      open: true,
+      mode: 'live',
+      runId: null,
+      workerName: worker.name,
+      name: worker.name,
+      engine: resolveBrowserWorkerModel(worker),
+      branch: worker.worktreeBranch || worker.worktreePath || (worker.site ? String(worker.site) : ''),
+      loading: false,
+      canMerge: false,
+      merging: false,
+    };
+    syncLivePreviewDrawerFromState();
+    ensureLiveDrawerTimer();
+    renderSwarmDrawer();
+    if (!silent) {
+      renderSwarmTab();
+      void fetchBrowserSwarmState().then(() => {
+        renderGlobalBadges();
+        renderSwarmTab();
+      });
+    }
+  }
+
   function closeSwarmDrawer() {
+    stopLiveDrawerTimer();
     state.drawer.open = false;
     state.drawer.runId = null;
+    state.drawer.workerName = null;
     state.drawer.loading = false;
     state.drawer.merging = false;
     renderSwarmDrawer();
@@ -2668,12 +2829,19 @@
     if (!d.open) return;
 
     const isDiff = d.mode === 'diff';
+    const isLive = d.mode === 'live';
     if (els.swarmDrawerModePill) {
-      els.swarmDrawerModePill.className = isDiff ? 'engine-pill engine-ge-tab' : enginePillMeta('cli', d.engine).cls;
-      els.swarmDrawerModePill.textContent = isDiff ? 'WORKTREE DIFF' : 'CLI LOGS';
+      els.swarmDrawerModePill.className = isLive
+        ? 'engine-pill engine-live-preview'
+        : isDiff
+          ? 'engine-pill engine-ge-tab'
+          : enginePillMeta('cli', d.engine).cls;
+      els.swarmDrawerModePill.textContent = isLive ? t('swarm.drawerLivePill') : isDiff ? 'WORKTREE DIFF' : 'CLI LOGS';
     }
     if (els.swarmDrawerTitle) {
-      els.swarmDrawerTitle.textContent = d.name ? `${d.name} (${d.engine || 'cli'})` : d.runId || '--';
+      els.swarmDrawerTitle.textContent = d.name
+        ? `${d.name} (${d.engine || (isLive ? 'GE Tab' : 'cli')})`
+        : d.workerName || d.runId || '--';
     }
     if (els.swarmDrawerBranchChip) {
       if (d.branch) {
@@ -2702,17 +2870,27 @@
       els.swarmDrawerMeta.textContent = d.meta || '';
     }
     if (els.swarmDrawerPre) {
-      els.swarmDrawerPre.textContent = d.loading ? t('swarm.drawerLoading') : d.content || t('swarm.drawerEmpty');
+      const pre = els.swarmDrawerPre;
+      const wasNearBottom = isLive && pre.scrollHeight - pre.scrollTop - pre.clientHeight <= 48;
+      const nextText = d.loading ? t('swarm.drawerLoading') : d.content || t('swarm.drawerEmpty');
+      if (pre.textContent !== nextText) {
+        pre.textContent = nextText;
+        if (wasNearBottom) {
+          pre.scrollTop = pre.scrollHeight;
+        }
+      }
     }
   }
 
   async function openCliLogsDrawer(run, silent) {
     if (!run || !run.runId) return;
+    stopLiveDrawerTimer();
     state.drawer = {
       ...state.drawer,
       open: true,
       mode: 'logs',
       runId: run.runId,
+      workerName: null,
       name: run.name || run.runId,
       engine: run.engine || 'cli',
       branch: run.worktreeBranch || run.worktreePath || '',
@@ -2743,12 +2921,14 @@
 
   async function openCliDiffDrawer(run, opts) {
     if (!run || !run.runId) return;
+    stopLiveDrawerTimer();
     const hasWorktree = Boolean(run.worktreeBranch || run.worktreePath);
     state.drawer = {
       ...state.drawer,
       open: true,
       mode: 'diff',
       runId: run.runId,
+      workerName: null,
       name: run.name || run.runId,
       engine: run.engine || 'cli',
       branch: run.worktreeBranch || run.worktreePath || '',
@@ -2861,7 +3041,14 @@
   }
 
   async function refreshActiveDrawer(silent) {
-    if (!state.drawer.open || !state.drawer.runId) return;
+    if (!state.drawer.open) return;
+    if (state.drawer.mode === 'live' && state.drawer.workerName) {
+      await fetchBrowserSwarmState();
+      renderGlobalBadges();
+      renderSwarmTab();
+      return;
+    }
+    if (!state.drawer.runId) return;
     const run = (state.hubSwarm.runs || []).find(r => r && r.runId === state.drawer.runId) || {
       runId: state.drawer.runId,
       name: state.drawer.name,
@@ -3025,9 +3212,13 @@
     const errorCount =
       browserWorkers.filter(w => w.status === 'error').length +
       cliRuns.filter(r => r.status === 'failed' || r.status === 'timed_out').length;
+    const authRequiredCount = browserWorkers.filter(
+      w => String(w.status || '').toLowerCase() === 'auth_required',
+    ).length;
 
     const queuedPart = cliQueued > 0 ? t('swarm.queuedPart', { queued: cliQueued }) : '';
-    els.swarmSummaryMeta.textContent = t('swarm.summaryMeta', {
+    const authPart = authRequiredCount > 0 ? t('swarm.authCountPart', { auth: authRequiredCount }) : '';
+    els.swarmSummaryMeta.textContent = `${t('swarm.summaryMeta', {
       browserActive,
       browserMax,
       cliRunning,
@@ -3036,7 +3227,7 @@
       done: doneCount,
       err: errorCount,
       seq: state.swarm.seq,
-    });
+    })}${authPart}`;
 
     if (els.swarmKpiTabs) els.swarmKpiTabs.textContent = `${browserActive} / ${browserMax}`;
     if (els.swarmKpiCli) {
@@ -3080,7 +3271,14 @@
         branch: worker.worktreeBranch || worker.worktreePath || '',
         startedAt: worker.createdAt || worker.updatedAt || 0,
         finishedAt: st.active ? null : worker.updatedAt || worker.lastReportAt || null,
-        diffStat: worker.lastError || worker.lastReportSnippet || worker.brief || '',
+        diffStat: getBrowserWorkerSummaryText(worker),
+        diffTooltip:
+          (typeof worker.livePreview === 'string' && worker.livePreview.trim().slice(0, 600)) ||
+          worker.lastError ||
+          worker.currentActivity ||
+          worker.lastReportSnippet ||
+          worker.brief ||
+          '',
         sortTs: Number(worker.updatedAt || worker.createdAt || 0),
         raw: worker,
       });
@@ -3140,8 +3338,16 @@
     } else {
       for (const row of filtered) {
         const isClosed = row.status === 'closed' || row.status === 'cancelled';
-        const isSelected = state.drawer.open && row.kind === 'cli' && state.drawer.runId === row.raw.runId;
-        const rowClass = [isClosed ? 'swarm-row-closed' : '', isSelected ? 'swarm-row-selected' : '']
+        const isAuthRequired = row.kind === 'browser' && String(row.status || '').toLowerCase() === 'auth_required';
+        const isSelected =
+          state.drawer.open &&
+          ((row.kind === 'cli' && state.drawer.mode !== 'live' && state.drawer.runId === row.raw.runId) ||
+            (row.kind === 'browser' && state.drawer.mode === 'live' && state.drawer.workerName === row.raw.name));
+        const rowClass = [
+          isClosed ? 'swarm-row-closed' : '',
+          isAuthRequired ? 'swarm-row-auth-required' : '',
+          isSelected ? 'swarm-row-selected' : '',
+        ]
           .filter(Boolean)
           .join(' ');
         const tr = el('tr', rowClass);
@@ -3207,7 +3413,7 @@
 
         // 7. Git Diff Stat / Snippet
         const tdDiff = el('td', 'swarm-diff-cell', row.diffStat || '—');
-        if (row.diffStat) tdDiff.title = row.diffStat;
+        if (row.diffTooltip || row.diffStat) tdDiff.title = row.diffTooltip || row.diffStat;
         tr.appendChild(tdDiff);
 
         // 8. Per-row Actions
@@ -3216,11 +3422,16 @@
         if (row.kind === 'browser') {
           const worker = row.raw;
           const hasSavedChatUrl = typeof worker.chatUrl === 'string' && /^https?:\/\//i.test(worker.chatUrl.trim());
-          const openChatBtn = el('button', 'btn btn-gold btn-sm', t('swarm.btnOpenChat'));
+          const openChatBtn = el(
+            'button',
+            isAuthRequired ? 'btn btn-amber btn-sm' : 'btn btn-gold btn-sm',
+            isAuthRequired ? t('swarm.btnFocusSignIn') : t('swarm.btnOpenChat'),
+          );
           openChatBtn.type = 'button';
-          openChatBtn.disabled = worker.status === 'closed' && !hasSavedChatUrl;
-          openChatBtn.title =
-            worker.status !== 'closed'
+          openChatBtn.disabled = !isAuthRequired && worker.status === 'closed' && !hasSavedChatUrl;
+          openChatBtn.title = isAuthRequired
+            ? t('swarm.tipFocusSignIn')
+            : worker.status !== 'closed'
               ? t('swarm.tipOpenChatLive')
               : hasSavedChatUrl
                 ? t('swarm.tipOpenChatSaved', { url: worker.chatUrl.trim() })
@@ -3228,7 +3439,7 @@
           openChatBtn.addEventListener('click', async () => {
             const res = await sendRuntimeMessage({ type: 'mcp:swarm-open-chat', name: worker.name });
             if (res?.ok) {
-              if (worker.status === 'closed') {
+              if (worker.status === 'closed' || isAuthRequired) {
                 showToast(t('swarm.toastOpenChatOk', { name: worker.name }), false);
                 await loadSwarmState();
               }
@@ -3238,6 +3449,18 @@
             }
           });
           actionsWrap.appendChild(openChatBtn);
+
+          const liveBtn = el(
+            'button',
+            isSelected ? 'btn btn-live-active btn-sm' : 'btn btn-ghost btn-sm',
+            t('swarm.btnLive'),
+          );
+          liveBtn.type = 'button';
+          liveBtn.title = t('swarm.tipLivePreview');
+          liveBtn.addEventListener('click', () => {
+            openBrowserLiveDrawer(worker, false);
+          });
+          actionsWrap.appendChild(liveBtn);
 
           if (worker.status !== 'closed') {
             const closeBtn = el('button', 'btn btn-danger-soft btn-sm', t('swarm.btnClose'));
@@ -3313,6 +3536,7 @@
       }
     }
 
+    syncLivePreviewDrawerFromState();
     renderSwarmDrawer();
 
     clearNode(els.swarmBoardFeed);
@@ -3793,14 +4017,14 @@
   }
 
   function initVersion() {
-    let ver = '0.10.0';
+    let ver = '0.11.0';
     try {
       const manifest = api?.runtime?.getManifest?.();
       if (manifest?.version) {
-        ver = String(manifest.version).trim().replace(/^v/i, '') || '0.10.0';
+        ver = String(manifest.version).trim().replace(/^v/i, '') || '0.11.0';
       }
     } catch {
-      ver = '0.10.0';
+      ver = '0.11.0';
     }
     state.extVersion = ver;
     if (els.extVersionBadge) {

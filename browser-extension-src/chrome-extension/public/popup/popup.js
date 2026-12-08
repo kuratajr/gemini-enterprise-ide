@@ -150,6 +150,7 @@
     swarmWindowMode: 'background-pool',
     swarmBrowserActive: 0,
     swarmCliActive: 0,
+    swarmAuthRequired: 0,
   };
 
   /** @type {number | null} */
@@ -327,6 +328,15 @@
     const cliData = cliRes && cliRes.data && typeof cliRes.data === 'object' ? cliRes.data : cliRes;
 
     state.swarmBrowserActive = tabRes && tabRes.ok ? Math.max(0, Number(tabRes.activeCount) || 0) : 0;
+    const rawWorkers = Array.isArray(tabRes?.workers)
+      ? tabRes.workers
+      : tabRes?.workers && typeof tabRes.workers === 'object'
+        ? Object.values(tabRes.workers)
+        : [];
+    state.swarmAuthRequired =
+      tabRes && tabRes.ok
+        ? rawWorkers.filter(w => w && String(w.status || '').toLowerCase() === 'auth_required').length
+        : 0;
     if (cliRes && cliRes.ok && cliData) {
       const running = Number(cliData.running) || 0;
       const queued = Number(cliData.queued) || 0;
@@ -619,12 +629,24 @@
     if (els.popupSwarmPill && els.popupSwarmCount) {
       const browserCount = state.swarmBrowserActive || 0;
       const cliCount = state.swarmCliActive || 0;
+      const authCount = state.swarmAuthRequired || 0;
       const total = browserCount + cliCount;
-      els.popupSwarmPill.classList.remove('status-connected', 'status-standby');
-      els.popupSwarmPill.classList.add(total > 0 ? 'status-connected' : 'status-standby');
-      els.popupSwarmCount.textContent =
-        total > 0 ? `Swarm: ${total} (${browserCount}T\u00b7${cliCount}C)` : 'Swarm: 0';
-      els.popupSwarmPill.title = t('popup.swarmTitle', { total, tabs: browserCount, cli: cliCount });
+      els.popupSwarmPill.classList.remove('status-connected', 'status-connecting', 'status-standby');
+      if (authCount > 0) {
+        els.popupSwarmPill.classList.add('status-connecting');
+        els.popupSwarmCount.textContent = `Swarm: ${total} \u00b7 ${t('popup.swarmAuthShort', { count: authCount })}`;
+        els.popupSwarmPill.title = t('popup.swarmTitleAuth', {
+          total,
+          tabs: browserCount,
+          cli: cliCount,
+          auth: authCount,
+        });
+      } else {
+        els.popupSwarmPill.classList.add(total > 0 ? 'status-connected' : 'status-standby');
+        els.popupSwarmCount.textContent =
+          total > 0 ? `Swarm: ${total} (${browserCount}T\u00b7${cliCount}C)` : 'Swarm: 0';
+        els.popupSwarmPill.title = t('popup.swarmTitle', { total, tabs: browserCount, cli: cliCount });
+      }
     }
 
     if (els.resetOrbLabel && resetFeedbackTimer === null) {
@@ -892,10 +914,10 @@
     try {
       const manifest = extApi?.runtime?.getManifest?.();
       const rawVer = manifest?.version ? String(manifest.version).trim().replace(/^v/i, '') : '';
-      const version = rawVer ? `v${rawVer}` : manifest?.version_name || 'v0.10.0';
+      const version = rawVer ? `v${rawVer}` : manifest?.version_name || 'v0.11.0';
       els.versionLabel.textContent = version;
     } catch {
-      els.versionLabel.textContent = 'v0.10.0';
+      els.versionLabel.textContent = 'v0.11.0';
     }
   }
 

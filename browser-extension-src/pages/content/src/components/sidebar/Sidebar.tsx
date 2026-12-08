@@ -95,6 +95,11 @@ interface SwarmWorkerSummary {
   chatUrl?: string;
   site?: string;
   windowMode?: string;
+  brief?: string;
+  livePreview?: string;
+  currentActivity?: string;
+  lastReportSnippet?: string;
+  lastError?: string;
   createdAt?: number;
   updatedAt?: number;
 }
@@ -115,7 +120,27 @@ const QUICK_AGENT_MODEL_OPTIONS: Array<{ value: string; label: string }> = [
 
 function isSwarmWorkerActive(status?: string): boolean {
   const s = String(status || '').toLowerCase();
-  return s === 'spawning' || s === 'working' || s === 'waiting';
+  return s === 'spawning' || s === 'working' || s === 'waiting' || s === 'auth_required';
+}
+
+function extractWorkerLiveSnippet(worker: SwarmWorkerSummary, maxLen = 110): string {
+  const activity = typeof worker.currentActivity === 'string' ? worker.currentActivity.trim() : '';
+  if (activity) {
+    const compact = activity.replace(/\s+/g, ' ');
+    return compact.length > maxLen ? `${compact.slice(0, maxLen - 1)}…` : compact;
+  }
+  const rawPreview =
+    (typeof worker.livePreview === 'string' && worker.livePreview.trim()) ||
+    (typeof worker.lastReportSnippet === 'string' && worker.lastReportSnippet.trim()) ||
+    '';
+  if (!rawPreview) return '';
+  const lines = rawPreview
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(Boolean);
+  const picked = lines.length > 0 ? lines[lines.length - 1] : rawPreview;
+  const compact = picked.replace(/\s+/g, ' ');
+  return compact.length > maxLen ? `${compact.slice(0, maxLen - 1)}…` : compact;
 }
 
 function resolveWorkerDisplayModel(worker: SwarmWorkerSummary): string {
@@ -171,9 +196,9 @@ function getBrowserApi(): any {
 function getExtensionVersion(): string {
   try {
     const browserApi = getBrowserApi();
-    return String(browserApi?.runtime?.getManifest?.()?.version || '0.10.0');
+    return String(browserApi?.runtime?.getManifest?.()?.version || '0.11.0');
   } catch {
-    return '0.10.0';
+    return '0.11.0';
   }
 }
 
@@ -1958,18 +1983,38 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
                     .map(worker => {
                       const wName = worker.name || 'agent';
                       const wModel = resolveWorkerDisplayModel(worker);
+                      const wStatus = String(worker.status || 'working').toLowerCase();
+                      const isAuthReq = wStatus === 'auth_required';
+                      const snippet = extractWorkerLiveSnippet(worker, 90);
                       return (
                         <button
                           key={wName}
                           type="button"
                           onClick={() => void handleOpenAgentChat(wName)}
-                          title={bi(
-                            `Open ${wName} (${wModel} · ${worker.status || 'working'})`,
-                            `Mở ${wName} (${wModel} · ${worker.status || 'working'})`,
+                          title={
+                            isAuthReq
+                              ? bi(
+                                  `${wName}: Sign-in needed — click to focus tab and choose your Google account`,
+                                  `${wName}: Cần chọn tài khoản — bấm để mở tab và chọn tài khoản Google`,
+                                )
+                              : bi(
+                                  `Open ${wName} (${wModel} · ${wStatus})${snippet ? ` — ${snippet}` : ''}`,
+                                  `Mở ${wName} (${wModel} · ${wStatus})${snippet ? ` — ${snippet}` : ''}`,
+                                )
+                          }
+                          className={cn(
+                            'stats-chip shrink-0 cursor-pointer',
+                            isAuthReq
+                              ? 'border-amber-400/70 bg-amber-500/15 text-amber-700 dark:text-amber-300 hover:bg-amber-500/25'
+                              : 'muted hover:border-indigo-400/60',
+                          )}>
+                          {isAuthReq && (
+                            <span className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse shrink-0" aria-hidden="true" />
                           )}
-                          className="stats-chip muted shrink-0 cursor-pointer hover:border-indigo-400/60">
                           <span className="truncate max-w-[82px]">{wName}</span>
-                          <span className="opacity-70">· {wModel}</span>
+                          <span className="opacity-75">
+                            · {isAuthReq ? bi('Sign In', 'Chọn TK') : wModel}
+                          </span>
                         </button>
                       );
                     })}
@@ -2127,20 +2172,29 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
                           const wName = worker.name || 'agent';
                           const wModel = resolveWorkerDisplayModel(worker);
                           const wStatus = String(worker.status || 'closed').toLowerCase();
+                          const isAuthRequired = wStatus === 'auth_required';
                           const isLive = isSwarmWorkerActive(wStatus);
                           const savedUrl = hasValidChatUrl(worker.chatUrl);
-                          const canOpen = wStatus !== 'closed' || savedUrl;
-                          const statusColor = isLive
-                            ? 'bg-emerald-500'
-                            : wStatus === 'done'
-                              ? 'bg-amber-400'
-                              : wStatus === 'error'
-                                ? 'bg-rose-500'
-                                : 'bg-slate-400';
+                          const canOpen = isAuthRequired || wStatus !== 'closed' || savedUrl;
+                          const liveSnippet = extractWorkerLiveSnippet(worker, 120);
+                          const statusColor = isAuthRequired
+                            ? 'bg-amber-500'
+                            : isLive
+                              ? 'bg-emerald-500'
+                              : wStatus === 'done'
+                                ? 'bg-amber-400'
+                                : wStatus === 'error'
+                                  ? 'bg-rose-500'
+                                  : 'bg-slate-400';
                           return (
                             <div
                               key={wName}
-                              className="flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-md border border-slate-200/70 dark:border-white/10 bg-white/50 dark:bg-slate-900/40">
+                              className={cn(
+                                'flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-md border',
+                                isAuthRequired
+                                  ? 'border-amber-400/60 dark:border-amber-400/45 bg-amber-50/70 dark:bg-amber-500/10'
+                                  : 'border-slate-200/70 dark:border-white/10 bg-white/50 dark:bg-slate-900/40',
+                              )}>
                               <div className="min-w-0 flex-1">
                                 <div className="flex items-center gap-1.5 min-w-0">
                                   <span
@@ -2150,6 +2204,13 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
                                   <span className="text-[11px] font-medium text-slate-700 dark:text-slate-200 truncate">
                                     {wName}
                                   </span>
+                                  {isAuthRequired && (
+                                    <span
+                                      className="px-1.5 py-0.5 text-[9.5px] font-semibold leading-none rounded-full border border-amber-400/65 bg-amber-500/15 text-amber-700 dark:text-amber-300 shrink-0"
+                                      title={bi('Sign-in needed', 'Cần chọn tài khoản')}>
+                                      {bi('Sign-in needed', 'Cần chọn TK')}
+                                    </span>
+                                  )}
                                   <span
                                     className="stats-model-badge truncate max-w-[105px]"
                                     title={
@@ -2163,29 +2224,48 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
                                   </span>
                                 </div>
                                 <div className="text-[10px] text-slate-400 dark:text-slate-500 truncate">
-                                  {wStatus}
+                                  {isAuthRequired ? bi('Sign-in needed', 'Cần chọn tài khoản') : wStatus}
                                   {worker.role ? ` · ${worker.role}` : ''}
                                   {worker.site ? ` · ${worker.site}` : ''}
                                 </div>
+                                {isLive && (liveSnippet || (isAuthRequired && worker.lastError)) && (
+                                  <div
+                                    className={cn(
+                                      'text-[10px] truncate mt-0.5',
+                                      isAuthRequired
+                                        ? 'text-amber-700 dark:text-amber-300/90'
+                                        : 'text-slate-500 dark:text-slate-300/85',
+                                    )}
+                                    title={worker.currentActivity || worker.livePreview || worker.lastError || liveSnippet}>
+                                    {liveSnippet || worker.lastError}
+                                  </div>
+                                )}
                               </div>
                               <button
                                 type="button"
                                 disabled={!canOpen}
                                 onClick={() => void handleOpenAgentChat(wName)}
                                 title={
-                                  wStatus !== 'closed'
-                                    ? bi('Open or focus this New-Chat Agent', 'Mở hoặc chuyển tới New-Chat Agent này')
-                                    : savedUrl
-                                      ? bi('Re-open saved New-Chat URL', 'Mở lại liên kết New-Chat đã lưu')
-                                      : bi('Closed (no saved chatUrl)', 'Đã đóng (không có chatUrl)')
+                                  isAuthRequired
+                                    ? bi(
+                                        'Focus tab to choose your Google account and sign in',
+                                        'Mở tab để chọn tài khoản Google và đăng nhập',
+                                      )
+                                    : wStatus !== 'closed'
+                                      ? bi('Open or focus this New-Chat Agent', 'Mở hoặc chuyển tới New-Chat Agent này')
+                                      : savedUrl
+                                        ? bi('Re-open saved New-Chat URL', 'Mở lại liên kết New-Chat đã lưu')
+                                        : bi('Closed (no saved chatUrl)', 'Đã đóng (không có chatUrl)')
                                 }
                                 className={cn(
                                   'h-6 px-2 text-[10.5px] font-medium rounded-md border shrink-0 transition-colors',
-                                  canOpen
-                                    ? 'border-indigo-400/50 bg-indigo-500/10 text-indigo-600 dark:text-indigo-300 hover:bg-indigo-500/20 cursor-pointer'
-                                    : 'border-slate-200 dark:border-white/10 text-slate-400 opacity-50 cursor-not-allowed',
+                                  isAuthRequired
+                                    ? 'border-amber-400/75 bg-amber-500/20 text-amber-800 dark:text-amber-200 hover:bg-amber-500/30 cursor-pointer font-semibold'
+                                    : canOpen
+                                      ? 'border-indigo-400/50 bg-indigo-500/10 text-indigo-600 dark:text-indigo-300 hover:bg-indigo-500/20 cursor-pointer'
+                                      : 'border-slate-200 dark:border-white/10 text-slate-400 opacity-50 cursor-not-allowed',
                                 )}>
-                                {bi('Open Chat', 'Mở Chat')}
+                                {isAuthRequired ? bi('Sign In', 'Chọn TK') : bi('Open Chat', 'Mở Chat')}
                               </button>
                             </div>
                           );

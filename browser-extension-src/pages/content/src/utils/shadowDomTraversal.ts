@@ -26,7 +26,7 @@ const isOwnExtensionHost = (el: Element): boolean => {
   return false;
 };
 
-const SHADOW_ROOT_CACHE_TTL_MS = 120;
+const SHADOW_ROOT_CACHE_TTL_MS = 250;
 const MAX_COLLECTED_ROOTS = 4000;
 
 interface ShadowRootCacheEntry {
@@ -36,6 +36,10 @@ interface ShadowRootCacheEntry {
 }
 
 let shadowRootCache: ShadowRootCacheEntry | null = null;
+
+// Reusable scratch buffers for synchronous DFS walks to avoid per-walk Set/Array allocations.
+const walkVisited = new Set<ParentNode>();
+const walkStack: ParentNode[] = [];
 
 const nowMs = (): number =>
   typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
@@ -50,31 +54,53 @@ export function invalidateShadowRootCache(): void {
 
 const walkShadowRoots = (root: ParentNode): ParentNode[] => {
   const roots: ParentNode[] = [];
-  const visited = new Set<ParentNode>();
-  const stack: ParentNode[] = [root];
+  walkVisited.clear();
+  walkStack.length = 0;
+  walkStack.push(root);
 
-  while (stack.length > 0 && roots.length < MAX_COLLECTED_ROOTS) {
-    const current = stack.pop()!;
-    if (visited.has(current)) continue;
-    visited.add(current);
-    roots.push(current);
+  try {
+    while (walkStack.length > 0 && roots.length < MAX_COLLECTED_ROOTS) {
+      const current = walkStack.pop()!;
+      if (walkVisited.has(current)) continue;
+      walkVisited.add(current);
+      roots.push(current);
 
-    let elements: ArrayLike<Element>;
-    try {
-      elements = current.querySelectorAll('*');
-    } catch {
-      continue;
-    }
-    // Push in reverse document order so pops visit hosts in pre-order DFS document order.
-    for (let i = elements.length - 1; i >= 0; i--) {
-      const el = elements[i];
-      const sr = el.shadowRoot;
-      if (sr && !visited.has(sr) && !isOwnExtensionHost(el)) {
-        stack.push(sr);
+      let elements: ArrayLike<Element>;
+      try {
+        elements = current.querySelectorAll('*');
+      } catch {
+        continue;
       }
+      // Push in reverse document order so pops visit hosts in pre-order DFS document order.
+      for (let i = elements.length - 1; i >= 0; i--) {
+        const el = elements[i];
+        const sr = el.shadowRoot;
+        if (sr && !walkVisited.has(sr) && !isOwnExtensionHost(el)) {
+          walkStack.push(sr);
+        }
+      }
+    }
+  } finally {
+    walkVisited.clear();
+    walkStack.length = 0;
+  }
+
+  return roots;
+};
+
+/**
+ * Internal read-only accessor for the default `document` root list. Avoids copying the cached
+ * array on read-only internal traversals (`querySelectorDeep` / `querySelectorAllDeep`).
+ */
+const getCachedDocumentShadowRoots = (root: ParentNode, bypassCache: boolean = false): readonly ParentNode[] => {
+  if (!bypassCache && shadowRootCache && shadowRootCache.root === root) {
+    if (nowMs() - shadowRootCache.at < SHADOW_ROOT_CACHE_TTL_MS) {
+      return shadowRootCache.roots;
     }
   }
 
+  const roots = walkShadowRoots(root);
+  shadowRootCache = { root, roots, at: nowMs() };
   return roots;
 };
 
@@ -83,7 +109,7 @@ const walkShadowRoots = (root: ParentNode): ParentNode[] => {
  * cycles, bounded at 4000 roots) in pre-order DFS document order. Each element belongs to exactly
  * one root tree, so one walk is O(N) in page elements.
  *
- * For the default `document` root the list is cached for 120 ms so several deep queries within one
+ * For the default `document` root the list is cached for 250 ms so several deep queries within one
  * tick share a single walk. The cache is dropped when `createDeepShadowObserver` attaches a new
  * ShadowRoot or `invalidateShadowRootCache()` is called; detached roots are filtered from cached
  * results. `bypassCache` forces a fresh walk (and refreshes the cache for `document`).
@@ -94,19 +120,31 @@ export function collectShadowRoots(
 ): ParentNode[] {
   if (!root) return [];
 
-  const cacheable = isDefaultDocumentRoot(root);
-  if (cacheable && !bypassCache && shadowRootCache && shadowRootCache.root === root) {
-    if (nowMs() - shadowRootCache.at < SHADOW_ROOT_CACHE_TTL_MS) {
-      return shadowRootCache.roots.filter(r => r === root || (r as unknown as Node).isConnected !== false);
+  if (isDefaultDocumentRoot(root)) {
+    const cached = getCachedDocumentShadowRoots(root, bypassCache);
+    const len = cached.length;
+    let hasDetached = false;
+    for (let i = 0; i < len; i++) {
+      const r = cached[i];
+      if (r !== root && (r as unknown as Node).isConnected === false) {
+        hasDetached = true;
+        break;
+      }
     }
+    if (!hasDetached) {
+      return cached.slice();
+    }
+    const out: ParentNode[] = [];
+    for (let i = 0; i < len; i++) {
+      const r = cached[i];
+      if (r === root || (r as unknown as Node).isConnected !== false) {
+        out.push(r);
+      }
+    }
+    return out;
   }
 
-  const roots = walkShadowRoots(root);
-  if (cacheable) {
-    shadowRootCache = { root, roots, at: nowMs() };
-    return roots.slice();
-  }
-  return roots;
+  return walkShadowRoots(root);
 }
 
 /**
@@ -120,10 +158,12 @@ export function querySelectorDeep<T extends Element = HTMLElement>(
   if (!root) return null;
 
   if (isDefaultDocumentRoot(root)) {
-    const roots = collectShadowRoots(root);
+    const roots = getCachedDocumentShadowRoots(root);
     for (let i = 0; i < roots.length; i++) {
+      const r = roots[i];
+      if (r !== root && (r as unknown as Node).isConnected === false) continue;
       try {
-        const hit = roots[i].querySelector<T>(selector);
+        const hit = r.querySelector<T>(selector);
         if (hit) return hit;
       } catch {
         return null;
@@ -174,10 +214,12 @@ export function querySelectorAllDeep<T extends Element = HTMLElement>(
   const seen = new Set<Element>();
 
   if (isDefaultDocumentRoot(root)) {
-    const roots = collectShadowRoots(root);
+    const roots = getCachedDocumentShadowRoots(root);
     for (let r = 0; r < roots.length; r++) {
+      const currentRoot = roots[r];
+      if (currentRoot !== root && (currentRoot as unknown as Node).isConnected === false) continue;
       try {
-        const matches = roots[r].querySelectorAll<T>(selector);
+        const matches = currentRoot.querySelectorAll<T>(selector);
         for (let i = 0; i < matches.length; i++) {
           const m = matches[i];
           if (!seen.has(m)) {

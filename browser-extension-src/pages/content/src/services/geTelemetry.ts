@@ -139,9 +139,9 @@ interface ActiveTurnTracker {
 
 const CHARS_PER_TOKEN = 3.5;
 const DEFAULT_MAX_CONTEXT_TOKENS = 1_000_000;
-const ACTIVE_POLL_INTERVAL_MS = 250;
+const ACTIVE_POLL_INTERVAL_MS = 450;
 const ACTIVE_HEAVY_SCAN_INTERVAL_MS = 1000;
-const IDLE_POLL_INTERVAL_MS = 2000;
+const IDLE_POLL_INTERVAL_MS = 5000;
 const STOP_SETTLE_MS = 250;
 const NO_STOP_IDLE_COMPLETE_MS = 1800;
 const MAX_TURN_TIMEOUT_MS = 180_000;
@@ -164,8 +164,9 @@ const MODEL_CONTEXT_LIMITS: Array<{ pattern: RegExp; maxTokens: number }> = [
 const listeners = new Set<(state: LiveSessionTelemetry) => void>();
 
 let running = false;
-let activePollTimer: ReturnType<typeof setInterval> | null = null;
-let idlePollTimer: ReturnType<typeof setInterval> | null = null;
+let activePollTimer: ReturnType<typeof setTimeout> | null = null;
+let idlePollTimer: ReturnType<typeof setTimeout> | null = null;
+let visibilityChangeHandler: (() => void) | null = null;
 let unsubSpaRoute: (() => void) | null = null;
 let activeTurn: ActiveTurnTracker | null = null;
 let lastConcreteSessionId: string | null = null;
@@ -189,6 +190,10 @@ let state: LiveSessionTelemetry = {
 
 function isBrowser(): boolean {
   return typeof window !== 'undefined' && typeof document !== 'undefined' && typeof location !== 'undefined';
+}
+
+function isPageHidden(): boolean {
+  return typeof document !== 'undefined' && document.visibilityState === 'hidden';
 }
 
 function estimateTokens(charCount: number): number {
@@ -552,6 +557,7 @@ function checkSessionSwitch(): void {
         isStreaming: false,
         rateLimitedMessage: null,
       });
+      scheduleIdlePoll();
     }
     lastConcreteSessionId = sessionId;
   } else if (lastConcreteSessionId) {
@@ -569,11 +575,13 @@ function checkSessionSwitch(): void {
       rateLimitedMessage: null,
       sessionTurns: 0,
     });
+    scheduleIdlePoll();
   }
 }
 
 function refreshIdleSnapshot(): void {
   if (!isBrowser() || !isGeminiBusinessHost()) return;
+  if (isPageHidden() && activeTurn === null) return;
   checkSessionSwitch();
 
   // Single-pass root collection shared across all idle telemetry scans for this tick.
@@ -613,10 +621,37 @@ function sendUsageEvent(event: UsageEventRecord): void {
 }
 
 function stopActivePoll(): void {
-  if (activePollTimer) {
-    clearInterval(activePollTimer);
+  if (activePollTimer !== null) {
+    clearTimeout(activePollTimer);
     activePollTimer = null;
   }
+}
+
+function stopIdlePoll(): void {
+  if (idlePollTimer !== null) {
+    clearTimeout(idlePollTimer);
+    idlePollTimer = null;
+  }
+}
+
+function scheduleActivePoll(): void {
+  stopActivePoll();
+  if (!running || activeTurn === null) return;
+  activePollTimer = setTimeout(() => {
+    activePollTimer = null;
+    pollActiveTurn();
+  }, ACTIVE_POLL_INTERVAL_MS);
+}
+
+function scheduleIdlePoll(): void {
+  stopIdlePoll();
+  if (!running || activeTurn !== null || isPageHidden()) return;
+  idlePollTimer = setTimeout(() => {
+    idlePollTimer = null;
+    if (!running || activeTurn !== null || isPageHidden()) return;
+    refreshIdleSnapshot();
+    scheduleIdlePoll();
+  }, IDLE_POLL_INTERVAL_MS);
 }
 
 function finalizeActiveTurn(completedAt: number, existingTick?: TickRoots): void {
@@ -680,6 +715,8 @@ function finalizeActiveTurn(completedAt: number, existingTick?: TickRoots): void
     rateLimitedMessage: turn.rateLimited ? (turn.errorSnippet ?? state.rateLimitedMessage) : null,
     sessionTurns: Math.max(turnCount, state.sessionTurns + (estOutTokens > 0 || turn.rateLimited ? 1 : 0)),
   });
+
+  scheduleIdlePoll();
 }
 
 function pollActiveTurn(): void {
@@ -688,7 +725,7 @@ function pollActiveTurn(): void {
     return;
   }
 
-  // Single-pass root snapshot shared across every scan in this 250ms streaming tick.
+  // Single-pass root snapshot shared across every scan in this 450ms streaming tick.
   const tick = captureTickRoots();
   const now = Date.now();
   const stopVisible = isStopButtonPresent(tick.pageRoots);
@@ -777,7 +814,10 @@ function pollActiveTurn(): void {
 
   if (stopSettled || grewWithoutStop || rateLimitSettled || timedOut) {
     finalizeActiveTurn(now, tick);
+    return;
   }
+
+  scheduleActivePoll();
 }
 
 export function getLiveSessionTelemetry(): LiveSessionTelemetry {
@@ -804,15 +844,36 @@ export function startGeTelemetry(): void {
   const { sessionId, isConcrete } = extractSessionIdFromLocation();
   lastConcreteSessionId = isConcrete ? sessionId : null;
 
-  syncActiveAccount(true);
-  refreshIdleSnapshot();
-  idlePollTimer = setInterval(refreshIdleSnapshot, IDLE_POLL_INTERVAL_MS);
+  if (!isPageHidden()) {
+    syncActiveAccount(true);
+    refreshIdleSnapshot();
+    scheduleIdlePoll();
+  }
+
+  if (!visibilityChangeHandler && typeof document.addEventListener === 'function') {
+    visibilityChangeHandler = () => {
+      if (!running) return;
+      if (document.visibilityState === 'hidden') {
+        if (activeTurn === null) {
+          stopIdlePoll();
+        }
+      } else if (document.visibilityState === 'visible') {
+        if (activeTurn === null) {
+          refreshIdleSnapshot();
+          scheduleIdlePoll();
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', visibilityChangeHandler);
+  }
 
   if (!unsubSpaRoute) {
     unsubSpaRoute = registerSpaRouteListener(() => {
       if (!running) return;
       checkSessionSwitch();
-      syncActiveAccount(false);
+      if (!isPageHidden() || activeTurn !== null) {
+        syncActiveAccount(false);
+      }
     });
   }
 }
@@ -820,9 +881,10 @@ export function startGeTelemetry(): void {
 export function stopGeTelemetry(): void {
   running = false;
   stopActivePoll();
-  if (idlePollTimer) {
-    clearInterval(idlePollTimer);
-    idlePollTimer = null;
+  stopIdlePoll();
+  if (visibilityChangeHandler && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+    document.removeEventListener('visibilitychange', visibilityChangeHandler);
+    visibilityChangeHandler = null;
   }
   if (unsubSpaRoute) {
     unsubSpaRoute();
@@ -892,8 +954,8 @@ export function noteGeTurnSubmitted(): void {
     rateLimitedMessage: null,
   });
 
-  stopActivePoll();
-  activePollTimer = setInterval(pollActiveTurn, ACTIVE_POLL_INTERVAL_MS);
+  stopIdlePoll();
+  scheduleActivePoll();
 }
 
 export function noteGeToolResult(toolName: string, ok: boolean): void {

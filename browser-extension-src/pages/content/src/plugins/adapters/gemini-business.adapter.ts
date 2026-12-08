@@ -31,6 +31,7 @@ import {
   type LiveSessionTelemetry,
 } from '../../services/geTelemetry';
 import { ChatLayoutController } from '../../services/chatLayoutOptimizer';
+import { NativeAgentsRailController } from '../../services/nativeAgentsRail';
 import {
   ensureTabBackgroundKeepalive,
   releaseTabBackgroundKeepalive,
@@ -84,8 +85,13 @@ const INTERNAL_ADAPTER_TOOL_NAMES = new Set(['insertText', 'submitForm', 'attach
 const SWARM_SETTLE_MS = 300;
 const SWARM_POLL_INTERVAL_MS = 60;
 const SWARM_REPORT_MAX_CHARS = 12000;
+const SWARM_PROGRESS_THROTTLE_MS = 700;
+const SWARM_PROGRESS_MAX_CHARS = 8000;
 const SWARM_KEEPALIVE_PORT_NAME = 'mcp-swarm-worker-keepalive';
 const SWARM_KEEPALIVE_PING_MS = 20_000;
+const ACTIVE_ACCOUNT_EMAIL_STORAGE_KEY = 'mcp_ge_active_account_email';
+const ACCOUNT_EMAIL_RE = /([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/;
+const ACCOUNT_TRIGGER_SELECTOR = 'button.account-trigger';
 const SEARCH_BAR_SELECTOR = 'ucs-search-bar';
 const STOP_BUTTON_SELECTOR = '.send-button.stop';
 const ACTIONS_GAP_SELECTOR = 'div.actions-gap';
@@ -145,7 +151,10 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
   private injectedStyleElements = new Set<HTMLStyleElement>();
   private storeUnsubscribers: Array<() => void> = [];
   private telemetryUnsubscriber: (() => void) | null = null;
+  private lastPersistedAccountEmail: string | null = null;
+  private lastAccountEmailCheckKey: string = '';
   private readonly chatLayout = new ChatLayoutController();
+  private readonly nativeAgentsRail = new NativeAgentsRailController();
 
   // Swarm Worker Tab Runner state (in-memory per worker tab)
   private swarmWorker: SwarmWorkerAssignment | null = null;
@@ -251,6 +260,9 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
     this.setupSwarmWorkerRunner();
     this.setupDiagnosticsWindowListeners();
     this.chatLayout.start('business');
+    if (!this.swarmWorker) {
+      this.nativeAgentsRail.start('business');
+    }
 
     this.context.eventBus.emit('adapter:activated', {
       pluginName: this.name,
@@ -281,6 +293,9 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
     this.cleanupUIIntegration();
     this.removeInjectedStyles();
     this.chatLayout.stop();
+    this.nativeAgentsRail.stop();
+    this.lastPersistedAccountEmail = null;
+    this.lastAccountEmailCheckKey = '';
     this.cleanupStoreEventListeners();
     inputChips.teardown();
 
@@ -311,6 +326,9 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
     this.cleanupUIIntegration();
     this.removeInjectedStyles();
     this.chatLayout.stop();
+    this.nativeAgentsRail.stop();
+    this.lastPersistedAccountEmail = null;
+    this.lastAccountEmailCheckKey = '';
     this.cleanupStoreEventListeners();
     inputChips.teardown();
 
@@ -2255,7 +2273,75 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
     if (this.telemetryUnsubscriber) return;
     this.telemetryUnsubscriber = subscribeLiveTelemetry(snapshot => {
       this.updateTelemetryPill(snapshot);
+      this.captureAndPersistActiveAccountEmail(snapshot);
     });
+  }
+
+  private extractEmailCandidate(raw: string | null | undefined): string | null {
+    if (!raw) return null;
+    const match = ACCOUNT_EMAIL_RE.exec(raw);
+    return match?.[1] ? match[1].trim().toLowerCase() : null;
+  }
+
+  private detectActiveAccountEmail(telemetryLabel?: string): string | null {
+    const fromTelemetry = this.extractEmailCandidate(telemetryLabel);
+    if (fromTelemetry) return fromTelemetry;
+
+    if (typeof document !== 'undefined') {
+      const trigger = querySelectorDeep<HTMLElement>(ACCOUNT_TRIGGER_SELECTOR);
+      if (trigger) {
+        const candidates = [
+          trigger.getAttribute('aria-label'),
+          trigger.getAttribute('title'),
+          trigger.getAttribute('data-email'),
+          trigger.textContent,
+        ];
+        for (const candidate of candidates) {
+          const email = this.extractEmailCandidate(candidate);
+          if (email) return email;
+        }
+      }
+    }
+
+    if (typeof window !== 'undefined') {
+      try {
+        const params = new URLSearchParams(window.location.search || '');
+        const fromParams =
+          this.extractEmailCandidate(params.get('authuser')) ??
+          this.extractEmailCandidate(params.get('login_hint'));
+        if (fromParams) return fromParams;
+      } catch {
+        // ignore invalid URL search params
+      }
+    }
+
+    return null;
+  }
+
+  private captureAndPersistActiveAccountEmail(snapshot?: LiveSessionTelemetry): void {
+    const accountKey = snapshot ? `${snapshot.accountId}|${snapshot.accountLabel}` : '';
+    if (this.lastPersistedAccountEmail && accountKey && accountKey === this.lastAccountEmailCheckKey) {
+      return;
+    }
+    if (accountKey) {
+      this.lastAccountEmailCheckKey = accountKey;
+    }
+
+    const email = this.detectActiveAccountEmail(snapshot?.accountLabel);
+    if (!email || email === this.lastPersistedAccountEmail) return;
+
+    this.lastPersistedAccountEmail = email;
+    try {
+      const browserApi: any = (globalThis as any).browser ?? (globalThis as any).chrome;
+      if (browserApi?.storage?.local?.set) {
+        const p = browserApi.storage.local.set({ [ACTIVE_ACCOUNT_EMAIL_STORAGE_KEY]: email });
+        if (p && typeof (p as Promise<unknown>).catch === 'function') {
+          (p as Promise<unknown>).catch(() => undefined);
+        }
+      }
+    } catch {
+      // best-effort persistence
+    }
   }
 
   private cleanupTelemetrySubscription(): void {
@@ -2342,7 +2428,11 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
       }
 
       this.telemetryPillElement = pill;
-      this.updateTelemetryPill(getLiveSessionTelemetry());
+      const telemetrySnapshot = getLiveSessionTelemetry();
+      this.updateTelemetryPill(telemetrySnapshot);
+      if (!this.lastPersistedAccountEmail) {
+        this.captureAndPersistActiveAccountEmail(telemetrySnapshot);
+      }
     } catch (error) {
       this.context.logger.debug('Failed to inject GeminiBusiness telemetry pill:', error);
     }
@@ -2544,6 +2634,7 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
 
             this.swarmWorker = assignment;
             this.selectedSwarmModel = null;
+            this.nativeAgentsRail.stop();
             this.openSwarmKeepalivePort();
             this.mountSwarmWorkerBadge(assignment.workerName, 'working');
             this.enableInMemoryWorkerAutomation();
@@ -3465,6 +3556,32 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
     return (win.__mcpExecPending || 0) + (win.__mcpAutoExecScheduled || 0);
   }
 
+  private sendSwarmWorkerProgress(workerName: string, text: string, currentActivity: string): void {
+    try {
+      const browserApi: any = (globalThis as any).browser ?? (globalThis as any).chrome;
+      if (browserApi?.runtime?.id && typeof browserApi.runtime.sendMessage === 'function') {
+        const selectedModel = this.selectedSwarmModel ?? this.readCurrentSelectedModel();
+        if (selectedModel && !this.selectedSwarmModel) {
+          this.selectedSwarmModel = selectedModel;
+        }
+        const chatUrl = typeof window !== 'undefined' ? window.location.href : undefined;
+        const p = browserApi.runtime.sendMessage({
+          type: 'mcp:swarm-worker-progress',
+          workerName,
+          text: text.slice(0, SWARM_PROGRESS_MAX_CHARS),
+          currentActivity,
+          ...(selectedModel ? { selectedModel } : {}),
+          ...(chatUrl ? { chatUrl } : {}),
+        });
+        if (p && typeof (p as Promise<unknown>).catch === 'function') {
+          (p as Promise<unknown>).catch(() => undefined);
+        }
+      }
+    } catch {
+      // ignore invalidated context
+    }
+  }
+
   private sendSwarmWorkerReport(workerName: string, text: string, isDone: boolean, error?: string): void {
     try {
       const browserApi: any = (globalThis as any).browser ?? (globalThis as any).chrome;
@@ -3625,6 +3742,9 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
     const maxWaitMs = 300_000;
     let sawActivity = false;
     let settledSince: number | null = null;
+    let lastProgressSentAt = 0;
+    let lastProgressSnapshot = '';
+    let lastProgressActivityState = '';
 
     while (!this.swarmCancelled && this.currentStatus === 'active' && Date.now() - startAt < maxWaitMs) {
       const waitMs =
@@ -3649,9 +3769,35 @@ export class GeminiBusinessAdapter extends BaseAdapterPlugin {
       const pendingTools = this.getPendingAutomationCount();
       const summaryCount = querySelectorAllDeep('ucs-summary').length;
       const latestText = this.readLatestAssistantReplyText();
+      const hasFreshReply = summaryCount > baselineSummaryCount || latestText !== baselineReplyText;
 
-      if (stopVisible || pendingTools > 0 || summaryCount > baselineSummaryCount || latestText !== baselineReplyText) {
+      if (stopVisible || pendingTools > 0 || hasFreshReply) {
         sawActivity = true;
+      }
+
+      if (sawActivity) {
+        const activityState = pendingTools > 0 ? 'tool-running' : stopVisible ? 'streaming' : 'settling';
+        const progressText = hasFreshReply ? latestText : '';
+        const currentActivity =
+          activityState === 'tool-running'
+            ? pendingTools === 1
+              ? 'Running MCP tool...'
+              : `Running ${pendingTools} MCP tools...`
+            : activityState === 'streaming'
+              ? progressText
+                ? 'Streaming response...'
+                : 'Thinking...'
+              : 'Finalizing response...';
+        const now = Date.now();
+        if (
+          now - lastProgressSentAt >= SWARM_PROGRESS_THROTTLE_MS &&
+          (progressText !== lastProgressSnapshot || activityState !== lastProgressActivityState)
+        ) {
+          this.sendSwarmWorkerProgress(workerName, progressText, currentActivity);
+          lastProgressSentAt = now;
+          lastProgressSnapshot = progressText;
+          lastProgressActivityState = activityState;
+        }
       }
 
       if (stopVisible || pendingTools > 0) {

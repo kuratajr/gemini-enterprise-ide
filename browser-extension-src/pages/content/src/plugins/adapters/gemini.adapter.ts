@@ -15,6 +15,7 @@ import {
   normalizeChatLayoutMode,
   type ChatLayoutMode,
 } from '../../services/chatLayoutOptimizer';
+import { NativeAgentsRailController } from '../../services/nativeAgentsRail';
 import {
   bgDelay,
   bgSetTimeout,
@@ -49,6 +50,8 @@ const SWARM_WORKER_BADGE_ID = 'mcp-swarm-worker-badge';
 const SWARM_SETTLE_MS = 300;
 const SWARM_POLL_INTERVAL_MS = 60;
 const SWARM_REPORT_MAX_CHARS = 12000;
+const SWARM_PROGRESS_THROTTLE_MS = 700;
+const SWARM_PROGRESS_MAX_CHARS = 8000;
 const SWARM_KEEPALIVE_PORT_NAME = 'mcp-swarm-worker-keepalive';
 const SWARM_KEEPALIVE_PING_MS = 20_000;
 const AUTO_INJECT_SELECTION_SYNC_MS = 20;
@@ -128,8 +131,9 @@ export class GeminiAdapter extends BaseAdapterPlugin {
     | ((changes: Record<string, { oldValue?: unknown; newValue?: unknown }>, areaName: string) => void)
     | null = null;
 
-  // Pro Chat Layout optimizer controller
+  // Pro Chat Layout optimizer & Native Multi-Task Agents rail controllers
   private readonly chatLayout = new ChatLayoutController();
+  private readonly nativeAgentsRail = new NativeAgentsRailController();
 
   // First-turn MCP auto-inject state & capture listeners
   private autoInjectFirstTurn: boolean = true;
@@ -248,6 +252,9 @@ export class GeminiAdapter extends BaseAdapterPlugin {
     this.setupTelemetrySubscriptions();
     this.setupFirstTurnAutoInject();
     this.setupSwarmWorkerRunner();
+    if (!this.swarmWorker) {
+      this.nativeAgentsRail.start('gemini');
+    }
 
     // Emit activation event for store synchronization
     this.context.eventBus.emit('adapter:activated', {
@@ -271,8 +278,9 @@ export class GeminiAdapter extends BaseAdapterPlugin {
       this.bgKeepaliveAcquired = false;
     }
 
-    // Clean up layout, Swarm runner, first-turn auto-inject, telemetry & UI integration
+    // Clean up layout, Native Agents rail, Swarm runner, first-turn auto-inject, telemetry & UI integration
     this.chatLayout.stop();
+    this.nativeAgentsRail.stop();
     this.cleanupSwarmWorkerRunner();
     this.cleanupFirstTurnAutoInject();
     this.cleanupTelemetrySubscriptions();
@@ -315,6 +323,7 @@ export class GeminiAdapter extends BaseAdapterPlugin {
 
     // Final cleanup
     this.chatLayout.stop();
+    this.nativeAgentsRail.stop();
     this.cleanupSwarmWorkerRunner();
     this.cleanupFirstTurnAutoInject();
     this.cleanupTelemetrySubscriptions();
@@ -3060,6 +3069,7 @@ export class GeminiAdapter extends BaseAdapterPlugin {
             };
 
             this.swarmWorker = assignment;
+            this.nativeAgentsRail.stop();
             this.openSwarmKeepalivePort();
             this.mountSwarmWorkerBadge(assignment.workerName, 'working');
             this.enableInMemoryWorkerAutomation();
@@ -3826,6 +3836,32 @@ export class GeminiAdapter extends BaseAdapterPlugin {
     return (win.__mcpExecPending || 0) + (win.__mcpAutoExecScheduled || 0);
   }
 
+  private sendSwarmWorkerProgress(workerName: string, text: string, currentActivity: string): void {
+    try {
+      const browserApi = getBrowserApi();
+      if (browserApi?.runtime?.id && typeof browserApi.runtime.sendMessage === 'function') {
+        const activeModel = this.selectedSwarmModel ?? this.readCurrentGeminiModel();
+        if (activeModel && !this.selectedSwarmModel) {
+          this.selectedSwarmModel = activeModel;
+        }
+        const chatUrl = typeof window !== 'undefined' ? window.location.href : undefined;
+        const p = browserApi.runtime.sendMessage({
+          type: 'mcp:swarm-worker-progress',
+          workerName,
+          text: text.slice(0, SWARM_PROGRESS_MAX_CHARS),
+          currentActivity,
+          ...(activeModel ? { selectedModel: activeModel } : {}),
+          ...(chatUrl ? { chatUrl } : {}),
+        });
+        if (p && typeof (p as Promise<unknown>).catch === 'function') {
+          (p as Promise<unknown>).catch(() => undefined);
+        }
+      }
+    } catch {
+      // ignore invalidated context
+    }
+  }
+
   private sendSwarmWorkerReport(workerName: string, text: string, isDone: boolean, error?: string): void {
     try {
       const browserApi = getBrowserApi();
@@ -3902,6 +3938,9 @@ export class GeminiAdapter extends BaseAdapterPlugin {
     const maxWaitMs = 300_000;
     let sawActivity = false;
     let settledSince: number | null = null;
+    let lastProgressSentAt = 0;
+    let lastProgressSnapshot = '';
+    let lastProgressActivityState = '';
 
     while (!this.swarmCancelled && this.currentStatus === 'active' && Date.now() - startAt < maxWaitMs) {
       const waitMs =
@@ -3926,9 +3965,35 @@ export class GeminiAdapter extends BaseAdapterPlugin {
       const pendingTools = this.getPendingAutomationCount();
       const responseCount = this.getAssistantResponseCount();
       const latestText = this.readLatestAssistantReplyText();
+      const hasFreshReply = responseCount > baselineResponseCount || latestText !== baselineReplyText;
 
-      if (generating || pendingTools > 0 || responseCount > baselineResponseCount || latestText !== baselineReplyText) {
+      if (generating || pendingTools > 0 || hasFreshReply) {
         sawActivity = true;
+      }
+
+      if (sawActivity) {
+        const activityState = pendingTools > 0 ? 'tool-running' : generating ? 'streaming' : 'settling';
+        const progressText = hasFreshReply ? latestText : '';
+        const currentActivity =
+          activityState === 'tool-running'
+            ? pendingTools === 1
+              ? 'Running MCP tool...'
+              : `Running ${pendingTools} MCP tools...`
+            : activityState === 'streaming'
+              ? progressText
+                ? 'Streaming response...'
+                : 'Thinking...'
+              : 'Finalizing response...';
+        const now = Date.now();
+        if (
+          now - lastProgressSentAt >= SWARM_PROGRESS_THROTTLE_MS &&
+          (progressText !== lastProgressSnapshot || activityState !== lastProgressActivityState)
+        ) {
+          this.sendSwarmWorkerProgress(workerName, progressText, currentActivity);
+          lastProgressSentAt = now;
+          lastProgressSnapshot = progressText;
+          lastProgressActivityState = activityState;
+        }
       }
 
       if (generating || pendingTools > 0) {

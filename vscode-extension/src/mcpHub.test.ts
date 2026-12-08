@@ -323,7 +323,7 @@ test('SSE MCP Hub serves /health, /sse -> /message, all 10 tools, Bearer bridge,
     assert.equal(healthRes.status, 200);
     const healthJson = (await healthRes.json()) as Record<string, unknown>;
     assert.equal(healthJson.ok, true);
-    assert.equal(healthJson.version, '0.10.0');
+    assert.equal(healthJson.version, '0.11.0');
     assert.equal(healthJson.role, 'leader');
     assert.equal(healthJson.builtInTools, 40);
     assert.equal(healthJson.aggregatedTools, 0);
@@ -628,7 +628,7 @@ test('dual-stack loopback: /health and /sse work on 127.0.0.1, localhost, and [:
       assert.equal(res.status, 200, `GET ${url} should return 200`);
       const body = (await res.json()) as { ok: boolean; version: string; role: string; port: number; tools: number };
       assert.equal(body.ok, true);
-      assert.equal(body.version, '0.10.0');
+      assert.equal(body.version, '0.11.0');
       assert.equal(body.role, 'leader');
       assert.equal(body.port, port);
       assert.equal(body.tools, 40);
@@ -649,7 +649,7 @@ test('dual-stack loopback: /health and /sse work on 127.0.0.1, localhost, and [:
       clientInfo: { name: 'dual-stack-localhost-client', version: '1.0.0' },
     });
     assert.equal((localhostInit.serverInfo as { name: string; version: string }).name, 'gemini-enterprise-ide');
-    assert.equal((localhostInit.serverInfo as { name: string; version: string }).version, '0.10.0');
+    assert.equal((localhostInit.serverInfo as { name: string; version: string }).version, '0.11.0');
     localhostClient.close();
     localhostClient = null;
 
@@ -662,7 +662,7 @@ test('dual-stack loopback: /health and /sse work on 127.0.0.1, localhost, and [:
         clientInfo: { name: 'dual-stack-ipv6-client', version: '1.0.0' },
       });
       assert.equal((ipv6Init.serverInfo as { name: string; version: string }).name, 'gemini-enterprise-ide');
-      assert.equal((ipv6Init.serverInfo as { name: string; version: string }).version, '0.10.0');
+      assert.equal((ipv6Init.serverInfo as { name: string; version: string }).version, '0.11.0');
       ipv6Client.close();
       ipv6Client = null;
     }
@@ -852,7 +852,7 @@ test('McpAggregator connects local stdio mock server, namespaces mock.ping, isol
       extraServers: Array<{ name: string; transport: string; status: string; toolCount: number; lastError: string | null }>;
     };
     assert.equal(health.ok, true);
-    assert.equal(health.version, '0.10.0');
+    assert.equal(health.version, '0.11.0');
     assert.equal(health.builtInTools, 40);
     assert.equal(health.aggregatedTools, 1);
     assert.equal(health.tools, 41);
@@ -1446,7 +1446,7 @@ test('v0.4.0 5-Layer HTTP Security: Host guard, Origin CSRF 403, /v1/pair, Beare
     };
     assert.equal(pairJson.ok, true);
     assert.match(pairJson.token, /^[0-9a-f]{64}$/);
-    assert.equal(pairJson.version, '0.10.0');
+    assert.equal(pairJson.version, '0.11.0');
     assert.equal(pairJson.port, st.port);
     assert.equal(pairJson.authRequired, true);
 
@@ -1468,7 +1468,7 @@ test('v0.4.0 5-Layer HTTP Security: Host guard, Origin CSRF 403, /v1/pair, Beare
       security: { blockedOrigins: number; blockedAuth: number };
     };
     assert.equal(infoJson.ok, true);
-    assert.equal(infoJson.version, '0.10.0');
+    assert.equal(infoJson.version, '0.11.0');
     assert.equal(infoJson.platform, process.platform);
     assert.equal(infoJson.arch, process.arch);
     assert.equal(infoJson.hostMode, 'vscode');
@@ -2525,14 +2525,14 @@ test('v0.6.0 daemon hostMode, shared config.json hot-reload, project_diagnostics
   try {
     const status = await hub.start();
     assert.equal(status.role, 'leader');
-    assert.equal(status.version, '0.10.0');
+    assert.equal(status.version, '0.11.0');
     assert.equal(status.hostMode, 'daemon');
     assert.equal(status.platform, process.platform);
     assert.equal(status.arch, process.arch);
 
-    // 1. GET /health & GET /v1/bridge/info expose v0.10.0 daemon metadata
+    // 1. GET /health & GET /v1/bridge/info expose v0.11.0 daemon metadata
     const health = (await (await fetch(`http://127.0.0.1:${status.port}/health`)).json()) as Record<string, unknown>;
-    assert.equal(health.version, '0.10.0');
+    assert.equal(health.version, '0.11.0');
     assert.equal(health.builtInTools, 40);
     assert.equal(health.platform, process.platform);
     assert.equal(health.arch, process.arch);
@@ -2540,7 +2540,7 @@ test('v0.6.0 daemon hostMode, shared config.json hot-reload, project_diagnostics
     assert.equal(health.activeEditor, 'nvim');
 
     const info = (await (await fetch(`http://127.0.0.1:${status.port}/v1/bridge/info`)).json()) as Record<string, unknown>;
-    assert.equal(info.version, '0.10.0');
+    assert.equal(info.version, '0.11.0');
     assert.equal(info.builtInTools, 40);
     assert.equal(info.toolCount, 40);
     assert.equal(info.platform, process.platform);
@@ -2744,7 +2744,7 @@ test('v0.7.0 HubSwarmAgentPool: swarm_cli_status/spawn/wait/logs/cancel & auth-g
   try {
     const st = await hub.start();
     assert.equal(st.role, 'leader');
-    assert.equal(st.version, '0.10.0');
+    assert.equal(st.version, '0.11.0');
     const base = `http://127.0.0.1:${st.port}`;
 
     // 1. Pair to obtain Bearer token & verify unauthenticated REST /swarm/agents is blocked (401)
@@ -2755,7 +2755,7 @@ test('v0.7.0 HubSwarmAgentPool: swarm_cli_status/spawn/wait/logs/cancel & auth-g
     assert.equal(pairRes.status, 200);
     const pairJson = (await pairRes.json()) as { ok: boolean; token: string; version: string };
     assert.equal(pairJson.ok, true);
-    assert.equal(pairJson.version, '0.10.0');
+    assert.equal(pairJson.version, '0.11.0');
     const authHeaders = { Authorization: `Bearer ${pairJson.token}` };
 
     // 2. GET /health includes swarmAgents summary
@@ -2764,7 +2764,7 @@ test('v0.7.0 HubSwarmAgentPool: swarm_cli_status/spawn/wait/logs/cancel & auth-g
       builtInTools: number;
       swarmAgents: { maxConcurrent: number; queued: number; running: number; completed: number; total: number };
     };
-    assert.equal(healthJson.version, '0.10.0');
+    assert.equal(healthJson.version, '0.11.0');
     assert.equal(healthJson.builtInTools, 40);
     assert.equal(healthJson.swarmAgents.maxConcurrent, 4);
     assert.equal(healthJson.swarmAgents.total, 0);
@@ -3033,7 +3033,7 @@ test('v0.8.0 HubFastEngine: repo_read_files parallel read, line ranges, .env blo
   try {
     const st = await hub.start();
     assert.equal(st.role, 'leader');
-    assert.equal(st.version, '0.10.0');
+    assert.equal(st.version, '0.11.0');
     const base = `http://127.0.0.1:${st.port}`;
 
     // 1. repo_list_files uses fast engine ('rg' or 'node'), finds nested files, hides .env, and hits dir cache on 2nd call
@@ -3149,7 +3149,7 @@ test('v0.8.0 HubFastEngine: repo_read_files parallel read, line ranges, .env blo
       fastCache: { entries: number; hits: number; misses: number; totalBytes: number };
       security: { blockedPaths: number; redactedSecrets: number };
     };
-    assert.equal(health1.version, '0.10.0');
+    assert.equal(health1.version, '0.11.0');
     assert.equal(health1.builtInTools, 40);
     assert.ok(health1.fastCache.entries >= 2, `Expected >=2 cached entries, got ${JSON.stringify(health1.fastCache)}`);
     assert.ok(health1.fastCache.hits >= 3, `Expected >=3 cache hits, got ${JSON.stringify(health1.fastCache)}`);

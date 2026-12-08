@@ -37,6 +37,7 @@ import {
   isSwarmVirtualTool,
   executeSwarmTool,
   handleSwarmWorkerReady,
+  handleSwarmWorkerProgress,
   handleSwarmWorkerReport,
   getSwarmDashboardState,
   stopAllSwarmWorkers,
@@ -1587,6 +1588,23 @@ api?.runtime?.onMessage?.addListener?.((message: any, sender: RuntimeMessageSend
     return true;
   }
 
+  if (message.type === 'mcp:swarm-worker-progress') {
+    const body = message.payload && typeof message.payload === 'object' ? message.payload : message;
+    handleSwarmWorkerProgress(
+      {
+        ...(typeof body.workerName === 'string' ? { workerName: body.workerName } : {}),
+        ...(typeof body.text === 'string' ? { text: body.text } : {}),
+        ...(typeof body.currentActivity === 'string' ? { currentActivity: body.currentActivity } : {}),
+        ...(typeof body.selectedModel === 'string' ? { selectedModel: body.selectedModel } : {}),
+        ...(typeof body.chatUrl === 'string' ? { chatUrl: body.chatUrl } : {}),
+      },
+      sender,
+    )
+      .then(result => sendResponse(result))
+      .catch(e => sendResponse({ ok: false, error: e instanceof Error ? e.message : String(e) }));
+    return true;
+  }
+
   if (message.type === 'mcp:swarm-worker-report') {
     const body = message.payload && typeof message.payload === 'object' ? message.payload : message;
     handleSwarmWorkerReport(
@@ -1644,11 +1662,52 @@ api?.runtime?.onMessage?.addListener?.((message: any, sender: RuntimeMessageSend
     return true;
   }
 
+  if (message.type === 'mcp:swarm-post') {
+    (async () => {
+      const body = message.payload && typeof message.payload === 'object' ? message.payload : message;
+      const target = typeof body.target === 'string' ? body.target : '';
+      const text = typeof body.message === 'string' ? body.message : '';
+      const toolRes = await executeSwarmTool('swarm_post', { target, message: text }, sender);
+      const rawText = Array.isArray(toolRes?.content)
+        ? toolRes.content
+            .filter((c: any) => c?.type === 'text' && typeof c.text === 'string')
+            .map((c: any) => c.text)
+            .join('\n')
+        : '';
+      let parsed: Record<string, any> | null = null;
+      if (rawText.trim().startsWith('{')) {
+        try {
+          parsed = JSON.parse(rawText);
+        } catch {
+          parsed = null;
+        }
+      }
+      if (parsed && typeof parsed === 'object') {
+        sendResponse({
+          ...parsed,
+          ok: toolRes?.isError !== true && parsed.ok !== false,
+        });
+        return;
+      }
+      sendResponse({
+        ok: toolRes?.isError !== true,
+        ...(toolRes?.isError ? { error: rawText || 'Failed to post swarm message' } : { result: rawText }),
+      });
+    })().catch(e => sendResponse({ ok: false, error: e instanceof Error ? e.message : String(e) }));
+    return true;
+  }
+
   if (message.type === 'mcp:swarm-spawn-tabs') {
     (async () => {
       const body = message.payload && typeof message.payload === 'object' ? message.payload : message;
       const defaultBatchModel =
         typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined;
+      const accountHint =
+        typeof body.accountHint === 'string' && body.accountHint.trim()
+          ? body.accountHint.trim()
+          : typeof body.accountEmail === 'string' && body.accountEmail.trim()
+            ? body.accountEmail.trim()
+            : undefined;
       const normalizedWorkers = Array.isArray(body.workers)
         ? body.workers.map((w: any) => {
             if (!w || typeof w !== 'object') return w;
@@ -1692,6 +1751,7 @@ api?.runtime?.onMessage?.addListener?.((message: any, sender: RuntimeMessageSend
           ...(typeof body.targetSite === 'string' && body.targetSite.trim()
             ? { targetSite: body.targetSite.trim() }
             : {}),
+          ...(accountHint ? { accountHint } : {}),
         },
         effectiveSender,
       );
@@ -2083,9 +2143,23 @@ async function handleMcpMessage(
             result = await executeBrowserTool(toolName, args || {}, sender);
           } else if (isSwarmTool) {
             logger.debug(`Executing local swarm tool: ${toolName}`);
-            const swarmArgs = (args || {}) as Record<string, unknown>;
+            const swarmArgs: Record<string, unknown> = { ...((args || {}) as Record<string, unknown>) };
             let swarmSender: SwarmMessageSender = sender;
             if (toolName === 'swarm_spawn_workers') {
+              const payloadObj = payload as Record<string, unknown>;
+              const forwardedAccountHint =
+                typeof swarmArgs.accountHint === 'string' && swarmArgs.accountHint.trim()
+                  ? swarmArgs.accountHint.trim()
+                  : typeof swarmArgs.accountEmail === 'string' && swarmArgs.accountEmail.trim()
+                    ? swarmArgs.accountEmail.trim()
+                    : typeof payloadObj.accountHint === 'string' && payloadObj.accountHint.trim()
+                      ? payloadObj.accountHint.trim()
+                      : typeof payloadObj.accountEmail === 'string' && payloadObj.accountEmail.trim()
+                        ? payloadObj.accountEmail.trim()
+                        : undefined;
+              if (forwardedAccountHint) {
+                swarmArgs.accountHint = forwardedAccountHint;
+              }
               const rawWorkers = Array.isArray(swarmArgs.workers) ? swarmArgs.workers : [];
               const firstWorker =
                 rawWorkers[0] && typeof rawWorkers[0] === 'object'

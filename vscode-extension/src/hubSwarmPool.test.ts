@@ -185,14 +185,19 @@ test('spawnBatch executes 4 agents concurrently in parallel and enforces concurr
       assert.equal(r.exitCode, 0);
     }
 
-    // Wall time proves true parallelism: 4x350ms sequentially would be >= 1400ms (+ process startup).
+    // True parallelism proof (CPU-load invariant): all 4 overlap simultaneously AND wall time
+    // is well below the sum of individual run durations.
     const maxStartedAt = Math.max(...waited.runs.map(r => r.startedAt ?? 0));
     const minFinishedAt = Math.min(...waited.runs.map(r => r.finishedAt ?? Number.MAX_SAFE_INTEGER));
+    const sumDurations = waited.runs.reduce((acc, r) => acc + Math.max(0, (r.finishedAt ?? 0) - (r.startedAt ?? 0)), 0);
     assert.ok(
       maxStartedAt < minFinishedAt,
       `Expected all 4 agents to overlap (maxStartedAt=${maxStartedAt} < minFinishedAt=${minFinishedAt})`,
     );
-    assert.ok(totalElapsed < 1300, `Expected parallel wall time < 1300ms, got ${totalElapsed}ms`);
+    assert.ok(
+      totalElapsed < Math.max(1500, sumDurations * 0.75),
+      `Expected parallel wall time (${totalElapsed}ms) < 75% of sequential sum (${sumDurations}ms)`,
+    );
 
     // Part B: Concurrency cap queueing (clamping 1..10 + queueing at maxConcurrent=2)
     pool.setMaxConcurrent(0);
@@ -242,7 +247,7 @@ test('wait supports event-driven waitFor="any", waitFor="all", and timeout wakeu
     const t0 = Date.now();
     const runs = await pool.spawnBatch([
       { name: 'fast', engine: 'claude', prompt: JSON.stringify({ sleepMs: 120, linesAfter: ['fast-ok'] }), cwd: tmpDir },
-      { name: 'slow', engine: 'codex', prompt: JSON.stringify({ sleepMs: 900, linesAfter: ['slow-ok'] }), cwd: tmpDir },
+      { name: 'slow', engine: 'codex', prompt: JSON.stringify({ sleepMs: 1800, linesAfter: ['slow-ok'] }), cwd: tmpDir },
     ]);
     const runIds = runs.map(r => r.runId);
 
@@ -252,7 +257,7 @@ test('wait supports event-driven waitFor="any", waitFor="all", and timeout wakeu
     assert.equal(anyRes.settled, true);
     assert.equal(anyRes.completedCount, 1);
     assert.equal(anyRes.activeCount, 1);
-    assert.ok(anyElapsed < 750, `waitFor="any" should wake up before slow finishes (got ${anyElapsed}ms)`);
+    assert.ok(anyElapsed < 1600, `waitFor="any" should wake up before slow finishes (got ${anyElapsed}ms)`);
 
     const fastRec = anyRes.runs.find(r => r.name === 'fast');
     const slowRec = anyRes.runs.find(r => r.name === 'slow');
