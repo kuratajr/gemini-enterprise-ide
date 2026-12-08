@@ -79,13 +79,13 @@ jobs:
         working-directory: browser-extension-src
         run: pnpm install --frozen-lockfile
 
-      - name: Type-check browser extension packages
-        working-directory: browser-extension-src
-        run: pnpm run type-check
-
       - name: Build Chromium MV3 extension (Chrome / Edge / Brave / Arc)
         working-directory: browser-extension-src
         run: pnpm run build
+
+      - name: Type-check browser extension packages
+        working-directory: browser-extension-src
+        run: pnpm run type-check
 
       - name: Audit Chromium MV3 CSP & bundle syntax
         working-directory: browser-extension-src

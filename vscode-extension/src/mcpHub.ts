@@ -5674,16 +5674,29 @@ export class McpHubLeader {
 
     const hasExplicitCwd = typeof args.cwd === 'string' && args.cwd.trim().length > 0;
     const safeCwd = await this.resolveTerminalCwd(args.cwd, workspaceId);
-    const targetCwdNorm = normalizePathForCompare(safeCwd);
+    const canonicalizeForTermMatch = (p: string): string => {
+      try {
+        if (process.platform === 'win32' && typeof fs.realpathSync.native === 'function') {
+          return stripWinExtendedPrefix(fs.realpathSync.native(p));
+        }
+      } catch {
+        // fall back to resolveRealPathSafe
+      }
+      return resolveRealPathSafe(p);
+    };
+    const canonicalSafeCwd = canonicalizeForTermMatch(safeCwd);
+    const targetCwdNorm = normalizePathForCompare(canonicalSafeCwd);
 
     // Reuse the most recent running managed terminal matching cwd (or inside workspace root if cwd omitted)
     const candidates = this.terminals
       .list()
       .filter(t => {
         if (t.status !== 'running') return false;
+        const termCwdCanonical = canonicalizeForTermMatch(t.cwd);
+        const termCwdNorm = normalizePathForCompare(termCwdCanonical);
         const cwdMatches = hasExplicitCwd
-          ? normalizePathForCompare(t.cwd) === targetCwdNorm
-          : normalizePathForCompare(t.cwd) === targetCwdNorm || isPathInsideRoot(t.cwd, safeCwd);
+          ? termCwdNorm === targetCwdNorm
+          : termCwdNorm === targetCwdNorm || isPathInsideRoot(termCwdCanonical, canonicalSafeCwd);
         if (!cwdMatches) return false;
         if (shellRaw !== 'auto' && t.shell.toLowerCase() !== shellRaw.toLowerCase()) return false;
         return true;

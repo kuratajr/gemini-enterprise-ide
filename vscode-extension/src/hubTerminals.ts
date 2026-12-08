@@ -556,9 +556,27 @@ function buildWrappedCommand(shell: ResolvedShell, command: string, token: strin
     const normalized = command.replace(/\r?\n/g, '\r\n').replace(/\r\n$/, '');
     return `${normalized}\r\n@echo.\r\n@echo __GE_DONE_${token}__:!ERRORLEVEL!^|!CD!\r\n`;
   }
-  // zsh / bash / sh
+  // zsh / bash / sh: wrap in a brace group so the shell parses the full command
+  // and trailing completion sentinel before launching foreground children
+  // (preventing stdin-reading commands from consuming the sentinel line), and
+  // emit no spurious leading blank line before the marker.
   const clean = command.replace(/\r\n/g, '\n').replace(/\n$/, '');
-  return `${clean}\nprintf '\\n__GE_DONE_%s__:%d|%s\\n' '${token}' "$?" "$PWD"\n`;
+  return `{\n${clean}\n}; __ge_ec=$?; printf '__GE_DONE_%s__:%d|%s\\n' '${token}' "$__ge_ec" "$PWD"\n`;
+}
+
+function canonicalizeDirPath(dirPath: string): string {
+  const resolved = path.resolve(dirPath);
+  try {
+    const raw =
+      typeof fs.realpathSync.native === 'function'
+        ? fs.realpathSync.native(resolved)
+        : fs.realpathSync(resolved);
+    if (raw.startsWith('\\\\?\\UNC\\')) return '\\\\' + raw.slice(8);
+    if (raw.startsWith('\\\\?\\')) return raw.slice(4);
+    return raw;
+  } catch {
+    return resolved;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -741,16 +759,17 @@ export class TerminalSessionManager {
       throw new HubHttpError(400, 'cwd must be a non-empty directory path', 'invalid_cwd');
     }
     validateRawPathHygiene(params.cwd);
-    const resolvedCwd = path.resolve(params.cwd);
+    const resolvedInputCwd = path.resolve(params.cwd);
     let cwdStat: fs.Stats;
     try {
-      cwdStat = fs.statSync(resolvedCwd);
+      cwdStat = fs.statSync(resolvedInputCwd);
     } catch {
-      throw new HubHttpError(400, `Terminal cwd does not exist: "${resolvedCwd}"`, 'invalid_cwd');
+      throw new HubHttpError(400, `Terminal cwd does not exist: "${resolvedInputCwd}"`, 'invalid_cwd');
     }
     if (!cwdStat.isDirectory()) {
-      throw new HubHttpError(400, `Terminal cwd is not a directory: "${resolvedCwd}"`, 'invalid_cwd');
+      throw new HubHttpError(400, `Terminal cwd is not a directory: "${resolvedInputCwd}"`, 'invalid_cwd');
     }
+    const resolvedCwd = canonicalizeDirPath(resolvedInputCwd);
 
     const resolvedShell = resolveShellExecutable(params.shell ?? 'auto');
     const id = `term-${++this.seq}-${crypto.randomBytes(2).toString('hex')}`;
@@ -1413,7 +1432,7 @@ export class TerminalSessionManager {
         }
       }
       if (candidate.length > 0 && fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
-        session.cwd = path.resolve(candidate);
+        session.cwd = canonicalizeDirPath(candidate);
       }
     } catch {
       // keep previous cwd

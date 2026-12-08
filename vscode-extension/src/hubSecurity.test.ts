@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import childProcess from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -79,6 +80,22 @@ function makeFakeRes(): { res: http.ServerResponse; headers: Map<string, string>
 }
 
 function findBundledRgBinary(): string | null {
+  // Prefer a native rg binary already on PATH (avoiding .cmd/.bat shims on Windows).
+  const pathVal = Object.entries(process.env).find(([k]) => k.toUpperCase() === 'PATH')?.[1] ?? '';
+  const nativeName = process.platform === 'win32' ? 'rg.exe' : 'rg';
+  for (const rawDir of pathVal.split(path.delimiter)) {
+    const dir = rawDir.trim().replace(/^"(.*)"$/, '$1');
+    if (!dir || !path.isAbsolute(dir)) continue;
+    const candidate = path.join(dir, nativeName);
+    try {
+      if (fs.statSync(candidate).isFile()) {
+        if (process.platform !== 'win32') fs.accessSync(candidate, fs.constants.X_OK);
+        return candidate;
+      }
+    } catch {
+      // ignore missing/unreadable candidate
+    }
+  }
   if (process.platform !== 'win32') return null;
   const bases = [
     process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Programs', 'Microsoft VS Code') : '',
@@ -814,7 +831,9 @@ test('tryRipgrepSearch searches with sensitivity filtering, skipDirNames, and O(
         [
           'import fs from "node:fs"; import path from "node:path";',
           'const target = process.argv[process.argv.length - 1];',
+          'const query = process.argv[process.argv.length - 2] ?? "";',
           'const ci = process.argv.includes("-i");',
+          'const needle = ci ? query.toLowerCase() : query;',
           'const emit = o => process.stdout.write(JSON.stringify(o) + "\\n");',
           'const files = ["src/app.ts", "src/minified.js", ".env", "node_modules/pkg/index.js"];',
           'for (const rel of files) {',
@@ -823,9 +842,12 @@ test('tryRipgrepSearch searches with sensitivity filtering, skipDirNames, and O(
           '  const lines = fs.readFileSync(abs, "utf8").split(/\\r?\\n/);',
           '  lines.forEach((ln, idx) => {',
           '    const hay = ci ? ln.toLowerCase() : ln;',
-          '    const needle = ci ? "findmetoken" : "FindMeToken";',
-          '    const pos = hay.indexOf(needle);',
-          '    if (pos !== -1) emit({ type: "match", data: { path: { text: abs }, lines: { text: ln + "\\n" }, line_number: idx + 1, submatches: [{ start: pos, end: pos + needle.length }] } });',
+          '    const pos = needle.length > 0 ? hay.indexOf(needle) : -1;',
+          '    if (pos !== -1) {',
+          '      const byteStart = Buffer.byteLength(ln.slice(0, pos), "utf8");',
+          '      const byteEnd = byteStart + Buffer.byteLength(needle, "utf8");',
+          '      emit({ type: "match", data: { path: { text: abs }, lines: { text: ln + "\\n" }, line_number: idx + 1, submatches: [{ start: byteStart, end: byteEnd }] } });',
+          '    }',
           '  });',
           '}',
           'emit({ type: "summary", data: { stats: { searches: files.length } } });',
@@ -833,7 +855,54 @@ test('tryRipgrepSearch searches with sensitivity filtering, skipDirNames, and O(
         'utf8',
       );
       if (process.platform === 'win32') {
-        fs.writeFileSync(path.join(binDir, 'rg.cmd'), `@echo off\r\n"${process.execPath}" "${fakeRgJs}" %*\r\n`, 'utf8');
+        // Compile a tiny native .exe shim via built-in .NET csc.exe so spawnSafe
+        // runs it directly without cmd.exe metacharacter restrictions on `!` globs.
+        const cscCandidates = [
+          path.join(process.env.WINDIR ?? 'C:\\Windows', 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe'),
+          path.join(process.env.WINDIR ?? 'C:\\Windows', 'Microsoft.NET', 'Framework', 'v4.0.30319', 'csc.exe'),
+        ];
+        const cscBin = cscCandidates.find(p => fs.existsSync(p));
+        let compiledExe = false;
+        if (cscBin) {
+          const shimCs = path.join(binDir, 'rg-shim.cs');
+          const shimExe = path.join(binDir, 'rg.exe');
+          const esc = (s: string) => s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+          fs.writeFileSync(
+            shimCs,
+            [
+              'using System; using System.Diagnostics; using System.Text;',
+              'class Program {',
+              '  static string Q(string a) {',
+              '    var sb = new StringBuilder(); sb.Append("\\"");',
+              '    int bs = 0;',
+              '    foreach (char c in a) {',
+              '      if (c == \'\\\\\') { bs++; }',
+              '      else if (c == \'"\') { sb.Append(\'\\\\\', bs * 2 + 1); sb.Append(\'"\'); bs = 0; }',
+              '      else { sb.Append(\'\\\\\', bs); bs = 0; sb.Append(c); }',
+              '    }',
+              '    sb.Append(\'\\\\\', bs * 2); sb.Append("\\""); return sb.ToString();',
+              '  }',
+              '  static int Main(string[] args) {',
+              '    var sb = new StringBuilder();',
+              `    sb.Append(Q("${esc(fakeRgJs)}"));`,
+              '    foreach (var a in args) { sb.Append(" "); sb.Append(Q(a)); }',
+              `    var psi = new ProcessStartInfo("${esc(process.execPath)}", sb.ToString());`,
+              '    psi.UseShellExecute = false;',
+              '    var p = Process.Start(psi); p.WaitForExit(); return p.ExitCode;',
+              '  }',
+              '}',
+            ].join('\n'),
+            'utf8',
+          );
+          const buildRes = childProcess.spawnSync(cscBin, ['/nologo', '/optimize+', `/out:${shimExe}`, shimCs], {
+            windowsHide: true,
+            timeout: 15_000,
+          });
+          compiledExe = !buildRes.error && buildRes.status === 0 && fs.existsSync(shimExe);
+        }
+        if (!compiledExe) {
+          fs.writeFileSync(path.join(binDir, 'rg.cmd'), `@echo off\r\n"${process.execPath}" "${fakeRgJs}" %*\r\n`, 'utf8');
+        }
       } else {
         fs.writeFileSync(path.join(binDir, 'rg'), `#!/bin/sh\nexec "${process.execPath}" "${fakeRgJs}" "$@"\n`, { mode: 0o755 });
       }

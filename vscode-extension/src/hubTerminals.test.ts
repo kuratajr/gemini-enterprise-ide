@@ -334,7 +334,7 @@ test('sendInput() delivers interactive text lines into a running stdin-reading N
   }
 
   // Terminal remains alive & usable for the next command
-  const next = await mgr.run(info.id, `Write-Output "AFTER_STDIN"`);
+  const next = await mgr.run(info.id, echoCmd('AFTER_STDIN'));
   assert.equal(next.completed, true);
   assert.equal(next.exitCode, 0);
   assert.ok(next.output.includes('AFTER_STDIN'));
